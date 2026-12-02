@@ -1,64 +1,75 @@
-# `universal_botanical_v01`：零标注跨物种通用植物 3DGS 混合表征、器官级三维编辑与同株 12 风格 NPR 大合集
+# `universal_botanical` (`v01` → `v02`)：零标注通用植物 3DGS 解构、跨物种/2D剪影嫁接、随机湍流微风与 `v02` 自然手绘交互工作台
 
-本目录收录跨物种通用植物三维高斯分解、异形底座零人工标注自动发现、无尺度三维流形编辑以及**同株 12 套非真实感渲染（NPR）风格大合集**的完整源码、留出测试视角定量评测 JSON、高分辨率实拍对比图与三维动态 GIF。同一套 `UniversalBotanicalConfig`（**零人工多边形标注、零场景名硬编码**）无缝打通 5 类形态与底座迥异的植物模型（`Ficus`、`Brassica`、`Bonsai`、`Garden`、`Flowers`）。
+本目录完整收录通用植物三维高斯（3DGS）零人工标注结构解构、`v02` 线资产三角色精修、器官级三维异形叶重构、跨株真实三维器官移植、任意 2D 剪影（蝴蝶/飞鸟/手绘镂空花叶）三维嫁接、四尺度随机大气湍流微风、**`v02` 自然植物手绘（方向 1 联合三维树冠 AO/日照阴影/SSS + 方向 2 保边叶脉三维笔触）**以及**本地安全交互式精修与嫁接 Web 工作台**的全部源码、11 份定量评测 JSON、高分辨率实拍消融展板与微风动态 GIF。
 
-- **完整源码目录**：[`../../experiments/universal_botanical_v01/`](../../experiments/universal_botanical_v01/)
-- **详细实验报告**：
-  - [跨植物 3DGS 泛化根因诊断与五场景统一表征评测报告](reports/universal_botanical_5scene_report.md)
-  - [跨物种多风格预设、无尺度雅可比流形形变、园艺疏叶与自适应顶芽萌发报告](reports/cross_species_stylization_and_editing_report.md)
-  - [同株 12 套前卫 3DGS 原生 NPR 风格大合集报告](reports/npr_12style_same_plant_anthology_report.md)
-- **定量评测 JSON**：
-  - [`results/UNIVERSAL_5SCENE_BENCHMARK.json`](results/UNIVERSAL_5SCENE_BENCHMARK.json)
-  - [`results/CROSS_SPECIES_EDITING_REPORT.json`](results/CROSS_SPECIES_EDITING_REPORT.json)
-  - [`results/NPR_12STYLE_ANTHOLOGY_REPORT.json`](results/NPR_12STYLE_ANTHOLOGY_REPORT.json)
-- **服务器大型三维资产 SHA256 索引（`.ply` / `.obj` / `.npz`）**：[`ASSETS_SERVER_ONLY.json`](ASSETS_SERVER_ONLY.json)
-
----
-
-## 一、五场景零人工标注重建与泛化评测亮点
-
-1. **五类底座体制 100% 自动判别与分离**：自动识别圆形车削盆（`Ficus`）、无盆直立草本（`Brassica`）、剥离镂空木架后的矩形浅盆（`Bonsai`，留出可见 IoU **`67.03%`**，反超 9 视角手工多边形模型 `+3.60 pp`）、剥离桌面反光后的异形陶罐（`Garden`，留出可见 IoU **`83.63%`**）与开放花坛地被（`Flowers`），微风与形变下所有容器/底座严格 **`0.0000 p_med`** 零漂移。
-2. **宽叶碎片化治愈与高保真周期样条轮廓**：`Brassica` 留出视角三片宽叶主器官覆盖率由 `26.4%–42.5%` 跃升至 **`75.8%–100.0%`**；五场景留出样条混合剪影 IoU 达 **`92.88%–99.86%`**。
-
-![五场景统一配置跨物种全览](figures/five_scene_universal_overview.png)
-![零人工多边形标注三维容器留出评测](figures/auto_support_heldout_comparison.png)
+- **完整源码目录**：[`../../experiments/universal_botanical_v01/`](../../experiments/universal_botanical_v01/)（14 个后端模块 `11,351` 行 + 3 个安全前端文件 `2,618` 行 + 12 个评测/服务脚本 + `12/12` 单元与安全测试）
+- **全景架构梳理与分阶段实验报告**：
+  0. **[项目全景技术架构、模块职责与实验资产总览](reports/project_comprehensive_overview.md)**
+  1. [跨植物 3DGS 泛化根因诊断与五场景零标注重建评测报告](reports/universal_botanical_5scene_report.md)
+  2. [跨物种多风格预设、无尺度流形形变、园艺疏叶与顶芽萌发报告](reports/cross_species_stylization_and_editing_report.md)
+  3. [同株 12 套前卫 3DGS 原生 NPR 风格探索基线报告](reports/npr_12style_same_plant_anthology_report.md)
+  4. [器官级三维叶片形态彻底重构与 0.42×–2.05× 尺度重塑报告](reports/leaf_3d_morphological_resynthesis_report.md)
+  5. [跨株真实三维器官异种移植（Xenograft）与任意 2D 剪影转 3D 报告](reports/xenograft_and_2d_silhouette_to_3d_report.md)
+  6. [四尺度随机大气湍流、Kraichnan 涡旋与叶尖卡门涡街颤振微风报告](reports/stochastic_turbulent_breeze_report.md)
+  7. [`v02` 三角色线资产识别精修模型与交互式三维样条精修 Web 编辑器报告](reports/v02_recognition_and_web_editor_report.md)
+  8. [`v02` 自然植物手绘风格化报告（方向 1 三维树冠 AO/日照/SSS + 方向 2 占据门控三维笔触）](reports/natural_npr_v02_dir1_dir2_report.md)
+  9. [更新版 `v02` 联合光场与保边笔触在跨物种嫁接与四瑞嵌合体上的应用报告](reports/grafted_npr_v02_report.md)
+  10. [任意自定义 2D 剪影嫁接接入 `v02` 系统与交互式嫁接/手绘剪影/画风 Web 工作台报告](reports/silhouette_graft_and_web_studio_v02_report.md)
+- **全部 11 份定量评测 JSON**：[`results/`](results/)
+- **服务器大型三维模型与缓存资产 SHA256 索引（`44` 组 `.ply` + `17` 组 `.npz` + `5` 组 `.obj`）**：[`ASSETS_SERVER_ONLY.json`](ASSETS_SERVER_ONLY.json)
 
 ---
 
-## 二、同株 12 套 3DGS 原生 NPR 艺术风格大合集
+## 一、五场景零标注三维解构与 `v02` 线资产识别精修
 
-在经典 6 套风格（吉卜力水粉、宣纸水墨、浮世绘木刻、三维点彩、春日樱彩、蓝晒宋青釉）基础上，进一步发挥三维高斯椭球各向异性、周期样条解剖极坐标与高阶球谐视角变彩优势，新增 **6 套前卫 3DGS 原生 NPR 风格**（梵高漩涡厚涂油画笔触、古典植物志铜版画排线、蒂芙尼彩绘玻璃景泰蓝掐丝、波普丝网印网点、荧光叶脉透视琉璃、黑金莳绘视角变彩螺钿 `SH3`），并通过三维邻域图着色与空间花束编排将 **全部 12 套风格同时呈现于同一株植物模型上**：
+无需任何人工标注与场景名硬编码，自动适配五类支撑体制（旋转体陶盆 `Ficus`、无盆草本 `Brassica`、矩形盆景盘+木座 `Bonsai`、凸截面异形花器 `Garden`、开放花坛 `Flowers`），并在 `v02` 中融合 `C2L50` / `v05` 三角色线资产（遮挡叶缘、内部主脉、木质茎轴）治愈 V 折叶片过切、晋升次级木质细枝：
 
-![新增 6 套前卫 3DGS 原生 NPR 风格跨五物种矩阵](figures/npr_12styles_new6_cross_species.png)
-![全部 12 套 NPR 风格集结于同一植株（四种混排构图 x 五物种）](figures/npr_12styles_all_on_one_plant_5scenes.png)
-![3.2 倍微距放大检视相邻叶片上的油画笔触、铜版排线、彩绘玻璃与透视叶脉](figures/npr_12styles_macro_leaf_closeup.png)
-![同株 12 风格万花筒同步微风与螺钿变彩动画](figures/anim_12style_kaleidoscope_breeze.gif)
+![v01 vs v02 线资产三角色融合与识别精修对比](figures/v01_vs_v02_recognition_and_line_roles.png)
+![人机协同 Web 编辑器五种三维检视模式图谱](figures/editor_5modes_viewport_gallery.png)
 
 ---
 
-## 三、跨物种无尺度三维流形形变、园艺疏叶与顶芽萌发
+## 二、`v02` 自然植物手绘风格化（方向 1 + 方向 2）与跨物种/自定义 2D 剪影嫁接
 
-![跨物种六态三维流形形变](figures/cross_species_manifold_deformation.png)
-![跨物种园艺疏叶与自适应顶芽萌发](figures/cross_species_pruning_and_sprouting.png)
-![跨物种枯荣连续三维演化 GIF](figures/anim_cross_species_wilt_to_bloom.gif)
+通过**全株联合三维树冠接触 AO + 太阳锥向互投软阴影 + 逆光次表面透射（方向 1）**与**三路自适应保边三维笔触原语（方向 2）**，彻底消除异源嫁接烘焙光割裂缝与旧版 `v01` 抹除接穗本色的缺陷，支持真实跨株器官、8 类解析三维异形叶（五裂红枫、扇形银杏、穿孔龟背竹等）以及**任意 2D 剪影（凤尾蝶、展翅飞鸟、在线镜像手绘多孔剪影）**同株自然共生：
+
+![原始嫁接 vs 旧版 v01 vs 更新版 v02 联合光场与笔触消融对比](figures/grafted_raw_vs_v01_vs_v02_ablation.png)
+![3.0x 微距证明：樱榕交界阴影、五裂红枫与银杏缺刻、龟背竹穿孔](figures/grafted_3x_macro_junction_and_cutout_proof.png)
+![任意自定义 2D 剪影（蝴蝶/飞鸟/水青蛾/手绘三孔星莲）v02 四大画风矩阵](figures/silhouette_graft_v02_4specimens_x_4styles.png)
+![Web 工作台交互点选/分区框选、2D 剪影嫁接与实时切换 v02 画风流程](figures/studio_interactive_graft_and_npr_workflow.png)
 
 ---
 
-## 四、复现与单元测试命令
+## 三、四尺度随机湍流微风动态表现（零“浴帘笔触闪烁” · `0.0000` 盆座漂移）
+
+![4 组跨物种嫁接 v02 手绘植株在四尺度随机湍流微风中的动态表现](figures/anim_grafted_v02_4master_breeze.gif)
+![4 组自定义 2D 剪影嫁接 v02 手绘植株在随机湍流微风中的鲜活摇曳](figures/anim_silhouette_graft_v02_breeze.gif)
+
+---
+
+## 四、一键复现、测试与启动交互工作台命令
 
 ```bash
 PY=/mnt/hdd1/u00134/radegs_paper_reproduction_v01/official_code_fix_v01/env/bin/python
 cd experiments/universal_botanical_v01
 
-# 1. 运行写入边界隔离、周期三次 B 样条、三类容器网格与 12 风格图着色单元测试
+# 1. 运行全部 12 项单元与 Web 安全/隔离测试
 CUDA_VISIBLE_DEVICES=1 $PY -W error::SyntaxWarning -m unittest discover -s tests -v
 
-# 2. 运行五场景零标注重建与留出视角基准评测
+# 2. 五场景零标注重建与 v02 线资产精修基准
 CUDA_VISIBLE_DEVICES=1 $PY scripts/run_universal_5scene_benchmark.py
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_v02_recognition_benchmark.py
 
-# 3. 运行跨物种三维流形形变、雅可比消融、园艺疏叶与自适应顶芽萌发
-CUDA_VISIBLE_DEVICES=1 $PY scripts/run_cross_species_editing_showcase.py
+# 3. 器官级三维叶形重构、跨株异种移植与四尺度随机湍流微风
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_morphological_transmutation_showcase.py
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_xenograft_and_silhouette_showcase.py
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_stochastic_breeze_showcase.py
 
-# 4. 运行同株 12 套前卫 NPR 风格大合集与微距图集生成
-CUDA_VISIBLE_DEVICES=1 $PY scripts/run_12style_npr_anthology.py
+# 4. v02 自然植物手绘、跨物种嫁接与自定义 2D 剪影嫁接评测
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_natural_npr_v02_showcase.py
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_grafted_npr_v02_showcase.py
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_silhouette_v02_and_studio_showcase.py
+
+# 5. 启动本地交互式精修、2D 剪影手绘嫁接与 v02 画风 Web 工作台 (http://127.0.0.1:18790)
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_organ_editor_server.py --host 127.0.0.1 --port 18790 --scene ficus
 ```

@@ -38,6 +38,8 @@ LABEL_UNASSIGNED_CANOPY = -3
 LABEL_STEM_SKELETON = -2
 LABEL_BASAL_SUPPORT = -1
 
+CANONICAL_SCENES: tuple[str, ...] = ("ficus", "brassica", "bonsai", "garden", "flowers")
+
 
 def resolve_read_path(path: str | Path, allowed_roots: Iterable[Path] = READ_ALLOWED_ROOTS) -> Path:
     resolved = Path(path).resolve()

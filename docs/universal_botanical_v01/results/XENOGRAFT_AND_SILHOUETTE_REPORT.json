@@ -1,0 +1,537 @@
+{
+  "schema": "cross_plant_xenograft_and_2d_silhouette_to_3d/v01",
+  "device": "cuda:0",
+  "donor_banks": {
+    "ficus": {
+      "num_exemplars": 14,
+      "median_donor_kernels": 1013,
+      "median_donor_wl_ratio": 0.921
+    },
+    "bonsai": {
+      "num_exemplars": 14,
+      "median_donor_kernels": 473,
+      "median_donor_wl_ratio": 0.966
+    },
+    "brassica": {
+      "num_exemplars": 14,
+      "median_donor_kernels": 560,
+      "median_donor_wl_ratio": 0.817
+    },
+    "flowers": {
+      "num_exemplars": 14,
+      "median_donor_kernels": 670,
+      "median_donor_wl_ratio": 0.583
+    }
+  },
+  "cross_plant_xenografts": {
+    "ficus": {
+      "brassica_allograft": {
+        "appearance_mode": "host_chlorophyll_allograft",
+        "transplanted_organs": 171,
+        "untouched_non_leaf_organs": 41,
+        "rigid_host_support_and_stem_kernels": 46864,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 174719,
+        "donor_usage_counts": {
+          "brassica": 171
+        }
+      },
+      "brassica_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 171,
+        "untouched_non_leaf_organs": 41,
+        "rigid_host_support_and_stem_kernels": 46864,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 174719,
+        "donor_usage_counts": {
+          "brassica": 171
+        }
+      },
+      "bonsai_sakura_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 171,
+        "untouched_non_leaf_organs": 41,
+        "rigid_host_support_and_stem_kernels": 46864,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 163693,
+        "donor_usage_counts": {
+          "bonsai": 171
+        }
+      },
+      "flowers_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 171,
+        "untouched_non_leaf_organs": 41,
+        "rigid_host_support_and_stem_kernels": 46864,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 215211,
+        "donor_usage_counts": {
+          "flowers": 171
+        }
+      },
+      "four_species_real_chimera": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 171,
+        "untouched_non_leaf_organs": 41,
+        "rigid_host_support_and_stem_kernels": 46864,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 192356,
+        "donor_usage_counts": {
+          "brassica": 41,
+          "ficus": 43,
+          "bonsai": 44,
+          "flowers": 43
+        }
+      }
+    },
+    "bonsai": {
+      "brassica_allograft": {
+        "appearance_mode": "host_chlorophyll_allograft",
+        "transplanted_organs": 142,
+        "untouched_non_leaf_organs": 20,
+        "rigid_host_support_and_stem_kernels": 23843,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 122116,
+        "donor_usage_counts": {
+          "brassica": 142
+        }
+      },
+      "brassica_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 142,
+        "untouched_non_leaf_organs": 20,
+        "rigid_host_support_and_stem_kernels": 23843,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 122116,
+        "donor_usage_counts": {
+          "brassica": 142
+        }
+      },
+      "bonsai_sakura_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 142,
+        "untouched_non_leaf_organs": 20,
+        "rigid_host_support_and_stem_kernels": 23843,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 113070,
+        "donor_usage_counts": {
+          "bonsai": 142
+        }
+      },
+      "ficus_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 142,
+        "untouched_non_leaf_organs": 20,
+        "rigid_host_support_and_stem_kernels": 23843,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 173288,
+        "donor_usage_counts": {
+          "ficus": 142
+        }
+      },
+      "four_species_real_chimera": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 142,
+        "untouched_non_leaf_organs": 20,
+        "rigid_host_support_and_stem_kernels": 23843,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 137334,
+        "donor_usage_counts": {
+          "ficus": 35,
+          "brassica": 38,
+          "flowers": 37,
+          "bonsai": 32
+        }
+      }
+    },
+    "brassica": {
+      "brassica_allograft": {
+        "appearance_mode": "host_chlorophyll_allograft",
+        "transplanted_organs": 333,
+        "untouched_non_leaf_organs": 144,
+        "rigid_host_support_and_stem_kernels": 0,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 301688,
+        "donor_usage_counts": {
+          "brassica": 333
+        }
+      },
+      "brassica_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 333,
+        "untouched_non_leaf_organs": 144,
+        "rigid_host_support_and_stem_kernels": 0,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 301688,
+        "donor_usage_counts": {
+          "brassica": 333
+        }
+      },
+      "bonsai_sakura_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 333,
+        "untouched_non_leaf_organs": 144,
+        "rigid_host_support_and_stem_kernels": 0,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 276885,
+        "donor_usage_counts": {
+          "bonsai": 333
+        }
+      },
+      "ficus_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 333,
+        "untouched_non_leaf_organs": 144,
+        "rigid_host_support_and_stem_kernels": 0,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 427454,
+        "donor_usage_counts": {
+          "ficus": 333
+        }
+      },
+      "four_species_real_chimera": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 333,
+        "untouched_non_leaf_organs": 144,
+        "rigid_host_support_and_stem_kernels": 0,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 352364,
+        "donor_usage_counts": {
+          "brassica": 78,
+          "flowers": 84,
+          "bonsai": 86,
+          "ficus": 85
+        }
+      }
+    },
+    "flowers": {
+      "brassica_allograft": {
+        "appearance_mode": "host_chlorophyll_allograft",
+        "transplanted_organs": 50,
+        "untouched_non_leaf_organs": 104,
+        "rigid_host_support_and_stem_kernels": 64813,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 227628,
+        "donor_usage_counts": {
+          "brassica": 50
+        }
+      },
+      "brassica_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 50,
+        "untouched_non_leaf_organs": 104,
+        "rigid_host_support_and_stem_kernels": 64813,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 227628,
+        "donor_usage_counts": {
+          "brassica": 50
+        }
+      },
+      "bonsai_sakura_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 50,
+        "untouched_non_leaf_organs": 104,
+        "rigid_host_support_and_stem_kernels": 64813,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 229718,
+        "donor_usage_counts": {
+          "bonsai": 50
+        }
+      },
+      "ficus_xenograft": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 50,
+        "untouched_non_leaf_organs": 104,
+        "rigid_host_support_and_stem_kernels": 64813,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 251237,
+        "donor_usage_counts": {
+          "ficus": 50
+        }
+      },
+      "four_species_real_chimera": {
+        "appearance_mode": "donor_harmonized",
+        "transplanted_organs": 50,
+        "untouched_non_leaf_organs": 104,
+        "rigid_host_support_and_stem_kernels": 64813,
+        "host_support_drift_pmed": 0.0,
+        "output_total_kernels": 239140,
+        "donor_usage_counts": {
+          "ficus": 14,
+          "brassica": 11,
+          "bonsai": 13,
+          "flowers": 12
+        }
+      }
+    }
+  },
+  "silhouette_png_to_3d": {
+    "01_white_oak_lobed": {
+      "title": "White Oak Lobed",
+      "input_png": "/home/u00134/.gemini/antigravity/scratch/universal_botanical_v01/outputs/xenograft_and_silhouette_v01/input_silhouettes/01_white_oak_lobed.png",
+      "crop_shape_hw": [
+        485,
+        240
+      ],
+      "aspect_w_over_l": 0.495
+    },
+    "02_spiny_holly_ilex": {
+      "title": "Spiny Holly Ilex",
+      "input_png": "/home/u00134/.gemini/antigravity/scratch/universal_botanical_v01/outputs/xenograft_and_silhouette_v01/input_silhouettes/02_spiny_holly_ilex.png",
+      "crop_shape_hw": [
+        479,
+        316
+      ],
+      "aspect_w_over_l": 0.66
+    },
+    "03_kirigami_lace_leaf": {
+      "title": "Kirigami Lace-Cut",
+      "input_png": "/home/u00134/.gemini/antigravity/scratch/universal_botanical_v01/outputs/xenograft_and_silhouette_v01/input_silhouettes/03_kirigami_lace_leaf.png",
+      "crop_shape_hw": [
+        480,
+        368
+      ],
+      "aspect_w_over_l": 0.767
+    },
+    "04_cordate_bodhi_driptip": {
+      "title": "Bodhi Heart Drip-Tip",
+      "input_png": "/home/u00134/.gemini/antigravity/scratch/universal_botanical_v01/outputs/xenograft_and_silhouette_v01/input_silhouettes/04_cordate_bodhi_driptip.png",
+      "crop_shape_hw": [
+        478,
+        398
+      ],
+      "aspect_w_over_l": 0.833
+    },
+    "05_swallowtail_butterfly": {
+      "title": "Swallowtail Butterfly",
+      "input_png": "/home/u00134/.gemini/antigravity/scratch/universal_botanical_v01/outputs/xenograft_and_silhouette_v01/input_silhouettes/05_swallowtail_butterfly.png",
+      "crop_shape_hw": [
+        486,
+        420
+      ],
+      "aspect_w_over_l": 0.864
+    },
+    "06_topiary_peace_dove": {
+      "title": "Topiary Peace Dove",
+      "input_png": "/home/u00134/.gemini/antigravity/scratch/universal_botanical_v01/outputs/xenograft_and_silhouette_v01/input_silhouettes/06_topiary_peace_dove.png",
+      "crop_shape_hw": [
+        455,
+        437
+      ],
+      "aspect_w_over_l": 0.96
+    },
+    "hosts": {
+      "ficus": {
+        "01_white_oak_lobed": {
+          "converted_organs": 171,
+          "rigid_host_support_and_stem_kernels": 46864,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 226377,
+          "template_usage_counts": {
+            "01_white_oak_lobed": 171
+          }
+        },
+        "02_spiny_holly_ilex": {
+          "converted_organs": 171,
+          "rigid_host_support_and_stem_kernels": 46864,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 230207,
+          "template_usage_counts": {
+            "02_spiny_holly_ilex": 171
+          }
+        },
+        "03_kirigami_lace_leaf": {
+          "converted_organs": 171,
+          "rigid_host_support_and_stem_kernels": 46864,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 258872,
+          "template_usage_counts": {
+            "03_kirigami_lace_leaf": 171
+          }
+        },
+        "04_cordate_bodhi_driptip": {
+          "converted_organs": 171,
+          "rigid_host_support_and_stem_kernels": 46864,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 262159,
+          "template_usage_counts": {
+            "04_cordate_bodhi_driptip": 171
+          }
+        },
+        "05_swallowtail_butterfly": {
+          "converted_organs": 171,
+          "rigid_host_support_and_stem_kernels": 46864,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 312077,
+          "template_usage_counts": {
+            "05_swallowtail_butterfly": 171
+          }
+        },
+        "06_topiary_peace_dove": {
+          "converted_organs": 171,
+          "rigid_host_support_and_stem_kernels": 46864,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 241581,
+          "template_usage_counts": {
+            "06_topiary_peace_dove": 171
+          }
+        },
+        "all_6_pngs_same_tree": {
+          "converted_organs": 171,
+          "rigid_host_support_and_stem_kernels": 46864,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 254754,
+          "template_usage_counts": {
+            "03_kirigami_lace_leaf": 26,
+            "02_spiny_holly_ilex": 34,
+            "06_topiary_peace_dove": 30,
+            "04_cordate_bodhi_driptip": 30,
+            "05_swallowtail_butterfly": 28,
+            "01_white_oak_lobed": 23
+          }
+        }
+      },
+      "brassica": {
+        "01_white_oak_lobed": {
+          "converted_organs": 333,
+          "rigid_host_support_and_stem_kernels": 0,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 357869,
+          "template_usage_counts": {
+            "01_white_oak_lobed": 333
+          }
+        },
+        "02_spiny_holly_ilex": {
+          "converted_organs": 333,
+          "rigid_host_support_and_stem_kernels": 0,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 357077,
+          "template_usage_counts": {
+            "02_spiny_holly_ilex": 333
+          }
+        },
+        "03_kirigami_lace_leaf": {
+          "converted_organs": 333,
+          "rigid_host_support_and_stem_kernels": 0,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 392256,
+          "template_usage_counts": {
+            "03_kirigami_lace_leaf": 333
+          }
+        },
+        "04_cordate_bodhi_driptip": {
+          "converted_organs": 333,
+          "rigid_host_support_and_stem_kernels": 0,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 394981,
+          "template_usage_counts": {
+            "04_cordate_bodhi_driptip": 333
+          }
+        },
+        "05_swallowtail_butterfly": {
+          "converted_organs": 333,
+          "rigid_host_support_and_stem_kernels": 0,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 465346,
+          "template_usage_counts": {
+            "05_swallowtail_butterfly": 333
+          }
+        },
+        "06_topiary_peace_dove": {
+          "converted_organs": 333,
+          "rigid_host_support_and_stem_kernels": 0,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 359722,
+          "template_usage_counts": {
+            "06_topiary_peace_dove": 333
+          }
+        },
+        "all_6_pngs_same_tree": {
+          "converted_organs": 333,
+          "rigid_host_support_and_stem_kernels": 0,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 388260,
+          "template_usage_counts": {
+            "02_spiny_holly_ilex": 53,
+            "05_swallowtail_butterfly": 51,
+            "01_white_oak_lobed": 60,
+            "04_cordate_bodhi_driptip": 58,
+            "06_topiary_peace_dove": 58,
+            "03_kirigami_lace_leaf": 53
+          }
+        }
+      },
+      "bonsai": {
+        "01_white_oak_lobed": {
+          "converted_organs": 142,
+          "rigid_host_support_and_stem_kernels": 23843,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 127266,
+          "template_usage_counts": {
+            "01_white_oak_lobed": 142
+          }
+        },
+        "02_spiny_holly_ilex": {
+          "converted_organs": 142,
+          "rigid_host_support_and_stem_kernels": 23843,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 123966,
+          "template_usage_counts": {
+            "02_spiny_holly_ilex": 142
+          }
+        },
+        "03_kirigami_lace_leaf": {
+          "converted_organs": 142,
+          "rigid_host_support_and_stem_kernels": 23843,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 133788,
+          "template_usage_counts": {
+            "03_kirigami_lace_leaf": 142
+          }
+        },
+        "04_cordate_bodhi_driptip": {
+          "converted_organs": 142,
+          "rigid_host_support_and_stem_kernels": 23843,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 135864,
+          "template_usage_counts": {
+            "04_cordate_bodhi_driptip": 142
+          }
+        },
+        "05_swallowtail_butterfly": {
+          "converted_organs": 142,
+          "rigid_host_support_and_stem_kernels": 23843,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 158330,
+          "template_usage_counts": {
+            "05_swallowtail_butterfly": 142
+          }
+        },
+        "06_topiary_peace_dove": {
+          "converted_organs": 142,
+          "rigid_host_support_and_stem_kernels": 23843,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 124596,
+          "template_usage_counts": {
+            "06_topiary_peace_dove": 142
+          }
+        },
+        "all_6_pngs_same_tree": {
+          "converted_organs": 142,
+          "rigid_host_support_and_stem_kernels": 23843,
+          "host_support_drift_pmed": 0.0,
+          "output_total_kernels": 134746,
+          "template_usage_counts": {
+            "01_white_oak_lobed": 23,
+            "03_kirigami_lace_leaf": 22,
+            "06_topiary_peace_dove": 25,
+            "05_swallowtail_butterfly": 25,
+            "04_cordate_bodhi_driptip": 25,
+            "02_spiny_holly_ilex": 22
+          }
+        }
+      }
+    }
+  },
+  "total_wall_seconds": 88.24
+}

@@ -1,0 +1,161 @@
+{
+  "schema": "universal_botanical_5scene_recognition_v02",
+  "device": "cuda:0",
+  "zero_scene_hardcoding": true,
+  "scenes": {
+    "ficus": {
+      "scene": "ficus",
+      "v01_organs": 212,
+      "v02_organs": 208,
+      "v01_stem_chains": 5,
+      "v02_stem_chains": 8,
+      "collar_slabs_absorbed_into_support": 0,
+      "woody_twigs_promoted_to_stems": 3,
+      "curve_guided_stalks_discovered": 0,
+      "vfold_broad_blade_merges": 1,
+      "v02_laminar_blades": 109,
+      "v02_volumetric_clusters": 99,
+      "line_asset_counts": {
+        "occluding_leaf_rim_pts": 2992,
+        "internal_midrib_vein_pts": 4751,
+        "stem_axis_pts": 179
+      },
+      "mean_organ_confidence": 0.7986,
+      "num_review_suggestions": 24,
+      "heldout_ev0_hybrid_silhouette_iou_pct": 89.09,
+      "elapsed_sec": 18.19
+    },
+    "brassica": {
+      "scene": "brassica",
+      "v01_organs": 477,
+      "v02_organs": 469,
+      "v01_stem_chains": 0,
+      "v02_stem_chains": 0,
+      "collar_slabs_absorbed_into_support": 0,
+      "woody_twigs_promoted_to_stems": 0,
+      "curve_guided_stalks_discovered": 0,
+      "vfold_broad_blade_merges": 8,
+      "v02_laminar_blades": 97,
+      "v02_volumetric_clusters": 372,
+      "line_asset_counts": {
+        "occluding_leaf_rim_pts": 3296,
+        "internal_midrib_vein_pts": 4655,
+        "stem_axis_pts": 0
+      },
+      "mean_organ_confidence": 0.7723,
+      "num_review_suggestions": 24,
+      "heldout_ev0_hybrid_silhouette_iou_pct": 93.23,
+      "elapsed_sec": 16.24,
+      "brassica_blade_spot_check_v02": {
+        "A": {
+          "pixels": 3412,
+          "largest_positive_label_area_share_pct": 100.0,
+          "positive_labels_owning_ge5pct": 1,
+          "top_clusters": [
+            {
+              "organ_id": 59,
+              "share_pct": 100.0
+            }
+          ]
+        },
+        "B": {
+          "pixels": 3288,
+          "largest_positive_label_area_share_pct": 75.76,
+          "positive_labels_owning_ge5pct": 2,
+          "top_clusters": [
+            {
+              "organ_id": 157,
+              "share_pct": 75.76
+            },
+            {
+              "organ_id": 297,
+              "share_pct": 24.12
+            },
+            {
+              "organ_id": 367,
+              "share_pct": 0.12
+            }
+          ]
+        },
+        "C": {
+          "pixels": 1442,
+          "largest_positive_label_area_share_pct": 100.0,
+          "positive_labels_owning_ge5pct": 1,
+          "top_clusters": [
+            {
+              "organ_id": 198,
+              "share_pct": 100.0
+            }
+          ]
+        }
+      }
+    },
+    "bonsai": {
+      "scene": "bonsai",
+      "v01_organs": 162,
+      "v02_organs": 160,
+      "v01_stem_chains": 1,
+      "v02_stem_chains": 2,
+      "collar_slabs_absorbed_into_support": 0,
+      "woody_twigs_promoted_to_stems": 1,
+      "curve_guided_stalks_discovered": 0,
+      "vfold_broad_blade_merges": 1,
+      "v02_laminar_blades": 49,
+      "v02_volumetric_clusters": 111,
+      "line_asset_counts": {
+        "occluding_leaf_rim_pts": 2206,
+        "internal_midrib_vein_pts": 2900,
+        "stem_axis_pts": 14
+      },
+      "mean_organ_confidence": 0.8089,
+      "num_review_suggestions": 24,
+      "heldout_ev0_hybrid_silhouette_iou_pct": 95.92,
+      "elapsed_sec": 6.79
+    },
+    "garden": {
+      "scene": "garden",
+      "v01_organs": 101,
+      "v02_organs": 100,
+      "v01_stem_chains": 1,
+      "v02_stem_chains": 2,
+      "collar_slabs_absorbed_into_support": 0,
+      "woody_twigs_promoted_to_stems": 1,
+      "curve_guided_stalks_discovered": 0,
+      "vfold_broad_blade_merges": 0,
+      "v02_laminar_blades": 7,
+      "v02_volumetric_clusters": 93,
+      "line_asset_counts": {
+        "occluding_leaf_rim_pts": 2201,
+        "internal_midrib_vein_pts": 2648,
+        "stem_axis_pts": 21
+      },
+      "mean_organ_confidence": 0.6764,
+      "num_review_suggestions": 10,
+      "heldout_ev0_hybrid_silhouette_iou_pct": 95.87,
+      "elapsed_sec": 4.92
+    },
+    "flowers": {
+      "scene": "flowers",
+      "v01_organs": 154,
+      "v02_organs": 153,
+      "v01_stem_chains": 0,
+      "v02_stem_chains": 0,
+      "collar_slabs_absorbed_into_support": 0,
+      "woody_twigs_promoted_to_stems": 0,
+      "curve_guided_stalks_discovered": 0,
+      "vfold_broad_blade_merges": 1,
+      "v02_laminar_blades": 67,
+      "v02_volumetric_clusters": 86,
+      "line_asset_counts": {
+        "occluding_leaf_rim_pts": 881,
+        "internal_midrib_vein_pts": 1251,
+        "stem_axis_pts": 0
+      },
+      "mean_organ_confidence": 0.815,
+      "num_review_suggestions": 24,
+      "heldout_ev0_hybrid_silhouette_iou_pct": 96.23,
+      "elapsed_sec": 10.2
+    }
+  },
+  "total_wall_seconds": 57.8
+}

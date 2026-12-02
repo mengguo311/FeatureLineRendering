@@ -24,4 +24,29 @@ CUDA_VISIBLE_DEVICES=1 $PY scripts/run_cross_species_editing_showcase.py
 
 # 4. Run 12-style avant-garde 3DGS-native NPR anthology (all 12 styles on ONE plant across all 5 scenes)
 CUDA_VISIBLE_DEVICES=1 $PY scripts/run_12style_npr_anthology.py
+
+# 5. Run radical 3D leaf morphological re-synthesis, 0.42x-2.05x scale remodeling & 6-species grafted chimera
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_morphological_transmutation_showcase.py
+
+# 6. Run cross-plant real 3D organ xenografting & arbitrary 2D binary PNG silhouette -> 3D foliage converter
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_xenograft_and_silhouette_showcase.py
+
+# 7. Run 4-scale stochastic turbulent wind, Kraichnan eddies & Karman vortex-flutter simulations
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_stochastic_breeze_showcase.py
+
+# 8. Run v02 recognition refiner (dual-role line assets, V-fold consolidation, twig/stalk promotion & QA queue)
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_v02_recognition_benchmark.py
+
+# 9. Run automated human-in-the-loop 3DGS repair verification & launch localhost Web Studio (http://127.0.0.1:18790)
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_editor_workflow_showcase.py
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_organ_editor_server.py --host 127.0.0.1 --port 18790 --scene ficus
+
+# 10. Run Natural Botanical NPR v02 (Direction 1: 3D Canopy AO/Sun/SSS + Direction 2: 3D Flow Brushstroke Primitives)
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_natural_npr_v02_showcase.py
+
+# 11. Run Updated v02 Natural NPR (Dir 1+2) on Cross-Species Xenografts, Partial-Crown Symbiosis & 4-Season Chimeras
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_grafted_npr_v02_showcase.py
+
+# 12. Run Arbitrary Custom 2D Silhouette Grafting (Butterfly/Dove/Hand-Sketch PNG) + Interactive Web Studio v02 Showcase
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_silhouette_v02_and_studio_showcase.py
 ```

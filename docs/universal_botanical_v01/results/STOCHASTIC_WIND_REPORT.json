@@ -1,0 +1,108 @@
+{
+  "schema": "stochastic_turbulent_breeze_evaluation/v01",
+  "device": "cuda:0",
+  "num_frames_per_loop": 24,
+  "frame_duration_ms": 65,
+  "regimes": {
+    "gentle_zephyr": {
+      "mean_wind_deg": 4.8,
+      "direction_wander_deg": 26.0,
+      "eddy_strength_deg": 4.5,
+      "blade_bend_deg": 8.5,
+      "blade_twist_deg": 10.0,
+      "vortex_flutter_deg": 6.0,
+      "advection_cycles_across_crown": 0.55,
+      "suppleness_log_std": 0.28,
+      "periodic_loop": true
+    },
+    "lively_gusty_breeze": {
+      "mean_wind_deg": 9.2,
+      "direction_wander_deg": 36.0,
+      "eddy_strength_deg": 8.0,
+      "blade_bend_deg": 16.5,
+      "blade_twist_deg": 20.0,
+      "vortex_flutter_deg": 12.5,
+      "advection_cycles_across_crown": 0.55,
+      "suppleness_log_std": 0.28,
+      "periodic_loop": true
+    },
+    "swirling_squall": {
+      "mean_wind_deg": 13.5,
+      "direction_wander_deg": 52.0,
+      "eddy_strength_deg": 11.5,
+      "blade_bend_deg": 23.0,
+      "blade_twist_deg": 28.0,
+      "vortex_flutter_deg": 17.0,
+      "advection_cycles_across_crown": 0.75,
+      "suppleness_log_std": 0.28,
+      "periodic_loop": true
+    }
+  },
+  "scenes": {
+    "ficus": {
+      "legacy_uniform_sine_sway": {
+        "mean_pairwise_lockstep_corr": 0.9278,
+        "decorrelation_gain_1_minus_r": 0.0722,
+        "median_3d_lissajous_loop_ratio": 0.1333,
+        "mean_spectral_entropy_bits": 0.27
+      },
+      "stochastic_turbulent_breeze": {
+        "mean_pairwise_lockstep_corr": 0.5196,
+        "decorrelation_gain_1_minus_r": 0.4804,
+        "median_3d_lissajous_loop_ratio": 0.3229,
+        "mean_spectral_entropy_bits": 1.9259
+      },
+      "loop_wrap_step_over_median_step": 1.748,
+      "max_support_and_stand_drift_pmed": 0.0
+    },
+    "brassica": {
+      "legacy_uniform_sine_sway": {
+        "mean_pairwise_lockstep_corr": 0.7759,
+        "decorrelation_gain_1_minus_r": 0.2241,
+        "median_3d_lissajous_loop_ratio": 0.1165,
+        "mean_spectral_entropy_bits": 0.3204
+      },
+      "stochastic_turbulent_breeze": {
+        "mean_pairwise_lockstep_corr": 0.3259,
+        "decorrelation_gain_1_minus_r": 0.6741,
+        "median_3d_lissajous_loop_ratio": 0.3334,
+        "mean_spectral_entropy_bits": 1.891
+      },
+      "loop_wrap_step_over_median_step": 1.266,
+      "max_support_and_stand_drift_pmed": 0.0
+    },
+    "bonsai": {
+      "legacy_uniform_sine_sway": {
+        "mean_pairwise_lockstep_corr": 0.8475,
+        "decorrelation_gain_1_minus_r": 0.1525,
+        "median_3d_lissajous_loop_ratio": 0.1575,
+        "mean_spectral_entropy_bits": 0.3671
+      },
+      "stochastic_turbulent_breeze": {
+        "mean_pairwise_lockstep_corr": 0.2664,
+        "decorrelation_gain_1_minus_r": 0.7336,
+        "median_3d_lissajous_loop_ratio": 0.2464,
+        "mean_spectral_entropy_bits": 1.9149
+      },
+      "loop_wrap_step_over_median_step": 0.889,
+      "max_support_and_stand_drift_pmed": 0.0
+    },
+    "flowers": {
+      "legacy_uniform_sine_sway": {
+        "mean_pairwise_lockstep_corr": 0.2579,
+        "decorrelation_gain_1_minus_r": 0.7421,
+        "median_3d_lissajous_loop_ratio": 0.0923,
+        "mean_spectral_entropy_bits": 0.3395
+      },
+      "stochastic_turbulent_breeze": {
+        "mean_pairwise_lockstep_corr": 0.0392,
+        "decorrelation_gain_1_minus_r": 0.9608,
+        "median_3d_lissajous_loop_ratio": 0.2401,
+        "mean_spectral_entropy_bits": 2.0837
+      },
+      "loop_wrap_step_over_median_step": 0.696,
+      "max_support_and_stand_drift_pmed": 0.0
+    }
+  },
+  "total_wall_seconds": 283.39
+}

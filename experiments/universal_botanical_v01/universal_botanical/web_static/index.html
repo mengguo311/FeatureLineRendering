@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>Botanical 3DGS 器官精修 · 跨物种/2D剪影嫁接 · v02 自然手绘工作台</title>
+  <link rel="stylesheet" href="/static/editor.css">
+  <script nonce="{{ csp_nonce }}" src="/static/editor.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-block">
+      <span class="brand-dot"></span>
+      <div>
+        <div class="brand-title">Botanical 3DGS Studio v02</div>
+        <div class="brand-sub">器官分割精修 · 交互嫁接与自定义 2D 剪影 · 方向1+2自然手绘</div>
+      </div>
+    </div>
+
+    <div class="topbar-group">
+      <label class="ctrl-label" for="scene-select">植物场景</label>
+      <select id="scene-select" class="ctrl-select"></select>
+
+      <label class="ctrl-label" for="view-select">标定相机</label>
+      <select id="view-select" class="ctrl-select view-select-wide"></select>
+    </div>
+
+    <div class="topbar-group">
+      <button id="btn-yaw-left" type="button" class="btn btn-compact" title="水平左转 15°">⟲ 左旋</button>
+      <button id="btn-yaw-right" type="button" class="btn btn-compact" title="水平右转 15°">右旋 ⟳</button>
+      <button id="btn-pitch-up" type="button" class="btn btn-compact" title="俯仰上抬 10°">↑ 仰视</button>
+      <button id="btn-pitch-down" type="button" class="btn btn-compact" title="俯仰下压 10°">↓ 俯视</button>
+      <button id="btn-zoom-in" type="button" class="btn btn-compact" title="光学放大">＋ 放大</button>
+      <button id="btn-zoom-out" type="button" class="btn btn-compact" title="光学缩小">－ 缩小</button>
+      <button id="btn-cam-reset" type="button" class="btn btn-compact">复位视角</button>
+    </div>
+
+    <div class="topbar-group">
+      <button id="btn-undo" type="button" class="btn btn-secondary">↶ 撤销</button>
+      <button id="btn-redo" type="button" class="btn btn-secondary">↷ 重做</button>
+      <button id="btn-reset" type="button" class="btn btn-warn">重置 v02</button>
+      <button id="btn-save" type="button" class="btn btn-primary">💾 保存模型与 PLY</button>
+      <button id="btn-logout" type="button" class="btn btn-compact" title="安全退出并刷新会话">退出会话</button>
+    </div>
+  </header>
+
+  <nav class="modebar">
+    <div class="mode-tabs" id="mode-tabs">
+      <button type="button" class="mode-tab active" data-mode="sh3_hybrid">1. 真实混合渲染</button>
+      <button type="button" class="mode-tab" data-mode="organ_ids">2. 实例分叶 ID</button>
+      <button type="button" class="mode-tab" data-mode="qa_confidence">3. 置信度热力图</button>
+      <button type="button" class="mode-tab" data-mode="line_assets">4. 三角色线资产</button>
+      <button type="button" class="mode-tab" data-mode="breeze_preview">5. 随机微风检验</button>
+      <button type="button" class="mode-tab mode-tab-npr" data-mode="npr_v02">6. 🎨 v02 自然手绘成图</button>
+    </div>
+
+    <div class="mode-extras">
+      <label class="ctrl-label" for="npr-preset-select">v02 画风</label>
+      <select id="npr-preset-select" class="ctrl-select npr-select"></select>
+
+      <label class="chk-wrap" for="chk-paper-ground">
+        <input type="checkbox" id="chk-paper-ground" checked>
+        <span>宣纸/水彩纸底</span>
+      </label>
+
+      <label class="chk-wrap" for="chk-show-splines">
+        <input type="checkbox" id="chk-show-splines" checked>
+        <span>叠加三维样条线</span>
+      </label>
+
+      <div id="breeze-controls" class="breeze-box hidden">
+        <button id="btn-breeze-play" type="button" class="btn btn-compact btn-primary">▶ 自动微风</button>
+        <input type="range" id="breeze-slider" min="0" max="360" step="15" value="60">
+        <span id="breeze-val" class="mono-badge">60°</span>
+      </div>
+    </div>
+  </nav>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Interactive 3DGS Editing, Grafting & Custom 2D Silhouette Studio -->
+    <aside class="sidebar sidebar-left">
+      <section class="panel-card">
+        <h2 class="panel-title">交互精修与嫁接工具箱</h2>
+        <div class="tool-grid" id="tool-buttons">
+          <button type="button" class="tool-btn active" data-tool="select">🔍 点选 / 多选合并</button>
+          <button type="button" class="tool-btn" data-tool="split">✂️ 划线三维切分</button>
+          <button type="button" class="tool-btn" data-tool="brush">🖌️ 3D 深度画笔</button>
+          <button type="button" class="tool-btn" data-tool="spline">🎯 24点样条与铰链</button>
+          <button type="button" class="tool-btn tool-btn-wide" data-tool="graft">🌸 交互点选嫁接 &amp; 自定义 2D 剪影工作台</button>
+        </div>
+
+        <!-- Context Panel 1: Select & Merge -->
+        <div id="tool-panel-select" class="tool-subpanel">
+          <p class="hint-text">单击画面拾取前景叶片；开启“追加多选”或按住 Shift 点击多块碎片后，可一键三维合并并重拟合样条曲面。</p>
+          <label class="chk-wrap" for="chk-multiselect">
+            <input type="checkbox" id="chk-multiselect">
+            <span>追加多选模式 (同 Shift+点击)</span>
+          </label>
+          <div class="chip-row" id="selected-chips"></div>
+          <div class="btn-row">
+            <button id="btn-merge" type="button" class="btn btn-primary btn-full">🔗 合并选中叶片 (Merge)</button>
+            <button id="btn-clear-sel" type="button" class="btn btn-secondary">清空</button>
+          </div>
+        </div>
+
+        <!-- Context Panel 2: Polyline 3D Split -->
+        <div id="tool-panel-split" class="tool-subpanel hidden">
+          <p class="hint-text">先选中粘连器官，再在画布上依次点击 2 个以上节点画出切割折线，自动按相机射线平面切分三维高斯核。</p>
+          <div class="kv-line">
+            <span>当前切割折线节点数：</span>
+            <strong id="split-count" class="mono-badge">0</strong>
+          </div>
+          <div class="btn-row">
+            <button id="btn-apply-split" type="button" class="btn btn-primary btn-full">✂️ 执行三维切分</button>
+            <button id="btn-clear-split" type="button" class="btn btn-secondary">清除折线</button>
+          </div>
+        </div>
+
+        <!-- Context Panel 3: Depth-Gated 3D Brush -->
+        <div id="tool-panel-brush" class="tool-subpanel hidden">
+          <p class="hint-text">按住鼠标在边缘涂抹：自动进行首层深度门控（绝不误伤后方背景叶），将命中的前景 3D 高斯核重归属至目标类别。</p>
+          <div class="slider-row">
+            <label for="brush-radius">画笔半径</label>
+            <input type="range" id="brush-radius" min="4" max="55" step="1" value="14">
+            <span id="brush-radius-val" class="mono-badge">14 px</span>
+          </div>
+          <label class="ctrl-label" for="brush-target">涂抹归属目标</label>
+          <select id="brush-target" class="ctrl-select full-width">
+            <option value="EXISTING_ORGAN">归入当前主选器官</option>
+            <option value="NEW_ORGAN">独立新建一片新叶 (New Organ)</option>
+            <option value="STEM_SKELETON">划归木质主干/茎秆 (Stem)</option>
+            <option value="BASAL_SUPPORT">划归静态花盆/花坛 (Support)</option>
+            <option value="STATIC_STAND">划归静态底座/桌面 (Stand)</option>
+          </select>
+        </div>
+
+        <!-- Context Panel 4: 24-pt Periodic B-Spline & Hinge Drag -->
+        <div id="tool-panel-spline" class="tool-subpanel hidden">
+          <p class="hint-text">在画布上直接拖拽绿色圆点调整 24 控制点周期三次 B 样条极径，或拖拽橙色菱形移动叶柄基部旋转铰链 p_base。</p>
+          <div class="slider-row">
+            <label for="cusp-slider">叶尖锐度 γ</label>
+            <input type="range" id="cusp-slider" min="0" max="100" step="2" value="0">
+            <span id="cusp-val" class="mono-badge">0.00</span>
+          </div>
+          <button id="btn-apply-cusp" type="button" class="btn btn-primary btn-full">应用叶尖锐度 γ</button>
+        </div>
+
+        <!-- Context Panel 5: Interactive Organ Grafting & Custom 2D Silhouette Studio -->
+        <div id="tool-panel-graft" class="tool-subpanel hidden">
+          <p class="hint-text">单击/Shift+单击视口点选目标器官，或在视口按住鼠标涂抹扫选一整枝叶片；也可快速框选树冠分区：</p>
+
+          <div class="sector-grid" id="crown-sector-buttons">
+            <button type="button" class="btn btn-compact" data-sector="UPPER_CROWN">☀ 上层阳冠</button>
+            <button type="button" class="btn btn-compact" data-sector="LOWER_CROWN">🌿 下层阴冠</button>
+            <button type="button" class="btn btn-compact" data-sector="LEFT_CROWN">◐ 左半树冠</button>
+            <button type="button" class="btn btn-compact" data-sector="RIGHT_CROWN">◑ 右半树冠</button>
+            <button type="button" class="btn btn-compact" data-sector="OUTER_HEROES">✨ 外层主叶</button>
+            <button type="button" class="btn btn-compact" data-sector="ALL_GRAFTABLE">🌳 全冠叶片</button>
+          </div>
+
+          <div class="kv-line">
+            <span>已选待嫁接器官数：</span>
+            <strong id="graft-sel-count" class="mono-badge">0 个</strong>
+          </div>
+
+          <div class="subtab-row" id="graft-cat-tabs">
+            <button type="button" class="subtab-btn active" data-cat="silhouette">🦋 2D 剪影库</button>
+            <button type="button" class="subtab-btn" data-cat="morph">🍁 3D 异形叶</button>
+            <button type="button" class="subtab-btn" data-cat="donor">🌸 跨株供体</button>
+          </div>
+
+          <!-- Category A: Arbitrary 2D Silhouette Gallery + Upload + Hand-Sketchpad -->
+          <div id="graft-cat-silhouette" class="graft-cat-box">
+            <div id="silhouette-grid" class="sil-grid"></div>
+
+            <div class="upload-box">
+              <div class="subheading-tight">上传本地黑白/透明 2D 剪影 (.png/.jpg/.bmp)</div>
+              <input id="sil-title-input" type="text" class="ctrl-input full-width" maxlength="28" placeholder="自定义剪影名称 (如：手绘飞燕)...">
+              <div class="btn-row top-gap-sm">
+                <input id="sil-file-input" type="file" accept=".png,.jpg,.jpeg,.bmp" class="file-input-compact">
+                <button id="btn-upload-sil" type="button" class="btn btn-compact btn-secondary">📤 上传入库</button>
+              </div>
+            </div>
+
+            <button id="btn-toggle-sketch" type="button" class="btn btn-compact btn-secondary btn-full">✏️ 展开在线手绘 2D 剪影画板</button>
+
+            <div id="sketchpad-box" class="sketchpad-card hidden">
+              <div class="kv-line">
+                <label class="chk-wrap small-chk" for="chk-sketch-sym">
+                  <input type="checkbox" id="chk-sketch-sym" checked>
+                  <span>左右镜像对称 (蝶/鸟/叶)</span>
+                </label>
+                <label class="chk-wrap small-chk" for="chk-sketch-erase">
+                  <input type="checkbox" id="chk-sketch-erase">
+                  <span>镂空打孔橡皮</span>
+                </label>
+              </div>
+              <div class="sketch-stage">
+                <canvas id="sketch-canvas" width="220" height="220" class="sketch-canvas"></canvas>
+              </div>
+              <div class="slider-row">
+                <label for="sketch-size">笔刷粗细</label>
+                <input type="range" id="sketch-size" min="3" max="28" step="1" value="11">
+                <span id="sketch-size-val" class="mono-badge">11</span>
+              </div>
+              <div class="btn-row">
+                <button id="btn-sketch-clear" type="button" class="btn btn-compact btn-secondary">清空画布</button>
+                <button id="btn-sketch-ingest" type="button" class="btn btn-compact btn-primary btn-full">✨ 生成三维剪影模板</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Category B: Analytical 3D Morphological Archetypes -->
+          <div id="graft-cat-morph" class="graft-cat-box hidden">
+            <label class="ctrl-label" for="morph-select">选择解析三维异形叶模板</label>
+            <select id="morph-select" class="ctrl-select full-width"></select>
+          </div>
+
+          <!-- Category C: Real Scanned 3D Cross-Plant Donor Banks -->
+          <div id="graft-cat-donor" class="graft-cat-box hidden">
+            <label class="ctrl-label" for="donor-select">选择跨株真实扫描三维器官库</label>
+            <select id="donor-select" class="ctrl-select full-width"></select>
+          </div>
+
+          <label class="ctrl-label" for="graft-palette-select">接穗植物/矿物设色调色板</label>
+          <select id="graft-palette-select" class="ctrl-select full-width"></select>
+
+          <div class="slider-row">
+            <label for="graft-scale-slider">接穗尺寸倍率</label>
+            <input type="range" id="graft-scale-slider" min="60" max="165" step="5" value="110">
+            <span id="graft-scale-val" class="mono-badge">1.10×</span>
+          </div>
+
+          <div class="btn-row">
+            <button id="btn-apply-graft" type="button" class="btn btn-primary btn-full">🌿 嫁接至选中器官</button>
+            <button id="btn-restore-native" type="button" class="btn btn-secondary" title="将选中器官还原为宿主原生叶片">还原原生</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel-card">
+        <h2 class="panel-title">当前场景全局统计</h2>
+        <div id="scene-stats" class="stats-grid"></div>
+      </section>
+    </aside>
+
+    <!-- Center Interactive 3DGS Viewport -->
+    <section class="viewport-column">
+      <div id="toast-banner" class="toast-banner hidden" role="status" aria-live="polite"></div>
+      <div class="canvas-frame" id="canvas-frame">
+        <div class="stage-inner" id="stage-inner">
+          <img id="viewport-img" class="viewport-img" alt="3DGS Botanical Viewport">
+          <canvas id="overlay-canvas" class="overlay-canvas"></canvas>
+        </div>
+      </div>
+      <footer class="hud-bar">
+        <span id="hud-status">就绪</span>
+        <span id="hud-coords" class="mono-badge">u: --, v: --</span>
+        <span id="hud-cam" class="mono-badge">Yaw 0° | Pitch 0° | Zoom 1.00x</span>
+      </footer>
+    </section>
+
+    <!-- Right Sidebar: Organ Inspector, AI Review Queue & Search -->
+    <aside class="sidebar sidebar-right">
+      <section class="panel-card">
+        <h2 class="panel-title">选中器官三维属性与重分类</h2>
+        <div id="organ-inspector-empty" class="empty-note">点击视口中的任意叶片，或在下方队列中选择待核验/待嫁接器官。</div>
+        <div id="organ-inspector-body" class="hidden">
+          <div id="inspector-kv" class="stats-grid"></div>
+          <button id="btn-jump-best" type="button" class="btn btn-secondary btn-full top-gap">📷 跳转该叶最佳无遮挡视角</button>
+          <div class="subheading">一键语义重分类</div>
+          <div class="reclass-grid">
+            <button id="btn-dom-laminar" type="button" class="btn btn-compact">🍃 设为薄片叶</button>
+            <button id="btn-dom-volumetric" type="button" class="btn btn-compact">🌸 设为体积簇</button>
+            <button id="btn-dom-stem" type="button" class="btn btn-compact">🪵 转为茎秆链</button>
+            <button id="btn-dom-support" type="button" class="btn btn-compact">🏺 归入静态盆</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel-card grow-card">
+        <div class="panel-head-row">
+          <h2 class="panel-title">AI 自动筛查待修建议队列</h2>
+          <span id="queue-badge" class="count-pill">0</span>
+        </div>
+        <div id="review-queue-list" class="scroll-list"></div>
+      </section>
+
+      <section class="panel-card grow-card">
+        <div class="panel-head-row">
+          <h2 class="panel-title">全部器官列表</h2>
+          <label class="chk-wrap small-chk" for="chk-flagged-only">
+            <input type="checkbox" id="chk-flagged-only">
+            <span>仅异常</span>
+          </label>
+        </div>
+        <input id="organ-filter" type="text" class="ctrl-input full-width" placeholder="按器官 #ID 或嫁接标签过滤...">
+        <div id="organ-list" class="scroll-list compact-list"></div>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>
