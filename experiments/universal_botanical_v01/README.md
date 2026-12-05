@@ -49,4 +49,7 @@ CUDA_VISIBLE_DEVICES=1 $PY scripts/run_grafted_npr_v02_showcase.py
 
 # 12. Run Arbitrary Custom 2D Silhouette Grafting (Butterfly/Dove/Hand-Sketch PNG) + Interactive Web Studio v02 Showcase
 CUDA_VISIBLE_DEVICES=1 $PY scripts/run_silhouette_v02_and_studio_showcase.py
+
+# 13. Run Plan 4 CUDA Speed Optimization & CPU-vs-CUDA Visual Parity Benchmark (5 Scenes + Grafted Chimera)
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_speed_optimization_v02_benchmark.py
 ```

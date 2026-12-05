@@ -57,7 +57,18 @@
     catalog: null,
     toastTimer: null,
     sketchDrawing: false,
-    sketchLastPt: null
+    sketchLastPt: null,
+    isOrbiting: false,
+    orbitStartX: 0,
+    orbitStartY: 0,
+    orbitStartYaw: 0,
+    orbitStartPitch: 0,
+    wheelSnapTimer: null,
+    prevBlobUrl: null,
+    viewportReqSeq: 0,
+    webglReady: false,
+    webglPointCount: 0,
+    webglPivot: [0.0, 0.0, 0.0]
   };
 
   const el = {
@@ -72,6 +83,7 @@
     breezeSlider: document.getElementById("breeze-slider"),
     breezeVal: document.getElementById("breeze-val"),
     toolButtons: document.getElementById("tool-buttons"),
+    panelOrbit: document.getElementById("tool-panel-orbit"),
     panelSelect: document.getElementById("tool-panel-select"),
     panelSplit: document.getElementById("tool-panel-split"),
     panelBrush: document.getElementById("tool-panel-brush"),
@@ -114,8 +126,10 @@
     sceneStats: document.getElementById("scene-stats"),
     toast: document.getElementById("toast-banner"),
     viewportImg: document.getElementById("viewport-img"),
+    webglCanvas: document.getElementById("webgl-canvas"),
     canvas: document.getElementById("overlay-canvas"),
     hudStatus: document.getElementById("hud-status"),
+    hudPerf: document.getElementById("hud-perf"),
     hudCoords: document.getElementById("hud-coords"),
     hudCam: document.getElementById("hud-cam"),
     inspEmpty: document.getElementById("organ-inspector-empty"),
@@ -225,12 +239,273 @@
     container.appendChild(v);
   }
 
+  const PAPER_BG_RGB = {
+    raw_sh3: [1.0, 1.0, 1.0],
+    oga_ghibli_gouache: [0.975, 0.974, 0.958],
+    plein_air_impasto: [0.972, 0.968, 0.952],
+    song_ink_celadon: [0.962, 0.942, 0.892],
+    curtis_botanical_watercolor: [0.978, 0.965, 0.935]
+  };
+
+  // -----------------------------------------------------------------------
+  // Client-Side 60 FPS WebGL2 3D Point-Splat Trackball Preview Engine
+  // -----------------------------------------------------------------------
+  let gl = null;
+  let glProg = null;
+  let glVao = null;
+  let glVbo = null;
+  let glUniforms = {};
+  let webglCacheSig = "";
+
+  function initWebgl2SplatEngine() {
+    if (!el.webglCanvas) {
+      return;
+    }
+    try {
+      gl = el.webglCanvas.getContext("webgl2", { antialias: true, alpha: false, depth: true });
+    } catch (_e) {
+      gl = null;
+    }
+    if (!gl) {
+      return;
+    }
+    const vsSrc = [
+      "#version 300 es",
+      "layout(location = 0) in vec3 a_pos;",
+      "layout(location = 1) in vec3 a_col;",
+      "layout(location = 2) in float a_sz;",
+      "uniform mat3 u_rw2c;",
+      "uniform vec3 u_tw2c;",
+      "uniform vec4 u_intr; // fx, fy, cx, cy",
+      "uniform vec2 u_res;  // outW, outH",
+      "out vec3 v_col;",
+      "void main() {",
+      "  vec3 xc = u_rw2c * a_pos + u_tw2c;",
+      "  if (xc.z <= 0.10) {",
+      "    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);",
+      "    gl_PointSize = 0.0;",
+      "    v_col = a_col;",
+      "    return;",
+      "  }",
+      "  float u = u_intr.x * (xc.x / xc.z) + u_intr.z;",
+      "  float v = u_intr.y * (xc.y / xc.z) + u_intr.w;",
+      "  float ndcX = (u / u_res.x) * 2.0 - 1.0;",
+      "  float ndcY = 1.0 - (v / u_res.y) * 2.0;",
+      "  float ndcZ = clamp((xc.z - 0.10) / 10.0, 0.0, 1.0) * 2.0 - 1.0;",
+      "  gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);",
+      "  float pxScale = (a_sz / 48.0) * 0.0042 * u_intr.x / xc.z;",
+      "  gl_PointSize = clamp(pxScale * 2.35, 1.8, 22.0);",
+      "  v_col = a_col;",
+      "}"
+    ].join("\n");
+
+    const fsSrc = [
+      "#version 300 es",
+      "precision mediump float;",
+      "in vec3 v_col;",
+      "out vec4 outColor;",
+      "void main() {",
+      "  vec2 d = gl_PointCoord * 2.0 - 1.0;",
+      "  float r2 = dot(d, d);",
+      "  if (r2 > 1.0) discard;",
+      "  float shade = 1.0 - 0.14 * r2;",
+      "  outColor = vec4(v_col * shade, 1.0);",
+      "}"
+    ].join("\n");
+
+    function compileShader(type, src) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    }
+
+    const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) {
+      gl = null;
+      return;
+    }
+    glProg = gl.createProgram();
+    gl.attachShader(glProg, vs);
+    gl.attachShader(glProg, fs);
+    gl.linkProgram(glProg);
+    if (!gl.getProgramParameter(glProg, gl.LINK_STATUS)) {
+      gl = null;
+      return;
+    }
+    glUniforms = {
+      rw2c: gl.getUniformLocation(glProg, "u_rw2c"),
+      tw2c: gl.getUniformLocation(glProg, "u_tw2c"),
+      intr: gl.getUniformLocation(glProg, "u_intr"),
+      res: gl.getUniformLocation(glProg, "u_res")
+    };
+    glVao = gl.createVertexArray();
+    glVbo = gl.createBuffer();
+    gl.bindVertexArray(glVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, glVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.UNSIGNED_BYTE, true, 16, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 1, gl.UNSIGNED_BYTE, false, 16, 15);
+    gl.bindVertexArray(null);
+    gl.enable(gl.DEPTH_TEST);
+  }
+  initWebgl2SplatEngine();
+
+  async function syncWebglCloud(forceReload) {
+    if (!gl || !state.scene) {
+      return;
+    }
+    const sig = state.scene + "|" + state.nprPreset + "|" + (state.summary ? state.summary.total_kernels : 0) + "|" + (state.summary ? state.summary.undo_depth : 0);
+    if (!forceReload && sig === webglCacheSig && state.webglReady) {
+      return;
+    }
+    webglCacheSig = sig;
+    try {
+      const q = new URLSearchParams({ scene: state.scene, npr_preset: state.nprPreset, max_points: "46000" });
+      const resp = await fetch("/api/webgl_cloud?" + q.toString(), { method: "GET", credentials: "same-origin" });
+      if (!resp.ok) {
+        return;
+      }
+      const buf = await resp.arrayBuffer();
+      if (buf.byteLength < 20) {
+        return;
+      }
+      const dv = new DataView(buf);
+      const magic = dv.getUint32(0, true);
+      const count = dv.getUint32(4, true);
+      if (magic !== 0x33444753 || buf.byteLength < 20 + count * 16) {
+        return;
+      }
+      state.webglPivot = [dv.getFloat32(8, true), dv.getFloat32(12, true), dv.getFloat32(16, true)];
+      state.webglPointCount = count;
+      gl.bindBuffer(gl.ARRAY_BUFFER, glVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(buf, 20, count * 16), gl.STATIC_DRAW);
+      state.webglReady = true;
+    } catch (_err) {
+      // Keep graceful PNG/JPEG fallback if network/context busy
+    }
+  }
+
+  function mat3Mul(A, B) {
+    const out = new Array(9);
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        out[r * 3 + c] = A[r * 3 + 0] * B[0 * 3 + c] + A[r * 3 + 1] * B[1 * 3 + c] + A[r * 3 + 2] * B[2 * 3 + c];
+      }
+    }
+    return out;
+  }
+
+  function mat3Vec(M, v) {
+    return [
+      M[0] * v[0] + M[1] * v[1] + M[2] * v[2],
+      M[3] * v[0] + M[4] * v[1] + M[5] * v[2],
+      M[6] * v[0] + M[7] * v[1] + M[8] * v[2]
+    ];
+  }
+
+  function rodriguesMat3(axisUnit, angRad) {
+    const x = axisUnit[0], y = axisUnit[1], z = axisUnit[2];
+    const c = Math.cos(angRad), s = Math.sin(angRad), t = 1.0 - c;
+    return [
+      c + x * x * t,     x * y * t - z * s, x * z * t + y * s,
+      y * x * t + z * s, c + y * y * t,     y * z * t - x * s,
+      z * x * t - y * s, z * y * t + x * s, c + z * z * t
+    ];
+  }
+
+  function renderWebglTrackballFrame() {
+    if (!gl || !state.webglReady || !state.summary || !Array.isArray(state.summary.views)) {
+      return false;
+    }
+    const vw = state.summary.views[state.viewIdx] || state.summary.views[0];
+    if (!vw || !Array.isArray(vw.c2w)) {
+      return false;
+    }
+    const scaleRes = Math.min(1.0, 760.0 / Math.max(vw.width, vw.height));
+    const outW = Math.max(64, Math.round(vw.width * scaleRes));
+    const outH = Math.max(64, Math.round(vw.height * scaleRes));
+    if (el.webglCanvas.width !== outW || el.webglCanvas.height !== outH) {
+      el.webglCanvas.width = outW;
+      el.webglCanvas.height = outH;
+    }
+    const zoom = Math.max(0.55, Math.min(6.0, state.zoom));
+    const fx = vw.fx * scaleRes * zoom;
+    const fy = vw.fy * scaleRes * zoom;
+    const cx = outW * 0.5 + (vw.cx * scaleRes - outW * 0.5) * zoom;
+    const cy = outH * 0.5 + (vw.cy * scaleRes - outH * 0.5) * zoom;
+
+    const baseR = [
+      vw.c2w[0][0], vw.c2w[0][1], vw.c2w[0][2],
+      vw.c2w[1][0], vw.c2w[1][1], vw.c2w[1][2],
+      vw.c2w[2][0], vw.c2w[2][1], vw.c2w[2][2]
+    ];
+    const baseCtr = vw.cam_center || [vw.c2w[0][3], vw.c2w[1][3], vw.c2w[2][3]];
+    const piv = state.summary.pivot_3d || state.webglPivot;
+
+    const yawR = (state.yaw * Math.PI) / 180.0;
+    const pitchR = (state.pitch * Math.PI) / 180.0;
+    const Rz = rodriguesMat3([0.0, 0.0, 1.0], yawR);
+    const rightRaw = mat3Vec(Rz, [baseR[0], baseR[3], baseR[6]]);
+    const rLen = Math.max(Math.hypot(rightRaw[0], rightRaw[1], rightRaw[2]), 1e-8);
+    const Rp = rodriguesMat3([rightRaw[0] / rLen, rightRaw[1] / rLen, rightRaw[2] / rLen], pitchR);
+    const Rorb = mat3Mul(Rp, Rz);
+
+    const relC = [baseCtr[0] - piv[0], baseCtr[1] - piv[1], baseCtr[2] - piv[2]];
+    const rotC = mat3Vec(Rorb, relC);
+    const camCtr = [piv[0] + rotC[0], piv[1] + rotC[1], piv[2] + rotC[2]];
+    const Rc2w = mat3Mul(Rorb, baseR);
+
+    // Rw2c = transpose(Rc2w); column-major upload for GLSL mat3!
+    const Rw2cRow = [
+      Rc2w[0], Rc2w[3], Rc2w[6],
+      Rc2w[1], Rc2w[4], Rc2w[7],
+      Rc2w[2], Rc2w[5], Rc2w[8]
+    ];
+    const tw2c = [
+      -(Rw2cRow[0] * camCtr[0] + Rw2cRow[1] * camCtr[1] + Rw2cRow[2] * camCtr[2]),
+      -(Rw2cRow[3] * camCtr[0] + Rw2cRow[4] * camCtr[1] + Rw2cRow[5] * camCtr[2]),
+      -(Rw2cRow[6] * camCtr[0] + Rw2cRow[7] * camCtr[1] + Rw2cRow[8] * camCtr[2])
+    ];
+    // Convert row-major Rw2cRow into GLSL column-major Float32Array
+    const rw2cColMajor = new Float32Array([
+      Rw2cRow[0], Rw2cRow[3], Rw2cRow[6],
+      Rw2cRow[1], Rw2cRow[4], Rw2cRow[7],
+      Rw2cRow[2], Rw2cRow[5], Rw2cRow[8]
+    ]);
+
+    const bg = (state.paperGround && PAPER_BG_RGB[state.nprPreset]) ? PAPER_BG_RGB[state.nprPreset] : [1.0, 1.0, 1.0];
+    el.webglCanvas.classList.remove("hidden");
+    gl.viewport(0, 0, outW, outH);
+    gl.clearColor(bg[0], bg[1], bg[2], 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(glProg);
+    gl.uniformMatrix3fv(glUniforms.rw2c, false, rw2cColMajor);
+    gl.uniform3f(glUniforms.tw2c, tw2c[0], tw2c[1], tw2c[2]);
+    gl.uniform4f(glUniforms.intr, fx, fy, cx, cy);
+    gl.uniform2f(glUniforms.res, outW, outH);
+    gl.bindVertexArray(glVao);
+    gl.drawArrays(gl.POINTS, 0, state.webglPointCount);
+    gl.bindVertexArray(null);
+    el.hudPerf.textContent = "WebGL2 60FPS 轨迹球 (" + (state.webglPointCount / 1000).toFixed(0) + "k splats)";
+    return true;
+  }
+
   function updateCameraHud() {
     el.hudCam.textContent =
       "Yaw " + state.yaw.toFixed(0) + "° | Pitch " + state.pitch.toFixed(0) + "° | Zoom " + state.zoom.toFixed(2) + "x";
   }
 
-  function refreshViewportImage() {
+  async function refreshViewportImage() {
+    const reqId = ++state.viewportReqSeq;
     const params = new URLSearchParams();
     params.set("scene", state.scene);
     params.set("view_idx", String(state.viewIdx));
@@ -246,14 +521,47 @@
       params.set("sel", state.selectedIds.slice(0, 260).join(","));
     }
     params.set("_t", String(Date.now()));
-    setStatus("正在渲染 3DGS 视口...");
     state.breezeBusy = true;
-    el.viewportImg.src = "/api/viewport.png?" + params.toString();
     updateCameraHud();
+
+    try {
+      const resp = await fetch("/api/viewport.jpg?" + params.toString(), {
+        method: "GET",
+        credentials: "same-origin"
+      });
+      if (!resp.ok || reqId !== state.viewportReqSeq) {
+        state.breezeBusy = false;
+        return;
+      }
+      const srvMs = resp.headers.get("X-Render-Ms") || "";
+      const blob = await resp.blob();
+      if (reqId !== state.viewportReqSeq) {
+        state.breezeBusy = false;
+        return;
+      }
+      const nextUrl = URL.createObjectURL(blob);
+      el.viewportImg.dataset.pendingRevoke = state.prevBlobUrl || "";
+      state.prevBlobUrl = nextUrl;
+      el.viewportImg.src = nextUrl;
+      if (srvMs) {
+        el.hudPerf.textContent = "CUDA 渲染: " + srvMs + " ms";
+      }
+    } catch (_err) {
+      state.breezeBusy = false;
+      el.viewportImg.src = "/api/viewport.png?" + params.toString();
+    }
   }
 
   el.viewportImg.addEventListener("load", function () {
     state.breezeBusy = false;
+    const oldUrl = el.viewportImg.dataset.pendingRevoke;
+    if (oldUrl) {
+      URL.revokeObjectURL(oldUrl);
+      el.viewportImg.dataset.pendingRevoke = "";
+    }
+    if (!state.isOrbiting) {
+      el.webglCanvas.classList.add("hidden");
+    }
     state.imgNaturalW = el.viewportImg.naturalWidth || 800;
     state.imgNaturalH = el.viewportImg.naturalHeight || 800;
     el.canvas.width = state.imgNaturalW;
@@ -686,6 +994,7 @@
     }
 
     renderOrganList();
+    syncWebglCloud(false);
   }
 
   function renderOrganList() {
@@ -766,11 +1075,13 @@
     Array.from(el.toolButtons.querySelectorAll(".tool-btn")).forEach(function (b) {
       b.classList.toggle("active", b.getAttribute("data-tool") === toolName);
     });
+    el.panelOrbit.classList.toggle("hidden", toolName !== "orbit");
     el.panelSelect.classList.toggle("hidden", toolName !== "select");
     el.panelSplit.classList.toggle("hidden", toolName !== "split");
     el.panelBrush.classList.toggle("hidden", toolName !== "brush");
     el.panelSpline.classList.toggle("hidden", toolName !== "spline");
     el.panelGraft.classList.toggle("hidden", toolName !== "graft");
+    el.canvas.classList.toggle("cursor-grab", toolName === "orbit");
     drawOverlayCanvas();
   }
 
@@ -793,10 +1104,41 @@
     }
   }
 
+  // Suppress browser context menu on viewport canvas so Right-Click Drag smoothly orbits in all tools!
+  el.canvas.addEventListener("contextmenu", function (ev) {
+    ev.preventDefault();
+  });
+
+  // Smooth 60 FPS WebGL2 mouse-wheel zoom with automatic CUDA SH3/NPR snap on pause!
+  el.canvas.addEventListener("wheel", function (ev) {
+    ev.preventDefault();
+    const factor = ev.deltaY < 0 ? 1.10 : (1.0 / 1.10);
+    state.zoom = Math.max(0.55, Math.min(5.5, +(state.zoom * factor).toFixed(3)));
+    updateCameraHud();
+    renderWebglTrackballFrame();
+    if (state.wheelSnapTimer) {
+      window.clearTimeout(state.wheelSnapTimer);
+    }
+    state.wheelSnapTimer = window.setTimeout(function () {
+      refreshViewportImage();
+      fetchHandlesForPrimarySelection();
+    }, 130);
+  }, { passive: false });
+
   // Viewport Canvas Pointer Events
   el.canvas.addEventListener("mousemove", function (ev) {
     const pt = canvasPointFromEvent(ev);
     el.hudCoords.textContent = "u: " + pt[0].toFixed(0) + ", v: " + pt[1].toFixed(0);
+
+    if (state.isOrbiting) {
+      const dx = ev.clientX - state.orbitStartX;
+      const dy = ev.clientY - state.orbitStartY;
+      state.yaw = Math.max(-180, Math.min(180, state.orbitStartYaw - dx * 0.42));
+      state.pitch = Math.max(-62, Math.min(62, state.orbitStartPitch + dy * 0.34));
+      updateCameraHud();
+      renderWebglTrackballFrame();
+      return;
+    }
 
     if (state.tool === "brush" && state.isPainting) {
       state.brushStroke.push(pt);
@@ -849,6 +1191,21 @@
   }
 
   el.canvas.addEventListener("mousedown", async function (ev) {
+    const wantOrbit = (state.tool === "orbit" && ev.button === 0) || ev.button === 1 || ev.button === 2 || (ev.button === 0 && ev.altKey);
+    if (wantOrbit) {
+      ev.preventDefault();
+      stopBreezePlayback();
+      state.isOrbiting = true;
+      state.orbitStartX = ev.clientX;
+      state.orbitStartY = ev.clientY;
+      state.orbitStartYaw = state.yaw;
+      state.orbitStartPitch = state.pitch;
+      el.canvas.classList.add("cursor-grabbing");
+      ctx.clearRect(0, 0, el.canvas.width, el.canvas.height);
+      renderWebglTrackballFrame();
+      return;
+    }
+
     if (ev.button !== 0) {
       return;
     }
@@ -911,6 +1268,14 @@
   });
 
   window.addEventListener("mouseup", async function () {
+    if (state.isOrbiting) {
+      state.isOrbiting = false;
+      el.canvas.classList.remove("cursor-grabbing");
+      await refreshViewportImage();
+      await fetchHandlesForPrimarySelection();
+      return;
+    }
+
     if (state.tool === "graft" && state.isSweeping) {
       state.isSweeping = false;
       const stroke = state.sweepStroke.slice(0, 480);
@@ -1346,6 +1711,16 @@
     refreshViewportImage();
     fetchHandlesForPrimarySelection();
   });
+  const btnOrbitReset = document.getElementById("btn-orbit-reset");
+  if (btnOrbitReset) {
+    btnOrbitReset.addEventListener("click", function () {
+      state.yaw = 0;
+      state.pitch = 0;
+      state.zoom = 1.0;
+      refreshViewportImage();
+      fetchHandlesForPrimarySelection();
+    });
+  }
 
   Array.from(el.modeTabs.querySelectorAll(".mode-tab")).forEach(function (tab) {
     tab.addEventListener("click", async function () {
@@ -1381,11 +1756,11 @@
       if (state.breezeBusy) {
         return;
       }
-      state.breezeDeg = (state.breezeDeg + 15) % 360;
+      state.breezeDeg = (state.breezeDeg + 6) % 360;
       el.breezeSlider.value = String(state.breezeDeg);
       el.breezeVal.textContent = state.breezeDeg + "°";
       refreshViewportImage();
-    }, 135);
+    }, 42);
   });
 
   Array.from(el.toolButtons.querySelectorAll(".tool-btn")).forEach(function (btn) {

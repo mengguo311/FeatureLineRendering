@@ -489,6 +489,151 @@ def load_canonical_scene(
     return cloud, train_views, eval_views, float(manifest["p_med"]), trunks, curve_pts, manifest
 
 
+def load_canonical_cameras_fast(
+    scene_name: str,
+    codex_work_root: Path = Path("/home/u00134/Documents/Codex/2026-11-26/ficus-leaf-kernels-v04-hybrid-botanical/work"),
+) -> tuple[list[CalibratedBuildOrEvalView], list[CalibratedBuildOrEvalView]]:
+    """Load calibrated train & eval camera intrinsics/extrinsics in <15 ms without decompressing 37 full-res .npz images."""
+    sc = scene_name.lower()
+    dummy_rgb = np.ones((1, 1, 3), dtype=np.float32)
+    dummy_2d = np.zeros((1, 1), dtype=np.float32)
+    dummy_bool = np.zeros((1, 1), dtype=bool)
+
+    if sc == CANONICAL_SCENES[0]:
+        c2l = resolve_read_path("/mnt/hdd1/u00134/radegs_paper_reproduction_v01/c2l50_multiview05_v01")
+        cglib = resolve_read_path(Path("/home/u00134/cglib/data/full") / sc)
+        cam_file = resolve_read_path(f"/home/u00134/3dgs_line/{sc}_fragment_faces_v07/v07/cameras.json")
+        cache_p = resolve_read_path(f"/home/u00134/.gemini/antigravity/scratch/vec_spline3d_v01/outputs/cache_{sc}_c2l_views")
+        seed_cams_path = resolve_read_path(
+            f"/home/u00134/3dgs_line/tier1/out/multiscene_foundation/training/{sc}/seed_1729/checkpoints/cameras.json"
+        )
+
+        cam_lookup: dict[str, dict[str, Any]] = {}
+        if seed_cams_path.is_file():
+            for c in json.loads(seed_cams_path.read_text(encoding="utf-8")):
+                split_tag = "test" if int(c["id"]) < 16 else "train"
+                vname = f"{split_tag}_{c['img_name']}"
+                c2w_s = np.eye(4, dtype=np.float64)
+                c2w_s[:3, :3] = np.asarray(c["rotation"], dtype=np.float64)
+                c2w_s[:3, 3] = np.asarray(c["position"], dtype=np.float64)
+                w2c_s = np.linalg.inv(c2w_s)
+                cam_lookup[vname] = {
+                    "view": vname,
+                    "split": split_tag,
+                    "width": int(c["width"]),
+                    "height": int(c["height"]),
+                    "fx": float(c["fx"]),
+                    "fy": float(c["fy"]),
+                    "cx": 0.5 * float(c["width"]) - 0.5,
+                    "cy": 0.5 * float(c["height"]) - 0.5,
+                    "extrinsic": w2c_s,
+                }
+
+        for c in json.loads(cam_file.read_text(encoding="utf-8"))["cameras"]:
+            cam_lookup[c["view"]] = c
+
+        gl_flip = np.diag([1.0, -1.0, -1.0, 1.0])
+        for split_name, tf_file in (("train", "transforms_train.json"), ("test", "transforms_val.json")):
+            tf_doc = json.loads(resolve_read_path(cglib / tf_file).read_text(encoding="utf-8"))
+            fov_x = float(tf_doc["camera_angle_x"])
+            w = h = 800
+            fx = fy = 0.5 * w / math.tan(0.5 * fov_x)
+            for frame in tf_doc["frames"]:
+                stem = Path(frame["file_path"]).name
+                vname = f"{split_name}_{stem}"
+                if vname not in cam_lookup:
+                    c2w = np.asarray(frame["transform_matrix"], dtype=np.float64) @ gl_flip
+                    w2c = np.linalg.inv(c2w)
+                    cam_lookup[vname] = {
+                        "view": vname,
+                        "split": split_name,
+                        "width": w,
+                        "height": h,
+                        "fx": fx,
+                        "fy": fy,
+                        "cx": 399.5,
+                        "cy": 399.5,
+                        "extrinsic": w2c,
+                    }
+
+        def _make_cam_view(vname: str, split_s: str) -> CalibratedBuildOrEvalView:
+            meta = cam_lookup[vname]
+            w2c = np.asarray(meta["extrinsic"], dtype=np.float64)
+            c2w = np.linalg.inv(w2c)
+            return CalibratedBuildOrEvalView(
+                view_name=vname,
+                split=split_s,
+                width=int(meta["width"]),
+                height=int(meta["height"]),
+                fx=float(meta["fx"]),
+                fy=float(meta["fy"]),
+                cx=float(meta["cx"]),
+                cy=float(meta["cy"]),
+                w2c=w2c,
+                c2w=c2w,
+                cam_center=c2w[:3, 3].copy(),
+                rgb=dummy_rgb,
+                alpha=dummy_2d,
+                depth=dummy_2d,
+                front_depth=dummy_2d,
+                depth_jump=dummy_2d,
+                darkness=dummy_2d,
+                skeleton=dummy_bool,
+                edge_dt=dummy_2d,
+            )
+
+        tr_views: list[CalibratedBuildOrEvalView] = []
+        ev_views: list[CalibratedBuildOrEvalView] = []
+        loaded_names: set[str] = set()
+        inp_dir = c2l / "scenes" / sc / "inputs"
+        for npz_file in sorted(inp_dir.glob("*.npz")):
+            vn = npz_file.stem
+            if vn.startswith("train_"):
+                tr_views.append(_make_cam_view(vn, "train"))
+                loaded_names.add(vn)
+            else:
+                ev_views.append(_make_cam_view(vn, "test"))
+        if cache_p.is_dir():
+            for cfile in sorted(cache_p.glob("train_*_c2l_3dgs.npz")):
+                vn = cfile.name.replace("_c2l_3dgs.npz", "")
+                if vn not in loaded_names and vn in cam_lookup:
+                    tr_views.append(_make_cam_view(vn, "train"))
+        return tr_views, ev_views
+
+    recon_root = resolve_read_path(codex_work_root / "full_reconstruction" / sc)
+    inp_dir = recon_root / "input"
+    manifest = json.loads(resolve_read_path(inp_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    def _load_cam_only(vname: str, expected_split: str) -> CalibratedBuildOrEvalView:
+        vp = resolve_read_path(inp_dir / "views" / f"{vname}.npz")
+        with np.load(vp, allow_pickle=False) as vd:
+            return CalibratedBuildOrEvalView(
+                view_name=str(vname),
+                split=expected_split,
+                width=int(vd["width"]),
+                height=int(vd["height"]),
+                fx=float(vd["fx"]),
+                fy=float(vd["fy"]),
+                cx=float(vd["cx"]),
+                cy=float(vd["cy"]),
+                w2c=vd["w2c"].astype(np.float64),
+                c2w=vd["c2w"].astype(np.float64),
+                cam_center=vd["cam_center"].astype(np.float64),
+                rgb=dummy_rgb,
+                alpha=dummy_2d,
+                depth=dummy_2d,
+                front_depth=dummy_2d,
+                depth_jump=dummy_2d,
+                darkness=dummy_2d,
+                skeleton=dummy_bool,
+                edge_dt=dummy_2d,
+            )
+
+    tr_views = [_load_cam_only(vn, "train") for vn in manifest["train_views"]]
+    ev_views = [_load_cam_only(vn, "test") for vn in manifest["eval_views"]]
+    return tr_views, ev_views
+
+
 def export_standard_sh3_ply(path: str | Path, cloud: SceneGaussianCloud) -> Path:
     """Export standard 3DGS PLY preserving full degree-3 SH coefficients."""
     dest = resolve_write_path(path)
@@ -680,9 +825,23 @@ def load_universal_model_npz(path: str | Path) -> UniversalBotanicalModel:
         org_cam8 = d["org_cam8"]
         org_rgb = d["org_rgb"]
 
+        # Vectorized O(N log N) organ kernel slice lookup instead of O(L * N) repeated scans!
+        pos_idx = np.flatnonzero(kernel_labels >= 0).astype(np.int32)
+        if len(pos_idx) > 0 and len(org_ids) > 0:
+            order = np.argsort(kernel_labels[pos_idx], kind="mergesort")
+            sorted_idx = pos_idx[order]
+            sorted_lbl = kernel_labels[sorted_idx]
+            lo_bounds = np.searchsorted(sorted_lbl, org_ids, side="left")
+            hi_bounds = np.searchsorted(sorted_lbl, org_ids, side="right")
+        else:
+            sorted_idx = np.zeros(0, dtype=np.int32)
+            lo_bounds = np.zeros(len(org_ids), dtype=np.int64)
+            hi_bounds = np.zeros(len(org_ids), dtype=np.int64)
+
         organs: list[AdaptiveOrganPatch] = []
         for i in range(len(org_ids)):
             oid = int(org_ids[i])
+            ki_slice = sorted_idx[int(lo_bounds[i]) : int(hi_bounds[i])].copy()
             organs.append(
                 AdaptiveOrganPatch(
                     organ_id=oid,
@@ -700,7 +859,7 @@ def load_universal_model_npz(path: str | Path) -> UniversalBotanicalModel:
                     periodic_ctrl_r=org_ctrl[i].astype(np.float64),
                     apex_cusp_gamma=float(org_lwt[i, 3]),
                     camber_coef8=org_cam8[i].astype(np.float64),
-                    kernel_indices=np.flatnonzero(kernel_labels == oid).astype(np.int32),
+                    kernel_indices=ki_slice,
                     mean_rgb=org_rgb[i].astype(np.float32),
                 )
             )

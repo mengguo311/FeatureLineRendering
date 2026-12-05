@@ -84,10 +84,19 @@
         <h2 class="panel-title">交互精修与嫁接工具箱</h2>
         <div class="tool-grid" id="tool-buttons">
           <button type="button" class="tool-btn active" data-tool="select">🔍 点选 / 多选合并</button>
+          <button type="button" class="tool-btn" data-tool="orbit">🚀 60FPS 自由轨迹球</button>
           <button type="button" class="tool-btn" data-tool="split">✂️ 划线三维切分</button>
           <button type="button" class="tool-btn" data-tool="brush">🖌️ 3D 深度画笔</button>
-          <button type="button" class="tool-btn" data-tool="spline">🎯 24点样条与铰链</button>
+          <button type="button" class="tool-btn tool-btn-span2" data-tool="spline">🎯 24点三维样条与叶柄铰链精调</button>
           <button type="button" class="tool-btn tool-btn-wide" data-tool="graft">🌸 交互点选嫁接 &amp; 自定义 2D 剪影工作台</button>
+        </div>
+
+        <!-- Context Panel 0: 60 FPS WebGL2 3D Trackball Orbit -->
+        <div id="tool-panel-orbit" class="tool-subpanel hidden">
+          <p class="hint-text">按住左键自由拖拽旋转、滚轮无级缩放（在任意其他工具下也可直接按住鼠标右键 / 中键 / Alt+左键拖拽旋转！）：拖拽期间由客户端 WebGL2 以 60 FPS 零延迟渲染三维高斯点云，松手瞬间无缝对齐切换至后端 CUDA 显存常驻精渲画面。</p>
+          <div class="btn-row">
+            <button id="btn-orbit-reset" type="button" class="btn btn-secondary btn-full">🎯 复位当前相机偏航/俯仰/缩放</button>
+          </div>
         </div>
 
         <!-- Context Panel 1: Select & Merge -->
@@ -251,11 +260,13 @@
       <div class="canvas-frame" id="canvas-frame">
         <div class="stage-inner" id="stage-inner">
           <img id="viewport-img" class="viewport-img" alt="3DGS Botanical Viewport">
+          <canvas id="webgl-canvas" class="webgl-canvas hidden"></canvas>
           <canvas id="overlay-canvas" class="overlay-canvas"></canvas>
         </div>
       </div>
       <footer class="hud-bar">
         <span id="hud-status">就绪</span>
+        <span id="hud-perf" class="mono-badge perf-badge">CUDA 显存加速就绪</span>
         <span id="hud-coords" class="mono-badge">u: --, v: --</span>
         <span id="hud-cam" class="mono-badge">Yaw 0° | Pitch 0° | Zoom 1.00x</span>
       </footer>

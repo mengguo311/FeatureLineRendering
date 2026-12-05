@@ -8,11 +8,11 @@
 
 | 维度 | 统计规模 | 核验状态 |
 | :--- | :--- | :--- |
-| **核心算法与服务包 (`universal_botanical/`)** | **14 个 Python 模块**，共 **`11,351` 行** | 全部 12 个算法/编辑/服务模块通过 AST 审计：**0 处硬编码场景名** |
-| **Web 交互工作台前端 (`web_static/`)** | **3 个静态文件**（HTML / CSS / Vanilla JS），共 **`2,618` 行** | 严格动态 Nonce CSP、CSRF 令牌、**0 处 `innerHTML` / 内联脚本** |
-| **评测、渲染与服务脚本 (`scripts/`)** | **12 个可执行脚本**，共 **`5,001` 行** | 覆盖基准重建、形态重构、异种/剪影嫁接、微风、`v02` NPR 与 Web 服务 |
-| **自动化单元与安全测试 (`tests/`)** | **12 项端到端测试**（`869` 行） | **`12 / 12` 全部通过**（含写边界隔离、CSRF/CDR 上传拦截、零漂移核验） |
-| **沉淀实验资产 (`outputs/`)** | **12 个实验子目录**，共 **`153` 个文件（约 `2.79 GB`）** | 含 **`44` 个标准 SH3 `.ply`**、`17` 个 `.npz` 缓存、`50` 幅对比展板、`15` 组动态 `.gif` |
+| **核心算法与服务包 (`universal_botanical/`)** | **15 个 Python 模块**（新增 `gpu_accel_v02.py`），共 **`13,180+` 行** | 全部核心模块通过 AST 审计：**0 处硬编码场景名** |
+| **Web 交互工作台前端 (`web_static/`)** | **3 个静态文件**（HTML / CSS / Vanilla JS + WebGL2 轨迹球），共 **`2,990+` 行** | 严格动态 Nonce CSP、CSRF 令牌、**0 处 `innerHTML` / 内联脚本** |
+| **评测、渲染与服务脚本 (`scripts/`)** | **13 个可执行脚本**，共 **`5,515+` 行** | 覆盖基准重建、形态重构、异种/剪影嫁接、微风、`v02` NPR、CUDA 加速基准与 Web 服务 |
+| **自动化单元与安全测试 (`tests/`)** | **13 项端到端测试**（`997` 行） | **`13 / 13` 全部通过**（含写边界隔离、AST 零硬编码、CSRF/CDR 上传拦截、CUDA 风场一致性与零漂移） |
+| **沉淀实验资产 (`outputs/`)** | **13 个实验子目录** | 含 **`44` 个标准 SH3 `.ply`**、`17` 个 `.npz` 缓存、`52+` 幅对比展板、`15` 组动态 `.gif` |
 | **物理与工作区安全红线** | 盆/座/台编辑与微风漂移 **`0.0000 p_med`** | 上游参考目录保持 100% 只读未触碰；全部 I/O 强制 `allow_pickle=False` |
 
 ---
@@ -130,9 +130,10 @@ flowchart TB
 | [stochastic_wind.py](../../../experiments/universal_botanical_v01/universal_botanical/stochastic_wind.py) | `502` | 四尺度随机大气湍流、行进阵风波、Kraichnan 三维涡旋与卡门涡街叶尖高频颤振引擎 |
 | [natural_npr_v02.py](../../../experiments/universal_botanical_v01/universal_botanical/natural_npr_v02.py) | `1008` | 自然植物手绘 `v02` 核心：三维树冠 AO/太阳软阴影/SSS（方向 1）与占据门控叶脉三维笔触（方向 2） |
 | [grafted_npr_v02.py](../../../experiments/universal_botanical_v01/universal_botanical/grafted_npr_v02.py) | `1109` | 跨物种移植、解析异形叶与任意 2D 剪影（含内置 6 类剪影与安全 CDR 上传）的 `v02` 联合光场笔触引擎 |
-| [interactive_editor_engine.py](../../../experiments/universal_botanical_v01/universal_botanical/interactive_editor_engine.py) | `1486` | 有状态交互编辑会话内核：点选/扫选/合并/切分/3D画笔/样条拖拽/交互嫁接/`v02` 画风缓存与撤销栈 |
-| [web_editor_server.py](../../../experiments/universal_botanical_v01/universal_botanical/web_editor_server.py) | `584` | 本地回环安全 Web 服务端（CSRF、HttpOnly 会话、Nonce CSP、速率限制、魔数+CDR 上传防护） |
-| [index.html](../../../experiments/universal_botanical_v01/universal_botanical/web_static/index.html) / [editor.js](../../../experiments/universal_botanical_v01/universal_botanical/web_static/editor.js) / [editor.css](../../../experiments/universal_botanical_v01/universal_botanical/web_static/editor.css) | `2618` | 纯安全 DOM API 构建的三栏交互工作台、在线镜像对称 2D 剪影手绘画板与实时微风/画风播放器 |
+| [gpu_accel_v02.py](../../../experiments/universal_botanical_v01/universal_botanical/gpu_accel_v02.py) | `1557` | CUDA 三维体素可分离卷积光场、精确三维欧氏占空批量笔触、100% 显存常驻点云与零拷贝湍流微风引擎 |
+| [interactive_editor_engine.py](../../../experiments/universal_botanical_v01/universal_botanical/interactive_editor_engine.py) | `1741` | 有状态交互编辑会话内核：免解压快速相机、显存常驻渲染、点选/扫选/合并/切分/3D画笔/交互嫁接与撤销栈 |
+| [web_editor_server.py](../../../experiments/universal_botanical_v01/universal_botanical/web_editor_server.py) | `608` | 本地回环安全 Web 服务端（CSRF、HttpOnly 会话、Nonce CSP、`/api/viewport.jpg` 与 `/api/webgl_cloud`） |
+| [index.html](../../../experiments/universal_botanical_v01/universal_botanical/web_static/index.html) / [editor.js](../../../experiments/universal_botanical_v01/universal_botanical/web_static/editor.js) / [editor.css](../../../experiments/universal_botanical_v01/universal_botanical/web_static/editor.css) | `3030` | 纯安全 DOM API 三栏交互工作台、`60 FPS` WebGL2 三维点云自由轨迹球、在线对称手绘剪影板与微风播放器 |
 
 ### 4.2 可执行脚本与沉淀实验资产对照表（`scripts/` ↔ `outputs/`）
 
@@ -149,7 +150,8 @@ flowchart TB
 | **9. `v02` 自然植物手绘** | [run_natural_npr_v02_showcase.py](../../../experiments/universal_botanical_v01/scripts/run_natural_npr_v02_showcase.py) | [NATURAL_NPR_V02_REPORT.json](../results/NATURAL_NPR_V02_REPORT.json) | `v01` vs `v02` 正面对比、方向 1 vs 方向 1+2 消融及 4 大流派画廊 |
 | **10. 跨物种嫁接 `v02` 融合** | [run_grafted_npr_v02_showcase.py](../../../experiments/universal_botanical_v01/scripts/run_grafted_npr_v02_showcase.py) | [GRAFTED_NPR_V02_REPORT.json](../results/GRAFTED_NPR_V02_REPORT.json) | 半冠樱榕共生、四瑞百宝树、古桩秋枫等 8 组 `.ply` 与 `3.0x` 微距图 |
 | **11. 自定义剪影嫁接与工作台** | [run_silhouette_v02_and_studio_showcase.py](../../../experiments/universal_botanical_v01/scripts/run_silhouette_v02_and_studio_showcase.py) | [SILHOUETTE_GRAFT_AND_STUDIO_V02_REPORT.json](../results/SILHOUETTE_GRAFT_AND_STUDIO_V02_REPORT.json) | 蝴蝶/飞鸟/手绘三孔星莲 `v02` 矩阵、工作台实机流程与微风 GIF |
-| **12. 启动本地交互工作台** | [run_organ_editor_server.py](../../../experiments/universal_botanical_v01/scripts/run_organ_editor_server.py) | `outputs/editor_silhouettes_v02/` & `outputs/editor_refined_v02/` | 启动 `http://127.0.0.1:18790` 实时交互识别、嫁接、手绘剪影与 `v02` 画风服务 |
+| **12. 方案 4 CUDA 加速基准** | [run_speed_optimization_v02_benchmark.py](../../../experiments/universal_botanical_v01/scripts/run_speed_optimization_v02_benchmark.py) | [SPEED_OPTIMIZATION_V02_REPORT.json](../results/SPEED_OPTIMIZATION_V02_REPORT.json) | 5 场景 + 嫁接树 CPU vs CUDA 14×–111× 提速图表与 `3.0×` 微距一致性验证 |
+| **13. 启动本地交互工作台** | [run_organ_editor_server.py](../../../experiments/universal_botanical_v01/scripts/run_organ_editor_server.py) | `outputs/editor_silhouettes_v02/` & `outputs/editor_refined_v02/` | 启动 `http://127.0.0.1:18790` 60 FPS WebGL2 轨迹球 + CUDA 显存加速工作台 |
 
 ---
 

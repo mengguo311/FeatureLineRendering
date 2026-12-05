@@ -43,6 +43,15 @@ from .grafted_npr_v02 import (
     stylize_grafted_botanical_v02,
     validate_and_ingest_custom_silhouette_bytes,
 )
+from .gpu_accel_v02 import (
+    GpuResidentCloud,
+    GpuStochasticWindEngine,
+    compute_3d_botanical_light_field_gpu,
+    pack_webgl_splat_packet,
+    render_gpu_resident_frame,
+    render_universal_spline_hybrid_gpu,
+    stylize_grafted_botanical_v02_gpu,
+)
 from .morphological_resynthesis import ARCHETYPE_ORDER, ARCHETYPE_TITLES
 from .natural_npr_v02 import NATURAL_NPR_V02_PRESETS
 from .organ_xenograft_and_silhouette import (
@@ -59,6 +68,7 @@ from .recognition_refiner import (
     RefinedBotanicalRecognition,
     build_stem_kdtree,
     compute_organ_qa_and_review_queue,
+    load_cached_qa_and_midribs_v02,
     refine_universal_recognition_v02,
     refit_single_organ_patch,
 )
@@ -77,6 +87,7 @@ from .schema_and_io import (
     atomic_write_text,
     export_standard_sh3_ply,
     fit_clamped_bspline_3d,
+    load_canonical_cameras_fast,
     load_canonical_scene,
     load_universal_model_npz,
     resolve_read_path,
@@ -334,32 +345,49 @@ class BotanicalSceneEditorSession:
         self.cfg = cfg
         self.registry = registry or BotanicalStudioAssetRegistry(project_root)
 
-        _, tr_views, ev_views, _, _, v05_curves, _ = load_canonical_scene(scene_name)
-        self.all_views: list[CalibratedBuildOrEvalView] = tr_views + ev_views
-        self.train_views = tr_views
-        self.v05_raw_curves = v05_curves
-
         v02_npz = _find_cached_output(project_root, f"outputs/universal_5scene_v02/{scene_name}/model_v02_cache.npz")
         if v02_npz is not None:
+            tr_views, ev_views = load_canonical_cameras_fast(scene_name)
+            self.all_views: list[CalibratedBuildOrEvalView] = tr_views + ev_views
+            self.train_views = tr_views
+            self.v05_raw_curves = np.zeros((0, 3), dtype=np.float64)
+
             base_model = load_universal_model_npz(v02_npz)
             line_npz = _find_cached_output(project_root, f"outputs/universal_5scene_v02/{scene_name}/line_and_midrib_v02.npz")
+            midribs_cached = None
             if line_npz is not None:
                 with np.load(resolve_read_path(line_npz), allow_pickle=False) as ld:
                     c_pts = ld["curve_pts"].astype(np.float32)
                     c_roles = ld["curve_roles"].astype(np.int32)
+                    if "midribs" in ld:
+                        midribs_cached = ld["midribs"].astype(np.float32)
             else:
                 c_pts = np.zeros((0, 3), dtype=np.float32)
                 c_roles = np.zeros(0, dtype=np.int32)
-            qa_map, queue = compute_organ_qa_and_review_queue(base_model, self.train_views, c_pts.astype(np.float64), c_roles)
+
+            qa_json = _find_cached_output(project_root, f"outputs/universal_5scene_v02/{scene_name}/recognition_qa_v02.json")
+            qa_map = {}
+            queue = []
+            if qa_json is not None:
+                qa_map, queue, _ = load_cached_qa_and_midribs_v02(qa_json, midribs_cached, base_model.organs)
+            if len(qa_map) != len(base_model.organs):
+                qa_map, queue = compute_organ_qa_and_review_queue(
+                    base_model, self.train_views, c_pts.astype(np.float64), c_roles, fast_interactive=True
+                )
+
             self.rec = RefinedBotanicalRecognition(
                 model=base_model,
                 curve_pts=c_pts,
                 curve_roles=c_roles,
                 organ_qa=qa_map,
                 review_queue=queue,
-                stats={"scene": scene_name, "source": "v02_cache"},
+                stats={"scene": scene_name, "source": "v02_fast_cache"},
             )
         else:
+            _, tr_views, ev_views, _, _, v05_curves, _ = load_canonical_scene(scene_name)
+            self.all_views = tr_views + ev_views
+            self.train_views = tr_views
+            self.v05_raw_curves = v05_curves
             v01_npz = _find_cached_output(project_root, f"outputs/universal_5scene_v01/{scene_name}/model_cache.npz")
             if v01_npz is None:
                 raise FileNotFoundError(f"Model cache not found for scene '{scene_name}'.")
@@ -381,6 +409,17 @@ class BotanicalSceneEditorSession:
         self._styled_wind_rigs: dict[str, Any] = {}
         self._light_field_cache = None
 
+        # VRAM-resident clouds, zero-copy wind engines, vectorized spline caches & WebGL packet cache
+        self._gpu_raw_cloud: GpuResidentCloud | None = None
+        self._gpu_styled_clouds: dict[str, GpuResidentCloud] = {}
+        self._gpu_wind_raw: GpuStochasticWindEngine | None = None
+        self._gpu_wind_styled: dict[str, GpuStochasticWindEngine] = {}
+        self._gpu_organ_id_rgb_t: torch.Tensor | None = None
+        self._gpu_qa_rgb_t: torch.Tensor | None = None
+        self._cached_geom_overlays: dict[str, Any] | None = None
+        self._webgl_packet_cache: dict[str, bytes] = {}
+        self.last_render_ms: float = 0.0
+
         self._initial_snapshot = self._capture_snapshot("Initial v02 Recognition")
         self.undo_stack: list[EditorSnapshot] = []
         self.redo_stack: list[EditorSnapshot] = []
@@ -395,20 +434,76 @@ class BotanicalSceneEditorSession:
         self._styled_v02_cache.clear()
         self._styled_wind_rigs.clear()
         self._light_field_cache = None
+        self._gpu_raw_cloud = None
+        self._gpu_styled_clouds.clear()
+        self._gpu_wind_raw = None
+        self._gpu_wind_styled.clear()
+        self._gpu_organ_id_rgb_t = None
+        self._gpu_qa_rgb_t = None
+        self._cached_geom_overlays = None
+        self._webgl_packet_cache.clear()
+
+    def _get_gpu_raw_cloud(self) -> GpuResidentCloud:
+        if self._gpu_raw_cloud is None:
+            self._gpu_raw_cloud = GpuResidentCloud.from_model(self.rec.model, self.device)
+        return self._gpu_raw_cloud
+
+    def _get_gpu_styled_cloud(self, preset: str) -> GpuResidentCloud:
+        if preset not in self._gpu_styled_clouds:
+            st_m, _ = self.get_styled_v02_model(preset)
+            self._gpu_styled_clouds[preset] = GpuResidentCloud.from_model(st_m, self.device)
+        return self._gpu_styled_clouds[preset]
+
+    def _get_geom_overlays(self) -> dict[str, Any]:
+        if self._cached_geom_overlays is None:
+            m = self.rec.model
+            u24 = np.linspace(0.0, 1.0, 24)
+            stem_polys = [eval_clamped_bspline(ch.ctrl_points, u24)[0] for ch in m.stem_chains]
+            lam_loops_72 = (
+                np.stack([o.eval_3d_boundary_loop(n_samples=72) for o in m.organs if o.organ_kind == "LAMINAR_BLADE"], axis=0)
+                if any(o.organ_kind == "LAMINAR_BLADE" for o in m.organs)
+                else np.zeros((0, 72, 3), dtype=np.float64)
+            )
+            all_loops_48 = (
+                np.stack([o.eval_3d_boundary_loop(n_samples=48) for o in m.organs], axis=0)
+                if m.organs
+                else np.zeros((0, 48, 3), dtype=np.float64)
+            )
+            org_ids_arr = np.array([o.organ_id for o in m.organs], dtype=np.int32)
+            is_lam_arr = np.array([o.organ_kind == "LAMINAR_BLADE" for o in m.organs], dtype=bool)
+            self._cached_geom_overlays = {
+                "stem_polys": stem_polys,
+                "lam_loops_72": lam_loops_72,
+                "all_loops_48": all_loops_48,
+                "org_ids": org_ids_arr,
+                "is_lam": is_lam_arr,
+            }
+        return self._cached_geom_overlays
 
     def get_styled_v02_model(self, preset: str) -> tuple[UniversalBotanicalModel, dict[str, Any]]:
         if preset not in NATURAL_NPR_V02_PRESETS:
             raise ValueError(f"Unsupported NPR v02 preset: {preset}")
         if preset not in self._styled_v02_cache:
-            from .natural_npr_v02 import compute_3d_botanical_light_field
-            if self._light_field_cache is None:
-                self._light_field_cache = compute_3d_botanical_light_field(self.rec.model)
-            st_m, st_info = stylize_grafted_botanical_v02(
-                self.rec.model,
-                preset=preset,
-                precision_cutout_oids=self.precision_cutout_oids,
-                lf=self._light_field_cache,
-            )
+            if self.device.type == "cuda":
+                if self._light_field_cache is None:
+                    self._light_field_cache = compute_3d_botanical_light_field_gpu(self.rec.model, device=self.device)
+                st_m, st_info = stylize_grafted_botanical_v02_gpu(
+                    self.rec.model,
+                    preset=preset,
+                    precision_cutout_oids=self.precision_cutout_oids,
+                    lf=self._light_field_cache,
+                    device=self.device,
+                )
+            else:
+                from .natural_npr_v02 import compute_3d_botanical_light_field
+                if self._light_field_cache is None:
+                    self._light_field_cache = compute_3d_botanical_light_field(self.rec.model)
+                st_m, st_info = stylize_grafted_botanical_v02(
+                    self.rec.model,
+                    preset=preset,
+                    precision_cutout_oids=self.precision_cutout_oids,
+                    lf=self._light_field_cache,
+                )
             self._styled_v02_cache[preset] = (st_m, st_info)
         return self._styled_v02_cache[preset]
 
@@ -470,11 +565,13 @@ class BotanicalSceneEditorSession:
         self._invalidate_derived_caches()
 
     def _refresh_qa_fast(self) -> None:
+        self._gpu_qa_rgb_t = None
         qa_map, queue = compute_organ_qa_and_review_queue(
             self.rec.model,
             self.train_views,
             self.rec.curve_pts.astype(np.float64),
             self.rec.curve_roles,
+            fast_interactive=True,
         )
         self.rec.organ_qa = qa_map
         self.rec.review_queue = queue
@@ -515,7 +612,7 @@ class BotanicalSceneEditorSession:
             c2w[:3, 3] = cam_ctr
             w2c = np.linalg.inv(c2w)
 
-        empty2d = np.zeros((out_h, out_w), dtype=np.float32)
+        empty2d = np.zeros((1, 1), dtype=np.float32)
         return CalibratedBuildOrEvalView(
             view_name=base.view_name,
             split=base.split,
@@ -528,17 +625,30 @@ class BotanicalSceneEditorSession:
             w2c=w2c,
             c2w=c2w,
             cam_center=cam_ctr,
-            rgb=np.ones((out_h, out_w, 3), dtype=np.float32),
+            rgb=np.ones((1, 1, 3), dtype=np.float32),
             alpha=empty2d,
             depth=empty2d,
             front_depth=empty2d,
             depth_jump=empty2d,
             darkness=empty2d,
-            skeleton=np.zeros((out_h, out_w), dtype=bool),
+            skeleton=np.zeros((1, 1), dtype=bool),
             edge_dt=empty2d,
         )
 
-    def render_viewport_png(
+    def get_webgl_splat_packet(self, npr_preset: str | None = None, max_points: int = 46000) -> bytes:
+        """Return compact 16-byte/splat binary buffer for 60 FPS client-side WebGL2 3D trackball navigation."""
+        eff_npr = npr_preset if (npr_preset in ALLOWED_NPR_MODES) else self.active_npr_preset
+        cache_key = f"{eff_npr}:{max_points}"
+        if cache_key not in self._webgl_packet_cache:
+            if eff_npr in NATURAL_NPR_V02_PRESETS:
+                st_m, _ = self.get_styled_v02_model(eff_npr)
+                src_cloud = st_m.cloud
+            else:
+                src_cloud = self.rec.model.cloud
+            self._webgl_packet_cache[cache_key] = pack_webgl_splat_packet(src_cloud, self.pivot_3d, max_points=max_points)
+        return self._webgl_packet_cache[cache_key]
+
+    def render_viewport_frame(
         self,
         cam: CameraState,
         mode: str = "sh3_hybrid",
@@ -547,13 +657,16 @@ class BotanicalSceneEditorSession:
         breeze_phase_deg: float = 0.0,
         npr_preset: str | None = None,
         paper_ground: bool | None = None,
-    ) -> tuple[bytes, int, int]:
-        """Render the current 3DGS model in the requested inspection / v02 NPR mode and return PNG bytes + (W, H)."""
+        img_format: str = "png",
+    ) -> tuple[bytes, int, int, float]:
+        """VRAM-resident zero-copy 3DGS + vectorized B-spline viewport renderer returning (bytes, W, H, ms)."""
+        t0 = time.perf_counter()
         if mode not in ALLOWED_VIEW_MODES:
             mode = "sh3_hybrid"
         sel_set = set(selected_ids or [])
         vw = self.synthesize_camera(cam)
         m = self.rec.model
+        use_cuda_fast = self.device.type == "cuda"
 
         eff_npr = npr_preset if (npr_preset in ALLOWED_NPR_MODES) else self.active_npr_preset
         if mode == "npr_v02" and eff_npr == "raw_sh3":
@@ -562,61 +675,128 @@ class BotanicalSceneEditorSession:
 
         if mode == "breeze_preview":
             ph = math.radians(breeze_phase_deg)
-            if eff_npr in NATURAL_NPR_V02_PRESETS:
-                st_m, _ = self.get_styled_v02_model(eff_npr)
-                if eff_npr not in self._styled_wind_rigs:
-                    self._styled_wind_rigs[eff_npr] = build_stochastic_wind_rig(
-                        st_m, WIND_REGIME_PRESETS["lively_gusty_breeze"], seed=20261130
+            if use_cuda_fast:
+                if eff_npr in NATURAL_NPR_V02_PRESETS:
+                    st_m, _ = self.get_styled_v02_model(eff_npr)
+                    gc_s = self._get_gpu_styled_cloud(eff_npr)
+                    if eff_npr not in self._gpu_wind_styled:
+                        self._gpu_wind_styled[eff_npr] = GpuStochasticWindEngine(
+                            st_m, gc_s, WIND_REGIME_PRESETS["lively_gusty_breeze"], seed=20261130
+                        )
+                    m_def_t, c_def_t = self._gpu_wind_styled[eff_npr].step_gpu(ph)
+                    canvas = render_gpu_resident_frame(
+                        gc_s, vw, means_override_t=m_def_t, cov6_override_t=c_def_t, paper_preset=eff_npr, use_paper=use_paper
                     )
-                def_c, _, _ = step_stochastic_turbulent_wind(
-                    st_m, self._styled_wind_rigs[eff_npr], phase_rad=ph, cfg=WIND_REGIME_PRESETS["lively_gusty_breeze"]
-                )
-                rgb_f = _render_cloud_with_optional_paper(def_c, vw, self.device, eff_npr, use_paper)
-            else:
-                if self._wind_rig_cache is None:
-                    self._wind_rig_cache = build_stochastic_wind_rig(m, WIND_REGIME_PRESETS["lively_gusty_breeze"], seed=20261130)
-                def_c, _, _ = step_stochastic_turbulent_wind(
-                    m, self._wind_rig_cache, phase_rad=ph, cfg=WIND_REGIME_PRESETS["lively_gusty_breeze"]
-                )
-                rgb_f, _ = render_sh3_cloud(def_c, vw, self.device)
-            canvas = np.ascontiguousarray((np.clip(rgb_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
-        elif mode == "npr_v02" or (mode == "sh3_hybrid" and eff_npr in NATURAL_NPR_V02_PRESETS):
-            st_m, _ = self.get_styled_v02_model(eff_npr)
-            rgb_f = _render_cloud_with_optional_paper(st_m.cloud, vw, self.device, eff_npr, use_paper)
-            canvas = np.ascontiguousarray((np.clip(rgb_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
-        elif mode == "organ_ids":
-            lbl = m.kernel_labels
-            col = np.zeros((len(lbl), 3), dtype=np.float32)
-            col[lbl == LABEL_STATIC_STAND_OR_TABLE] = [0.22, 0.24, 0.28]
-            col[lbl == LABEL_BASAL_SUPPORT] = [0.33, 0.43, 0.55]
-            col[lbl == LABEL_STEM_SKELETON] = [0.76, 0.44, 0.16]
-            pos_m = lbl >= 0
-            if np.any(pos_m):
-                oids = lbl[pos_m]
-                hues = ((oids * 0.61803398875) % 1.0) * 180.0
-                sats = 175.0 + ((oids * 37) % 65)
-                vals = 195.0 + ((oids * 53) % 50)
-                hsv = np.stack([hues, sats, vals], axis=-1).astype(np.uint8).reshape(-1, 1, 3)
-                col[pos_m] = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB).reshape(-1, 3).astype(np.float32) / 255.0
-            rgb_f, _ = render_sh3_cloud(m.cloud, vw, self.device, override_rgb=col)
-            canvas = np.ascontiguousarray((np.clip(rgb_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
-        elif mode == "qa_confidence":
-            col = m.cloud.rgb_dc.copy() * 0.35 + 0.18
-            for org in m.organs:
-                qa = self.rec.organ_qa.get(org.organ_id)
-                cf = qa.confidence if qa is not None else 0.90
-                if qa is not None and qa.flags:
-                    c_q = np.array([0.96, 0.28, 0.22], dtype=np.float32) if cf < 0.72 else np.array([0.96, 0.66, 0.16], dtype=np.float32)
                 else:
-                    c_q = np.array([0.18, 0.76, 0.46], dtype=np.float32)
-                col[org.kernel_indices] = c_q[None, :]
-            rgb_f, _ = render_sh3_cloud(m.cloud, vw, self.device, override_rgb=col)
-            canvas = np.ascontiguousarray((np.clip(rgb_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
+                    gc_r = self._get_gpu_raw_cloud()
+                    if self._gpu_wind_raw is None:
+                        self._gpu_wind_raw = GpuStochasticWindEngine(
+                            m, gc_r, WIND_REGIME_PRESETS["lively_gusty_breeze"], seed=20261130
+                        )
+                    m_def_t, c_def_t = self._gpu_wind_raw.step_gpu(ph)
+                    canvas = render_gpu_resident_frame(gc_r, vw, means_override_t=m_def_t, cov6_override_t=c_def_t)
+            else:
+                if eff_npr in NATURAL_NPR_V02_PRESETS:
+                    st_m, _ = self.get_styled_v02_model(eff_npr)
+                    if eff_npr not in self._styled_wind_rigs:
+                        self._styled_wind_rigs[eff_npr] = build_stochastic_wind_rig(
+                            st_m, WIND_REGIME_PRESETS["lively_gusty_breeze"], seed=20261130
+                        )
+                    def_c, _, _ = step_stochastic_turbulent_wind(
+                        st_m, self._styled_wind_rigs[eff_npr], phase_rad=ph, cfg=WIND_REGIME_PRESETS["lively_gusty_breeze"]
+                    )
+                    rgb_f = _render_cloud_with_optional_paper(def_c, vw, self.device, eff_npr, use_paper)
+                else:
+                    if self._wind_rig_cache is None:
+                        self._wind_rig_cache = build_stochastic_wind_rig(m, WIND_REGIME_PRESETS["lively_gusty_breeze"], seed=20261130)
+                    def_c, _, _ = step_stochastic_turbulent_wind(
+                        m, self._wind_rig_cache, phase_rad=ph, cfg=WIND_REGIME_PRESETS["lively_gusty_breeze"]
+                    )
+                    rgb_f, _ = render_sh3_cloud(def_c, vw, self.device)
+                canvas = np.ascontiguousarray((np.clip(rgb_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
+
+        elif mode == "npr_v02" or (mode == "sh3_hybrid" and eff_npr in NATURAL_NPR_V02_PRESETS):
+            if use_cuda_fast:
+                gc_s = self._get_gpu_styled_cloud(eff_npr)
+                canvas = render_gpu_resident_frame(gc_s, vw, paper_preset=eff_npr, use_paper=use_paper)
+            else:
+                st_m, _ = self.get_styled_v02_model(eff_npr)
+                rgb_f = _render_cloud_with_optional_paper(st_m.cloud, vw, self.device, eff_npr, use_paper)
+                canvas = np.ascontiguousarray((np.clip(rgb_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
+
+        elif mode == "organ_ids":
+            if use_cuda_fast:
+                if self._gpu_organ_id_rgb_t is None:
+                    lbl = m.kernel_labels
+                    col = np.zeros((len(lbl), 3), dtype=np.float32)
+                    col[lbl == LABEL_STATIC_STAND_OR_TABLE] = [0.22, 0.24, 0.28]
+                    col[lbl == LABEL_BASAL_SUPPORT] = [0.33, 0.43, 0.55]
+                    col[lbl == LABEL_STEM_SKELETON] = [0.76, 0.44, 0.16]
+                    pos_m = lbl >= 0
+                    if np.any(pos_m):
+                        oids = lbl[pos_m]
+                        hues = ((oids * 0.61803398875) % 1.0) * 180.0
+                        sats = 175.0 + ((oids * 37) % 65)
+                        vals = 195.0 + ((oids * 53) % 50)
+                        hsv = np.stack([hues, sats, vals], axis=-1).astype(np.uint8).reshape(-1, 1, 3)
+                        col[pos_m] = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB).reshape(-1, 3).astype(np.float32) / 255.0
+                    self._gpu_organ_id_rgb_t = torch.as_tensor(col, dtype=torch.float32, device=self.device)
+                canvas = render_gpu_resident_frame(self._get_gpu_raw_cloud(), vw, override_rgb_t=self._gpu_organ_id_rgb_t)
+            else:
+                lbl = m.kernel_labels
+                col = np.zeros((len(lbl), 3), dtype=np.float32)
+                col[lbl == LABEL_STATIC_STAND_OR_TABLE] = [0.22, 0.24, 0.28]
+                col[lbl == LABEL_BASAL_SUPPORT] = [0.33, 0.43, 0.55]
+                col[lbl == LABEL_STEM_SKELETON] = [0.76, 0.44, 0.16]
+                pos_m = lbl >= 0
+                if np.any(pos_m):
+                    oids = lbl[pos_m]
+                    hues = ((oids * 0.61803398875) % 1.0) * 180.0
+                    sats = 175.0 + ((oids * 37) % 65)
+                    vals = 195.0 + ((oids * 53) % 50)
+                    hsv = np.stack([hues, sats, vals], axis=-1).astype(np.uint8).reshape(-1, 1, 3)
+                    col[pos_m] = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB).reshape(-1, 3).astype(np.float32) / 255.0
+                rgb_f, _ = render_sh3_cloud(m.cloud, vw, self.device, override_rgb=col)
+                canvas = np.ascontiguousarray((np.clip(rgb_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
+
+        elif mode == "qa_confidence":
+            if use_cuda_fast:
+                if self._gpu_qa_rgb_t is None:
+                    col = m.cloud.rgb_dc.copy() * 0.35 + 0.18
+                    for org in m.organs:
+                        qa = self.rec.organ_qa.get(org.organ_id)
+                        cf = qa.confidence if qa is not None else 0.90
+                        if qa is not None and qa.flags:
+                            c_q = np.array([0.96, 0.28, 0.22], dtype=np.float32) if cf < 0.72 else np.array([0.96, 0.66, 0.16], dtype=np.float32)
+                        else:
+                            c_q = np.array([0.18, 0.76, 0.46], dtype=np.float32)
+                        col[org.kernel_indices] = c_q[None, :]
+                    self._gpu_qa_rgb_t = torch.as_tensor(col, dtype=torch.float32, device=self.device)
+                canvas = render_gpu_resident_frame(self._get_gpu_raw_cloud(), vw, override_rgb_t=self._gpu_qa_rgb_t)
+            else:
+                col = m.cloud.rgb_dc.copy() * 0.35 + 0.18
+                for org in m.organs:
+                    qa = self.rec.organ_qa.get(org.organ_id)
+                    cf = qa.confidence if qa is not None else 0.90
+                    if qa is not None and qa.flags:
+                        c_q = np.array([0.96, 0.28, 0.22], dtype=np.float32) if cf < 0.72 else np.array([0.96, 0.66, 0.16], dtype=np.float32)
+                    else:
+                        c_q = np.array([0.18, 0.76, 0.46], dtype=np.float32)
+                    col[org.kernel_indices] = c_q[None, :]
+                rgb_f, _ = render_sh3_cloud(m.cloud, vw, self.device, override_rgb=col)
+                canvas = np.ascontiguousarray((np.clip(rgb_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
+
         else:
-            rgb_f, _ = render_universal_spline_hybrid(m, vw, self.device)
-            if mode == "line_assets":
-                rgb_f = 0.44 * rgb_f + 0.56
-            canvas = np.ascontiguousarray((np.clip(rgb_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
+            if use_cuda_fast:
+                ov = self._get_geom_overlays()
+                canvas = render_universal_spline_hybrid_gpu(
+                    self._get_gpu_raw_cloud(), ov["lam_loops_72"], vw, dim_for_lines=(mode == "line_assets")
+                )
+            else:
+                rgb_f, _ = render_universal_spline_hybrid(m, vw, self.device)
+                if mode == "line_assets":
+                    rgb_f = 0.44 * rgb_f + 0.56
+                canvas = np.ascontiguousarray((np.clip(rgb_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
 
         R, t = vw.w2c[:3, :3], vw.w2c[:3, 3]
 
@@ -635,43 +815,92 @@ class BotanicalSceneEditorSession:
                 elif rl == LINE_ROLE_STEM_AXIS:
                     cv2.circle(canvas, (int(u[idx_c]), int(v[idx_c])), 2, (240, 115, 20), -1, cv2.LINE_AA)
 
-        # In pure NPR art mode (`npr_v02`), only draw wireframe overlays if user explicitly checked splines or selected organs!
         draw_all_splines = (show_splines and mode != "npr_v02") or (mode == "line_assets")
         if mode != "breeze_preview" and (draw_all_splines or sel_set):
-            if draw_all_splines:
-                for ch in m.stem_chains:
-                    ps, _ = eval_clamped_bspline(ch.ctrl_points, np.linspace(0.0, 1.0, 24))
+            ov = self._get_geom_overlays()
+            if draw_all_splines and ov["stem_polys"]:
+                stem_uv_list = []
+                for ps in ov["stem_polys"]:
                     Xs = ps @ R.T + t[None, :]
                     if np.all(Xs[:, 2] > 0.10):
-                        uvs = np.rint(np.column_stack([vw.fx * Xs[:, 0] / Xs[:, 2] + vw.cx, vw.fy * Xs[:, 1] / Xs[:, 2] + vw.cy])).astype(np.int32)
-                        cv2.polylines(canvas, [uvs], False, (240, 120, 20), 2, cv2.LINE_AA)
+                        stem_uv_list.append(
+                            np.rint(np.column_stack([vw.fx * Xs[:, 0] / Xs[:, 2] + vw.cx, vw.fy * Xs[:, 1] / Xs[:, 2] + vw.cy])).astype(np.int32)
+                        )
+                if stem_uv_list:
+                    cv2.polylines(canvas, stem_uv_list, False, (240, 120, 20), 2, cv2.LINE_AA)
 
-            for org in m.organs:
-                is_sel = org.organ_id in sel_set
-                if not (is_sel or draw_all_splines):
-                    continue
-                if org.organ_kind == "LAMINAR_BLADE" or is_sel:
-                    lp = org.eval_3d_boundary_loop(n_samples=48)
-                    Xl = lp @ R.T + t[None, :]
-                    if np.all(Xl[:, 2] > 0.10):
-                        uvl = np.rint(np.column_stack([vw.fx * Xl[:, 0] / Xl[:, 2] + vw.cx, vw.fy * Xl[:, 1] / Xl[:, 2] + vw.cy])).astype(np.int32)
-                        if is_sel:
-                            cv2.polylines(canvas, [uvl], True, (255, 230, 0), 3, cv2.LINE_AA)
-                            cv2.polylines(canvas, [uvl], True, (15, 25, 35), 1, cv2.LINE_AA)
-                        elif draw_all_splines:
-                            cv2.polylines(canvas, [uvl], True, (24, 170, 88), 1, cv2.LINE_AA)
+            loops_48 = ov["all_loops_48"]
+            if len(loops_48) > 0:
+                Xl_all = loops_48 @ R.T + t[None, None, :]  # (L, 48, 3) single batched matmul!
+                ok_l = np.all(Xl_all[:, :, 2] > 0.10, axis=1)
+                oids_arr = ov["org_ids"]
+                is_lam_arr = ov["is_lam"]
+                sel_mask = np.isin(oids_arr, list(sel_set)) if sel_set else np.zeros(len(oids_arr), dtype=bool)
 
-                if mode == "line_assets" or (is_sel and mode != "npr_v02"):
+                if draw_all_splines:
+                    green_idx = np.flatnonzero(ok_l & is_lam_arr & (~sel_mask))
+                    if len(green_idx) > 0:
+                        Xg = Xl_all[green_idx]
+                        uvg = np.rint(np.stack([vw.fx * Xg[:, :, 0] / Xg[:, :, 2] + vw.cx, vw.fy * Xg[:, :, 1] / Xg[:, :, 2] + vw.cy], axis=-1)).astype(np.int32)
+                        cv2.polylines(canvas, list(uvg), True, (24, 170, 88), 1, cv2.LINE_AA)
+
+                sel_idx = np.flatnonzero(ok_l & sel_mask)
+                if len(sel_idx) > 0:
+                    Xs_sel = Xl_all[sel_idx]
+                    uvs_sel = np.rint(np.stack([vw.fx * Xs_sel[:, :, 0] / Xs_sel[:, :, 2] + vw.cx, vw.fy * Xs_sel[:, :, 1] / Xs_sel[:, :, 2] + vw.cy], axis=-1)).astype(np.int32)
+                    sel_polys = list(uvs_sel)
+                    cv2.polylines(canvas, sel_polys, True, (255, 230, 0), 3, cv2.LINE_AA)
+                    cv2.polylines(canvas, sel_polys, True, (15, 25, 35), 1, cv2.LINE_AA)
+
+            if mode == "line_assets" or (sel_set and mode != "npr_v02"):
+                target_orgs = m.organs if mode == "line_assets" else [o for o in m.organs if o.organ_id in sel_set]
+                for org in target_orgs:
                     qa = self.rec.organ_qa.get(org.organ_id)
                     if qa is not None and len(qa.midrib_3d) >= 2:
                         Xm = qa.midrib_3d.astype(np.float64) @ R.T + t[None, :]
                         if np.all(Xm[:, 2] > 0.10):
+                            is_s = org.organ_id in sel_set
                             uvm = np.rint(np.column_stack([vw.fx * Xm[:, 0] / Xm[:, 2] + vw.cx, vw.fy * Xm[:, 1] / Xm[:, 2] + vw.cy])).astype(np.int32)
-                            cv2.polylines(canvas, [uvm], False, (0, 210, 255) if is_sel else (30, 125, 240), 2 if is_sel else 1, cv2.LINE_AA)
+                            cv2.polylines(canvas, [uvm], False, (0, 210, 255) if is_s else (30, 125, 240), 2 if is_s else 1, cv2.LINE_AA)
 
-        buf = io.BytesIO()
-        Image.fromarray(canvas).save(buf, format="PNG", compress_level=3)
-        return buf.getvalue(), vw.width, vw.height
+        bgr = cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR)
+        if img_format == "jpeg":
+            ok_enc, enc_arr = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        else:
+            ok_enc, enc_arr = cv2.imencode(".png", bgr, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+        if not ok_enc:
+            buf = io.BytesIO()
+            Image.fromarray(canvas).save(buf, format="PNG", compress_level=1)
+            out_bytes = buf.getvalue()
+        else:
+            out_bytes = enc_arr.tobytes()
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.last_render_ms = round(elapsed_ms, 2)
+        return out_bytes, vw.width, vw.height, self.last_render_ms
+
+    def render_viewport_png(
+        self,
+        cam: CameraState,
+        mode: str = "sh3_hybrid",
+        selected_ids: list[int] | None = None,
+        show_splines: bool = True,
+        breeze_phase_deg: float = 0.0,
+        npr_preset: str | None = None,
+        paper_ground: bool | None = None,
+    ) -> tuple[bytes, int, int]:
+        """Lossless PNG viewport wrapper (fast cv2 PNG level-1 encode + GPU-resident rasterizer)."""
+        png_bytes, w, h, _ = self.render_viewport_frame(
+            cam=cam,
+            mode=mode,
+            selected_ids=selected_ids,
+            show_splines=show_splines,
+            breeze_phase_deg=breeze_phase_deg,
+            npr_preset=npr_preset,
+            paper_ground=paper_ground,
+            img_format="png",
+        )
+        return png_bytes, w, h
 
     def get_organ_projected_handles(self, organ_id: int, cam: CameraState) -> dict[str, Any] | None:
         """Project a selected organ's 24 periodic B-spline controls & p_base hinge into active viewport (u, v)."""
@@ -1467,9 +1696,23 @@ class BotanicalSceneEditorSession:
             "mean_confidence": round(float(np.mean([q.confidence for q in self.rec.organ_qa.values()])), 3) if self.rec.organ_qa else 1.0,
             "undo_depth": len(self.undo_stack),
             "redo_depth": len(self.redo_stack),
+            "pivot_3d": np.round(self.pivot_3d, 6).tolist(),
+            "gpu_accel": self.device.type == "cuda",
             "studio_catalog": self.registry.catalog_payload(),
             "views": [
-                {"view_idx": i, "view_name": v.view_name, "split": v.split}
+                {
+                    "view_idx": i,
+                    "view_name": v.view_name,
+                    "split": v.split,
+                    "width": int(v.width),
+                    "height": int(v.height),
+                    "fx": round(float(v.fx), 3),
+                    "fy": round(float(v.fy), 3),
+                    "cx": round(float(v.cx), 3),
+                    "cy": round(float(v.cy), 3),
+                    "c2w": np.round(v.c2w, 6).tolist(),
+                    "cam_center": np.round(v.cam_center, 6).tolist(),
+                }
                 for i, v in enumerate(self.all_views)
             ],
             "review_queue": [

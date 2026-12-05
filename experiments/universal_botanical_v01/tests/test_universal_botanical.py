@@ -864,6 +864,134 @@ class TestUniversalBotanicalV01(unittest.TestCase):
         self.assertEqual(r_vp.status_code, 200)
         self.assertTrue(r_vp.data.startswith(b"\x89PNG"))
 
+    def test_gpu_accel_v02_light_field_strokes_wind_and_webgl_packet(self) -> None:
+        import ast
+        import struct
+        import torch
+        from universal_botanical.gpu_accel_v02 import (
+            GpuResidentCloud,
+            GpuStochasticWindEngine,
+            compute_3d_botanical_light_field_gpu,
+            pack_webgl_splat_packet,
+            stylize_grafted_botanical_v02_gpu,
+        )
+        from universal_botanical.natural_npr_v02 import NATURAL_NPR_V02_PRESETS
+        from universal_botanical.stochastic_wind import (
+            WIND_REGIME_PRESETS,
+            build_stochastic_wind_rig,
+            step_stochastic_turbulent_wind,
+        )
+        from universal_botanical.web_editor_server import create_editor_app
+
+        proj_root = Path(__file__).resolve().parents[1]
+        pkg_dir = proj_root / "universal_botanical"
+        scene_words = {"ficus", "brassica", "bonsai", "garden", "flowers"}
+
+        # 1. AST zero-scene-literal audit across all core modules including gpu_accel_v02.py
+        for py_p in sorted(pkg_dir.glob("*.py")):
+            tree = ast.parse(py_p.read_text(encoding="utf-8"), filename=str(py_p))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and py_p.name == "schema_and_io.py" and node.name == "load_canonical_scene":
+                    continue
+                if isinstance(node, ast.Assign) and py_p.name == "schema_and_io.py":
+                    if any(isinstance(t, ast.Name) and t.id == "CANONICAL_SCENES" for t in node.targets):
+                        continue
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    low = node.value.strip().lower()
+                    if low in scene_words:
+                        # Exempt only schema_and_io CANONICAL_SCENES / load_canonical_scene
+                        if py_p.name != "schema_and_io.py":
+                            self.fail(f"Forbidden scene-name literal '{node.value}' found in {py_p.name}")
+
+        # 2. Build synthetic multi-domain botanical model with laminar blades, volumetric cluster & sky floaters
+        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        rng = np.random.default_rng(2026)
+        p_sup = np.column_stack([rng.uniform(-0.14, 0.14, 24), rng.uniform(-0.14, 0.14, 24), rng.uniform(-0.32, -0.12, 24)])
+        p_stem = np.column_stack([np.zeros(16), np.zeros(16), np.linspace(-0.12, 0.18, 16)])
+        p_flt = np.column_stack([rng.uniform(-0.9, 0.9, 6), rng.uniform(-0.9, 0.9, 6), np.full(6, 1.05)])
+
+        org_pts = []
+        org_recs = []
+        lbls = [
+            np.full(24, LABEL_BASAL_SUPPORT, dtype=np.int32),
+            np.full(16, LABEL_STEM_SKELETON, dtype=np.int32),
+        ]
+        for oid in range(3):
+            ctr = np.array([0.09 * np.cos(oid * 2.0), 0.09 * np.sin(oid * 2.0), 0.06 + 0.07 * oid])
+            po = ctr[None, :] + np.column_stack([rng.uniform(-0.045, 0.045, 40), rng.uniform(-0.024, 0.024, 40), np.zeros(40)])
+            org_pts.append(po)
+            lbls.append(np.full(40, oid, dtype=np.int32))
+            kind = "LAMINAR_BLADE" if oid < 2 else "VOLUMETRIC_CLUSTER"
+            org_recs.append({
+                "organ_id": oid, "organ_kind": kind, "visibility_tier": "OUTER_ENCLOSED",
+                "active_kernel_count": 40, "centroid": ctr,
+                "e1": np.array([1.0, 0.0, 0.0]), "e2": np.array([0.0, 1.0, 0.0]), "e3": np.array([0.0, 0.0, 1.0]),
+                "length": 0.10, "width": 0.05, "thickness": 0.0025 if kind == "LAMINAR_BLADE" else 0.030,
+                "mean_vis_views": 8.0, "enclosed_kernel_frac": 0.92, "mean_rgb": np.array([0.24, 0.64, 0.26], dtype=np.float32),
+            })
+        lbls.append(np.full(6, 0, dtype=np.int32))
+        means = np.vstack([p_sup, p_stem] + org_pts + [p_flt]).astype(np.float32)
+        n = len(means)
+        scales = np.full((n, 3), 0.003, dtype=np.float32)
+        quats = np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (n, 1))
+        opac = np.full(n, 0.90, dtype=np.float32)
+        opac[-6:] = 0.032
+        rgb = np.tile(np.array([[0.24, 0.64, 0.26]], dtype=np.float32), (n, 1))
+        shs = np.zeros((n, 16, 3), dtype=np.float32)
+        cloud = SceneGaussianCloud(means, scales, quats, build_cov6_from_sq(scales, quats), np.tile([[0.0, 0.0, 1.0]], (n, 1)).astype(np.float32), opac, rgb, shs)
+        labels = np.concatenate(lbls)
+        sup = BasalSupportModel("AXISYMMETRIC_LATHE", np.zeros((0, 3), np.float32), np.zeros((0, 3), np.int32), -0.12, -0.32, labels == LABEL_BASAL_SUPPORT, np.zeros(n, bool))
+        model = fit_universal_organ_patches_and_kinematic_graph("unit_gpu_test", cloud, labels, org_recs, sup, [], 0.003, UniversalBotanicalConfig())
+
+        lf_gpu = compute_3d_botanical_light_field_gpu(model, device=dev)
+        self.assertTrue(np.all(np.isfinite(lf_gpu.normals_smooth)))
+        self.assertTrue(np.all(lf_gpu.floater_mask[-6:]))
+
+        for preset in NATURAL_NPR_V02_PRESETS:
+            st_m, st_info = stylize_grafted_botanical_v02_gpu(model, preset=preset, precision_cutout_oids={0}, lf=lf_gpu, device=dev)
+            self.assertEqual(st_info["precision_cutout_scions_styled"], 1)
+            self.assertEqual(st_info["resampled_blade_scions_styled"], 1)
+            self.assertEqual(st_info["regularized_dab_scions_styled"], 1)
+            self.assertTrue(np.array_equal(st_m.cloud.cov6[:24], model.cloud.cov6[:24]))
+
+        # 3. Verify GpuStochasticWindEngine exact parity with CPU step_stochastic_turbulent_wind & 0.0000 static drift
+        w_cfg = WIND_REGIME_PRESETS["lively_gusty_breeze"]
+        gc = GpuResidentCloud.from_model(model, dev)
+        g_wind = GpuStochasticWindEngine(model, gc, w_cfg, seed=20261130)
+        m_gpu_t, c_gpu_t = g_wind.step_gpu(1.15)
+        m_gpu = m_gpu_t.cpu().numpy()
+        c_gpu = c_gpu_t.cpu().numpy()
+
+        c_rig = build_stochastic_wind_rig(model, cfg=w_cfg, seed=20261130)
+        def_cpu, _, _ = step_stochastic_turbulent_wind(model, c_rig, phase_rad=1.15, cfg=w_cfg)
+
+        self.assertEqual(float(np.max(np.abs(m_gpu[:24] - model.cloud.means[:24]))), 0.0)
+        self.assertEqual(float(np.max(np.abs(c_gpu[:24] - model.cloud.cov6[:24]))), 0.0)
+        self.assertLess(float(np.max(np.abs(m_gpu - def_cpu.means))), 1e-4)
+        self.assertLess(float(np.max(np.abs(c_gpu - def_cpu.cov6))), 1e-4)
+
+        # 4. Verify WebGL binary packet & /api/viewport.jpg + /api/webgl_cloud HTTP endpoints
+        pkt = pack_webgl_splat_packet(model.cloud, np.array([0.0, 0.0, 0.05]), max_points=5000)
+        magic, cnt, px, py, pz = struct.unpack("<IIfff", pkt[:20])
+        self.assertEqual(magic, 0x33444753)
+        self.assertGreater(cnt, 20)
+        self.assertEqual(len(pkt), 20 + 16 * cnt)
+
+        app = create_editor_app(project_root=proj_root, default_scene="bonsai")
+        client = app.test_client()
+        client.get("/")
+        r_jpg = client.get("/api/viewport.jpg?mode=npr_v02&npr_preset=oga_ghibli_gouache&view_idx=0")
+        self.assertEqual(r_jpg.status_code, 200)
+        self.assertTrue(r_jpg.data.startswith(b"\xff\xd8"))
+        self.assertIsNotNone(r_jpg.headers.get("X-Render-Ms"))
+
+        r_wgl = client.get("/api/webgl_cloud?max_points=12000")
+        self.assertEqual(r_wgl.status_code, 200)
+        self.assertEqual(r_wgl.headers.get("X-Content-Type-Options"), "nosniff")
+        mg2, cnt2 = struct.unpack("<II", r_wgl.data[:8])
+        self.assertEqual(mg2, 0x33444753)
+        self.assertLessEqual(cnt2, 12000)
+
 
 if __name__ == "__main__":
     unittest.main()

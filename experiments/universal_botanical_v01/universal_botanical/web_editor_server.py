@@ -146,13 +146,13 @@ def create_editor_app(
         if request.method not in ("GET", "POST"):
             return jsonify({"error": "Method not allowed"}), 405
 
-        # 2. Per-IP sliding-window rate limiter (300 requests / 60s for smooth interactive viewport & breeze updates)
+        # 2. Per-IP sliding-window rate limiter (1800 requests / 60s for 30 FPS GPU breeze & interactive viewport updates)
         client_ip = request.remote_addr or "127.0.0.1"
         now = time.monotonic()
         dq = rate_buckets.setdefault(client_ip, deque())
         while dq and (now - dq[0]) > 60.0:
             dq.popleft()
-        if len(dq) >= 300:
+        if len(dq) >= 1800:
             return jsonify({"error": "Rate limit exceeded; slow down requests."}), 429
         dq.append(now)
 
@@ -236,8 +236,7 @@ def create_editor_app(
             payload["available_scenes"] = list(ALLOWED_SCENES)
         return jsonify(payload)
 
-    @app.route("/api/viewport.png", methods=["GET"])
-    def api_viewport_png() -> Response:
+    def _handle_viewport_request(img_format: str) -> Response:
         _ensure_local_auth_session()
         sc = request.args.get("scene", "").lower().strip()
         mode = request.args.get("mode", "sh3_hybrid").strip()
@@ -265,7 +264,7 @@ def create_editor_app(
 
         with state_lock:
             ed = _get_editor(sc if sc in ALLOWED_SCENES else None)
-            png_bytes, w, h = ed.render_viewport_png(
+            enc_bytes, w, h, render_ms = ed.render_viewport_frame(
                 cam=cam,
                 mode=mode,
                 selected_ids=sel_ids,
@@ -273,10 +272,35 @@ def create_editor_app(
                 breeze_phase_deg=breeze_deg,
                 npr_preset=npr_preset,
                 paper_ground=paper_ground,
+                img_format=img_format,
             )
-        resp = Response(png_bytes, mimetype="image/png")
+        mime = "image/jpeg" if img_format == "jpeg" else "image/png"
+        resp = Response(enc_bytes, mimetype=mime)
         resp.headers["X-Viewport-Width"] = str(w)
         resp.headers["X-Viewport-Height"] = str(h)
+        resp.headers["X-Render-Ms"] = f"{render_ms:.2f}"
+        return resp
+
+    @app.route("/api/viewport.png", methods=["GET"])
+    def api_viewport_png() -> Response:
+        return _handle_viewport_request("png")
+
+    @app.route("/api/viewport.jpg", methods=["GET"])
+    def api_viewport_jpg() -> Response:
+        return _handle_viewport_request("jpeg")
+
+    @app.route("/api/webgl_cloud", methods=["GET"])
+    def api_webgl_cloud() -> Response:
+        _ensure_local_auth_session()
+        sc = request.args.get("scene", "").lower().strip()
+        npr_arg = request.args.get("npr_preset", "").strip()
+        npr_preset = npr_arg if (npr_arg in ALLOWED_NPR_MODES) else None
+        max_pts = int(_clamp_finite(request.args.get("max_points", 46000), 4000, 90000, 46000))
+        with state_lock:
+            ed = _get_editor(sc if sc in ALLOWED_SCENES else None)
+            pkt = ed.get_webgl_splat_packet(npr_preset=npr_preset, max_points=max_pts)
+        resp = Response(pkt, mimetype="application/octet-stream")
+        resp.headers["X-Content-Type-Options"] = "nosniff"
         return resp
 
     @app.route("/api/organ/handles", methods=["POST"])
