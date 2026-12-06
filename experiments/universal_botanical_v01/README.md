@@ -52,4 +52,10 @@ CUDA_VISIBLE_DEVICES=1 $PY scripts/run_silhouette_v02_and_studio_showcase.py
 
 # 13. Run Plan 4 CUDA Speed Optimization & CPU-vs-CUDA Visual Parity Benchmark (5 Scenes + Grafted Chimera)
 CUDA_VISIBLE_DEVICES=1 $PY scripts/run_speed_optimization_v02_benchmark.py
+
+# 14. Render 5 Flagship Project Showcase Bundles (.webm / .mp4 / .gif / _poster.png)
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_project_flagship_showcases.py
+
+# 15. Run Bidirectional Head-to-Head Benchmark vs. LeafFit (Eurographics 2026)
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_leaffit_vs_ours_benchmark.py --leaffit-repo-dir /path/to/leaf_fit
 ```

@@ -1,0 +1,239 @@
+{
+  "rubber_tree": {
+    "title": "Rubber Tree (LeafFit Official · 123k)",
+    "source_dataset": "LeafFit Official (Eurographics 2026)",
+    "raw_gaussians": 122545,
+    "raw_ply_mb": 29.45,
+    "leaffit_seg": {
+      "seg_time_ms": 1431.64,
+      "detected_apexes": 15,
+      "segmented_leaves": 15,
+      "stem_cylinders": 157,
+      "up_axis": [
+        0.23378757214466797,
+        -0.03616333683703055,
+        -0.9716149361653068
+      ]
+    },
+    "leaffit_mls": {
+      "mls_fit_time_ms": 3534.2,
+      "template_double_sided_verts": 2008,
+      "template_double_sided_faces": 3702,
+      "mls_control_points_K": 32,
+      "instanced_leaves_L": 15,
+      "asset_size_mb": 0.222,
+      "chamfer_l1_world": 0.03691,
+      "mls_pytorch_parity_max_diff": 0.0012321
+    },
+    "leaffit_eval": {
+      "psnr_db": 17.25,
+      "ssim": 0.8312,
+      "silhouette_iou_pct": 86.07,
+      "sky_gap_and_hole_preservation_pct": 90.97
+    },
+    "ours_hybrid_eval": {
+      "psnr_db": 28.18,
+      "ssim": 0.9814,
+      "silhouette_iou_pct": 95.98,
+      "sky_gap_and_hole_preservation_pct": 100.0
+    },
+    "ours_sh3_ply_mb": 28.98,
+    "ours_npr_v02_cuda_ms": 449.99
+  },
+  "cotton_rose": {
+    "title": "Cotton Rose (LeafFit Multi-Lobe · 106k)",
+    "source_dataset": "LeafFit Official (Eurographics 2026)",
+    "raw_gaussians": 106250,
+    "raw_ply_mb": 25.54,
+    "leaffit_seg": {
+      "seg_time_ms": 1634.06,
+      "detected_apexes": 22,
+      "segmented_leaves": 14,
+      "stem_cylinders": 220,
+      "up_axis": [
+        -0.26504251986635224,
+        -0.9638328676661968,
+        0.027904585093668482
+      ]
+    },
+    "leaffit_mls": {
+      "mls_fit_time_ms": 2323.59,
+      "template_double_sided_verts": 2010,
+      "template_double_sided_faces": 3676,
+      "mls_control_points_K": 32,
+      "instanced_leaves_L": 14,
+      "asset_size_mb": 0.254,
+      "chamfer_l1_world": 0.03594,
+      "mls_pytorch_parity_max_diff": 0.0008729
+    },
+    "leaffit_eval": {
+      "psnr_db": 19.76,
+      "ssim": 0.9213,
+      "silhouette_iou_pct": 74.23,
+      "sky_gap_and_hole_preservation_pct": 91.56
+    },
+    "ours_hybrid_eval": {
+      "psnr_db": 30.94,
+      "ssim": 0.9869,
+      "silhouette_iou_pct": 90.36,
+      "sky_gap_and_hole_preservation_pct": 100.0
+    },
+    "ours_sh3_ply_mb": 25.13,
+    "ours_npr_v02_cuda_ms": 173.9
+  },
+  "ficus": {
+    "title": "Ficus (285k · 208 Whorled Organs + Pot)",
+    "source_dataset": "Canonical Benchmark Scene (Uncropped w/ Support)",
+    "raw_gaussians": 284910,
+    "false_pot_leaves_without_manual_crop": 1,
+    "leaffit_auto_geodesic_seg_on_canopy": {
+      "seg_time_ms": 1915.51,
+      "detected_apexes": 10,
+      "segmented_leaves": 1,
+      "stem_cylinders": 0,
+      "up_axis": [
+        0.13295193428007493,
+        0.9767734298381422,
+        -0.16804002479593583
+      ]
+    },
+    "leaffit_auto_geodesic_mls": {
+      "mls_fit_time_ms": 1636.16,
+      "template_double_sided_verts": 1990,
+      "template_double_sided_faces": 3532,
+      "mls_control_points_K": 32,
+      "instanced_leaves_L": 1,
+      "asset_size_mb": 0.155,
+      "chamfer_l1_world": 0.15418,
+      "mls_pytorch_parity_max_diff": 0.0002111
+    },
+    "leaffit_auto_geodesic_eval_canopy": {
+      "psnr_db": 18.09,
+      "ssim": 0.8713,
+      "silhouette_iou_pct": 60.05,
+      "sky_gap_and_hole_preservation_pct": 55.82
+    },
+    "leaffit_mls_on_canopy": {
+      "mls_fit_time_ms": 7133.94,
+      "template_double_sided_verts": 1990,
+      "template_double_sided_faces": 3526,
+      "mls_control_points_K": 32,
+      "instanced_leaves_L": 201,
+      "asset_size_mb": 0.227,
+      "chamfer_l1_world": 0.01083,
+      "mls_pytorch_parity_max_diff": 0.0005784
+    },
+    "leaffit_eval_canopy_only": {
+      "psnr_db": 19.14,
+      "ssim": 0.89,
+      "silhouette_iou_pct": 66.23,
+      "sky_gap_and_hole_preservation_pct": 86.43
+    },
+    "leaffit_eval_full_scene": {
+      "psnr_db": 16.08,
+      "ssim": 0.8691,
+      "silhouette_iou_pct": 56.14,
+      "sky_gap_and_hole_preservation_pct": 88.14
+    },
+    "ours_hybrid_eval_full_scene": {
+      "psnr_db": 32.07,
+      "ssim": 0.9899,
+      "silhouette_iou_pct": 97.92,
+      "sky_gap_and_hole_preservation_pct": 99.85
+    },
+    "ours_sh3_ply_mb": 67.38,
+    "ours_npr_v02_cuda_ms": 183.0
+  },
+  "bonsai": {
+    "title": "Bonsai (104k · 111 Blossom Clusters + Tray)",
+    "source_dataset": "Canonical Benchmark Scene (Uncropped w/ Support)",
+    "raw_gaussians": 103680,
+    "false_pot_leaves_without_manual_crop": 2,
+    "leaffit_auto_geodesic_seg_on_canopy": {
+      "seg_time_ms": 1572.24,
+      "detected_apexes": 15,
+      "segmented_leaves": 2,
+      "stem_cylinders": 5,
+      "up_axis": [
+        -0.05235324714989797,
+        -0.12774552244339346,
+        0.9904242621263507
+      ]
+    },
+    "leaffit_auto_geodesic_mls": {
+      "mls_fit_time_ms": 1459.66,
+      "template_double_sided_verts": 2000,
+      "template_double_sided_faces": 3610,
+      "mls_control_points_K": 32,
+      "instanced_leaves_L": 2,
+      "asset_size_mb": 0.176,
+      "chamfer_l1_world": 0.08548,
+      "mls_pytorch_parity_max_diff": 0.0002313
+    },
+    "leaffit_auto_geodesic_eval_canopy": {
+      "psnr_db": 20.36,
+      "ssim": 0.9161,
+      "silhouette_iou_pct": 77.42,
+      "sky_gap_and_hole_preservation_pct": 75.18
+    },
+    "leaffit_mls_on_canopy": {
+      "mls_fit_time_ms": 5456.95,
+      "template_double_sided_verts": 1998,
+      "template_double_sided_faces": 3540,
+      "mls_control_points_K": 32,
+      "instanced_leaves_L": 153,
+      "asset_size_mb": 0.209,
+      "chamfer_l1_world": 0.01022,
+      "mls_pytorch_parity_max_diff": 0.0011758
+    },
+    "leaffit_eval_canopy_only": {
+      "psnr_db": 21.0,
+      "ssim": 0.9308,
+      "silhouette_iou_pct": 82.09,
+      "sky_gap_and_hole_preservation_pct": 93.75
+    },
+    "leaffit_eval_full_scene": {
+      "psnr_db": 12.61,
+      "ssim": 0.8682,
+      "silhouette_iou_pct": 41.44,
+      "sky_gap_and_hole_preservation_pct": 94.82
+    },
+    "ours_hybrid_eval_full_scene": {
+      "psnr_db": 39.3,
+      "ssim": 0.9983,
+      "silhouette_iou_pct": 99.62,
+      "sky_gap_and_hole_preservation_pct": 99.99
+    },
+    "ours_sh3_ply_mb": 24.52,
+    "ours_npr_v02_cuda_ms": 193.52
+  },
+  "grafted_chimera": {
+    "title": "Multi-Modal Xenograft + 2D Cutout Chimera (302k)",
+    "source_dataset": "Grafted Ficus + Bonsai Sakura + 5-Lobe Maple + Perforated 2D Butterfly",
+    "raw_gaussians": 290442,
+    "leaffit_oracle_organs_mls": {
+      "mls_fit_time_ms": 7431.49,
+      "template_double_sided_verts": 1996,
+      "template_double_sided_faces": 3626,
+      "mls_control_points_K": 32,
+      "instanced_leaves_L": 200,
+      "asset_size_mb": 0.232,
+      "chamfer_l1_world": 0.01153,
+      "mls_pytorch_parity_max_diff": 0.0078402
+    },
+    "leaffit_eval_canopy_only": {
+      "psnr_db": 16.59,
+      "ssim": 0.8592,
+      "silhouette_iou_pct": 85.35,
+      "sky_gap_and_hole_preservation_pct": 86.83
+    },
+    "ours_npr_cutout_eval": {
+      "psnr_db": 22.8,
+      "ssim": 0.9145,
+      "silhouette_iou_pct": 93.89,
+      "sky_gap_and_hole_preservation_pct": 93.39
+    },
+    "ours_sh3_ply_mb": 68.69,
+    "ours_npr_v02_cuda_ms": 266.58
+  }
+}

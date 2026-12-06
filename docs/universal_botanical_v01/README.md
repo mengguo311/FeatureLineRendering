@@ -2,7 +2,7 @@
 
 本目录完整收录通用植物三维高斯（3DGS）零人工标注结构解构、`v02` 线资产三角色精修、器官级三维异形叶重构、跨株真实三维器官移植、任意 2D 剪影（蝴蝶/飞鸟/手绘镂空花叶）三维嫁接、四尺度随机大气湍流微风、**`v02` 自然植物手绘（方向 1 联合三维树冠 AO/日照阴影/SSS + 方向 2 保边叶脉三维笔触）**以及**本地安全交互式精修与嫁接 Web 工作台**的全部源码、11 份定量评测 JSON、高分辨率实拍消融展板与微风动态 GIF。
 
-- **完整源码目录**：[`../../experiments/universal_botanical_v01/`](../../experiments/universal_botanical_v01/)（15 个后端与 CUDA 模块 `13,180+` 行 + 3 个安全前端与 WebGL2 文件 `3,030` 行 + 13 个评测/服务脚本 + `13/13` 单元与安全测试）
+- **完整源码目录**：[`../../experiments/universal_botanical_v01/`](../../experiments/universal_botanical_v01/)（15 个后端与 CUDA 模块 `13,180+` 行 + 3 个安全前端与 WebGL2 文件 `3,030` 行 + 15 个评测/服务脚本 + `13/13` 单元与安全测试）
 - **全景架构梳理与分阶段实验报告**：
   0. **[项目全景技术架构、模块职责与实验资产总览](reports/project_comprehensive_overview.md)**
   1. [跨植物 3DGS 泛化根因诊断与五场景零标注重建评测报告](reports/universal_botanical_5scene_report.md)
@@ -16,7 +16,11 @@
   9. [更新版 `v02` 联合光场与保边笔触在跨物种嫁接与四瑞嵌合体上的应用报告](reports/grafted_npr_v02_report.md)
   10. [任意自定义 2D 剪影嫁接接入 `v02` 系统与交互式嫁接/手绘剪影/画风 Web 工作台报告](reports/silhouette_graft_and_web_studio_v02_report.md)
   11. **[方案 4 全链路 CUDA 体素光场、批量三维笔触、显存常驻微风与 `60 FPS` WebGL2 轨迹球加速报告](reports/speed_optimization_v02_report.md)**
-- **全部 12 份定量评测 JSON**：[`results/`](results/)
+  12. **[项目核心成果旗舰动态展廊（5 组高清循环动图 `.gif` / 海报与视频索引）](reports/project_flagship_showcases_gallery.md)**
+  13. **[相关研究进展调研与本项目学术新颖性（Novelty）客观论证报告](reports/related_work_and_novelty_assessment.md)**
+  14. **[与 *LeafFit*（Eurographics 2026）深度异同剖析与五场景双向同台实测对比报告](reports/leaffit_vs_ours_comparison_report.md)**
+  15. **[植物与树叶三维识别、实例分割与几何重建相关研究清单（2006–2026 精选 50 篇）](reports/plant_leaf_recognition_and_reconstruction_literature_list.md)**
+- **全部 14 份定量评测 JSON**：[`results/`](results/)
 - **服务器大型三维模型与缓存资产 SHA256 索引（`44` 组 `.ply` + `17` 组 `.npz` + `5` 组 `.obj`）**：[`ASSETS_SERVER_ONLY.json`](ASSETS_SERVER_ONLY.json)
 
 ---
@@ -55,6 +59,16 @@
 ![五场景与七阶段延迟加速基准图](figures/speed_v02_cpu_vs_cuda_benchmark_chart.png)
 ![CPU 参考与 CUDA 加速 3.0x 微距画质一致性对比](figures/speed_v02_cpu_vs_cuda_visual_parity.png)
 
+
+---
+
+## 四（续）、旗舰全链路展示动图与 *LeafFit*（Eurographics 2026）双向同台实测对比
+
+![展示 1：零标注全链路解构与手绘转化 360° 巡礼](figures/showcase_01_pipeline_anatomy_360.gif)
+![展示 3：跨株真实 3D 移植、四瑞异形叶与 2D 凤尾蝶剪影共生](figures/showcase_03_xenograft_chimera_and_2d_silhouette.gif)
+![LeafFit (EG 2026) 与本项目四场景同台视觉对比展板](figures/leaffit_vs_ours_head_to_head.png)
+![LeafFit 与本项目五场景视觉保真度、存储体积与六维能力对比](figures/leaffit_vs_ours_quantitative_chart.png)
+
 ---
 
 ## 五、一键复现、测试与启动交互工作台命令
@@ -81,6 +95,10 @@ CUDA_VISIBLE_DEVICES=1 $PY scripts/run_grafted_npr_v02_showcase.py
 CUDA_VISIBLE_DEVICES=1 $PY scripts/run_silhouette_v02_and_studio_showcase.py
 CUDA_VISIBLE_DEVICES=1 $PY scripts/run_speed_optimization_v02_benchmark.py
 
-# 5. 启动 60 FPS WebGL2 轨迹球 + CUDA 显存加速 Web 工作台 (http://127.0.0.1:18790)
+# 5. 渲染 5 组旗舰展示动图/视频 & 运行与 LeafFit (EG 2026) 双向同台对比基准
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_project_flagship_showcases.py
+CUDA_VISIBLE_DEVICES=1 $PY scripts/run_leaffit_vs_ours_benchmark.py --leaffit-repo-dir /path/to/leaf_fit
+
+# 6. 启动 60 FPS WebGL2 轨迹球 + CUDA 显存加速 Web 工作台 (http://127.0.0.1:18790)
 CUDA_VISIBLE_DEVICES=1 $PY scripts/run_organ_editor_server.py --host 127.0.0.1 --port 18790 --scene ficus
 ```
