@@ -404,6 +404,8 @@ class SurfaceCoupledHorizonRenderer:
         }
         if "primitive_id" in gs_bank and len(gs_bank["primitive_id"]) == len(means):
             out_bank["primitive_id"] = gs_bank["primitive_id"][keep]
+        if "sample_index" in gs_bank:
+            out_bank["sample_index"] = gs_bank["sample_index"][keep]
         return out_bank
 
     def extract_dynamic_suggestive_contours(

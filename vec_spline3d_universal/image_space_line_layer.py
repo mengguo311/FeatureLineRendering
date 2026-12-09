@@ -1,0 +1,493 @@
+"""View-dependent lines from frozen rendered geometry and SH radiance."""
+from __future__ import annotations
+
+import hashlib
+from collections import Counter
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
+from typing import Any
+
+import cv2
+import numpy as np
+from scipy.ndimage import distance_transform_edt, label, minimum_filter
+from skimage.morphology import skeletonize
+
+from .horizon_decoupling import SurfaceCoupledHorizonRenderer
+from .multimodal_data import MultiModalView, trace_2d_skeleton_chains
+from .progressive_level_consolidator import _bilateral_corner_preserving_fairing
+from .radegs_backend import RaDeGeometryBuffer
+from .schema import COLE_GRADES, CurveNetwork3D
+
+
+G1_G2_BACKBONE_GRADES: frozenset[str] = frozenset(COLE_GRADES[:2])
+G1_G2_BACKBONE_CATEGORIES: frozenset[str] = frozenset(
+    {"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR", "SHARP_CREASE"}
+)
+
+
+def _grade(curve):
+    if curve.ribbon is not None:
+        return curve.ribbon.cole_grade
+    role = curve.role.upper()
+    if role in {"PRIMARY", "PRIMARY_CONTOUR"}:
+        return COLE_GRADES[0]
+    if role in {"STRUCTURAL", "STRUCTURAL_CREASE"}:
+        return COLE_GRADES[1]
+    return role
+
+
+def prune_network_to_g1_g2_backbone(net: CurveNetwork3D) -> tuple[CurveNetwork3D, dict[str, Any]]:
+    """Return an independent network with incidence and carrier memberships rebuilt."""
+    counts = Counter(_grade(c) for c in net.curves.values())
+    kept = {k: c for k, c in net.curves.items() if _grade(c) in G1_G2_BACKBONE_GRADES}
+    pruned = deepcopy(replace(net, curves=kept))
+    pruned.rebuild_node_incidence()
+    dropped = len(net.curves) - len(kept)
+    stats = dict(before_curves=len(net.curves), after_g1_g2_curves=len(kept),
+                 kept_g1_curves=counts[COLE_GRADES[0]], kept_g2_curves=counts[COLE_GRADES[1]],
+                 dropped_g3_curves=counts[COLE_GRADES[2]], dropped_g4_curves=counts[COLE_GRADES[3]],
+                 dropped_g5_curves=counts[COLE_GRADES[4]], dropped_total_curves=dropped,
+                 dropped_total_pct=100.0 * dropped / max(len(net.curves), 1))
+    pruned.metadata["g1_g2_backbone_pruning"] = stats.copy()
+    return pruned, stats
+
+
+@dataclass
+class ImageSpaceLineConfig:
+    fg_core_max_dist_p: float = 28.0
+    mutual_excl_radius_px: float = 2.6
+    mutual_excl_rel_dz: float = 0.038
+    enable_depth_geom: bool = True
+    enable_flow_appearance: bool = True
+    enable_specular_accent: bool = True
+    depth_jump_strong: float = 0.022
+    depth_jump_weak: float = 0.012
+    normal_fold_strong_deg: float = 26.0
+    normal_fold_weak_deg: float = 15.0
+    lab_grad_strong: float = 0.135
+    lab_grad_weak: float = 0.068
+    min_chain_pixels: int = 10
+    etf_iterations: int = 2
+    depth_split_rel_dz: float = 0.028
+
+
+@dataclass
+class ImageSpaceStroke2D:
+    stroke_id: int
+    layer: str
+    cole_category: str
+    uv: np.ndarray
+    depth: np.ndarray
+    pts_3d: np.ndarray
+    normals_3d: np.ndarray
+    darker_rgb: np.ndarray
+    salience: float
+    phase_seed: float
+    snapped_3d_endpoints: tuple[bool, bool] = (False, False)
+
+
+@dataclass
+class ImageSpaceLineLayerResult:
+    strokes: list[ImageSpaceStroke2D]
+    fg_core_mask: np.ndarray
+    backbone_cov_mask: np.ndarray
+    backbone_depth_buf: np.ndarray
+    stats: dict[str, Any]
+
+
+def _raster_depth(polylines, shape):
+    """Clip segments before allocating samples, retaining subpixel depth interpolation."""
+    h, w = shape
+    buf = np.full(shape, np.inf, np.float32)
+    for uv, depth in polylines:
+        uv, depth = np.asarray(uv, dtype=float), np.asarray(depth, dtype=float)
+        if not len(uv):
+            continue
+        a, b = (uv[:-1], uv[1:]) if len(uv) > 1 else (uv, uv)
+        za, zb = (depth[:-1], depth[1:]) if len(uv) > 1 else (depth, depth)
+        delta = b - a
+        lo, hi = np.zeros(len(a)), np.ones(len(a))
+        valid = np.isfinite(a + b).all(axis=1) & np.isfinite(za + zb) & (np.minimum(za, zb) > 0)
+        for axis, limit in enumerate((w, h)):
+            start, step = a[:, axis], delta[:, axis]
+            moving = step != 0
+            denom = np.where(moving, step, 1.)
+            t0, t1 = (-0.499999 - start) / denom, (limit - 0.500001 - start) / denom
+            lo = np.where(moving, np.maximum(lo, np.minimum(t0, t1)), lo)
+            hi = np.where(moving, np.minimum(hi, np.maximum(t0, t1)), hi)
+            valid &= moving | ((start > -0.5) & (start < limit - 0.5))
+        seg = np.flatnonzero(valid & (lo <= hi))
+        span = hi[seg] - lo[seg]
+        steps = np.ceil(span * np.abs(delta[seg]).max(axis=1)).astype(int)
+        count = steps + 1
+        index = np.repeat(seg, count)
+        offset = np.arange(len(index)) - np.repeat(np.cumsum(count) - count, count)
+        t = lo[index] + offset * np.repeat(span / np.maximum(steps, 1), count)
+        x, y = np.rint(a[index] + t[:, None] * delta[index]).astype(int).T
+        np.minimum.at(buf, (y, x), za[index] + t * (zb[index] - za[index]))
+    return np.isfinite(buf), buf
+
+
+def rasterize_image_space_strokes_mask(
+    strokes: list[ImageSpaceStroke2D], height: int, width: int, line_width: int = 1,
+) -> np.ndarray:
+    """Return binary pixel coverage of the stroke centerlines at the requested width."""
+    mask = np.zeros((height, width), np.uint8)
+    paths = [np.rint(s.uv).astype(np.int32) for s in strokes if len(s.uv)]
+    cv2.polylines(mask, paths, False, 1, line_width, cv2.LINE_8)
+    return mask.astype(bool)
+
+
+def _lift(view, u, v, z):
+    rays = np.stack(((u - view.cx) / view.fx, (v - view.cy) / view.fy, np.ones_like(u)), axis=-1)
+    return (rays @ view.c2w[:3, :3].T) * z[..., None] + view.cam_center
+
+
+def _core(view, depth, valid, hr, config):
+    if hr is None or hr.core_net_tree is None:
+        return valid.copy()
+    stride = 2 if len(hr.net.curves) >= 16 else 1
+    grid = valid[::stride, ::stride]
+    y, x = np.nonzero(grid)
+    world = _lift(view, x * stride, y * stride, depth[y * stride, x * stride])
+    near = np.zeros_like(grid)
+    near[y, x] = hr.core_net_tree.query(world)[0] <= config.fg_core_max_dist_p * hr.p_med
+    if stride == 2:
+        h, w = depth.shape
+        near = near.repeat(2, 0).repeat(2, 1)[:h, :w]
+        near = cv2.dilate(near.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    return near & valid
+
+
+def _sample(field, x, y):
+    return cv2.remap(field, x.astype(np.float32, copy=False), y.astype(np.float32, copy=False),
+                     cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _nms(response, u, v, gx, gy):
+    peak = ((response >= _sample(response, u + gx, v + gy)) &
+            (response >= _sample(response, u - gx, v - gy)))
+    return np.where(peak, response, 0.)
+
+
+def _chains(weak, strong, minimum):
+    if np.count_nonzero(strong) < 2:
+        return []
+    cc, n = label(weak, structure=np.ones((3, 3), bool))
+    counts = np.bincount(cc[strong], minlength=n + 1)
+    counts[0] = 0
+    return trace_2d_skeleton_chains(skeletonize(counts[cc] >= 2), min_pixels=minimum)
+
+
+def _grad(field):
+    return (cv2.Sobel(field, cv2.CV_32F, 1, 0, scale=.125),
+            cv2.Sobel(field, cv2.CV_32F, 0, 1, scale=.125))
+
+
+def _blur(field, sigma):
+    return cv2.GaussianBlur(field, (0, 0), sigma)
+
+
+def _geom_response(geom, depth, valid, core, u, v):
+    dx, dy = _grad(depth)
+    mag = np.maximum(np.hypot(dx, dy), 1e-9)
+    dx, dy = dx / mag, dy / mag
+    cliff = _nms(np.where(core, geom.depth_jump, 0.).astype(np.float32), u, v, dx, dy)
+    # Normalizing the blurred vector cancels the scalar valid-weight denominator.
+    normal = _blur(np.where(valid[..., None], geom.normal_world, 0.).astype(np.float32), 1.1)
+    length = np.sqrt(np.einsum("ijk,ijk->ij", normal, normal))
+    normal /= np.maximum(length[..., None], 1e-9)
+    angles = []
+    for axis in (1, 0):
+        dot = np.einsum("ijk,ijk->ij", np.roll(normal, 2, axis), np.roll(normal, -2, axis))
+        known = (np.roll(length, 2, axis) > 1e-8) & (np.roll(length, -2, axis) > 1e-8)
+        angles.append(np.where(known, np.rad2deg(np.arccos(np.clip(np.abs(dot), 0., 1.))), 0.))
+    horizontal = angles[0] >= angles[1]
+    fx, fy = horizontal.astype(np.float32), (~horizontal).astype(np.float32)
+    interior = core & (geom.depth_jump < .035) & minimum_filter(valid, 5, mode="constant")
+    fold = _nms(np.where(interior, np.maximum(*angles), 0.), u, v, fx, fy)
+    return cliff, fold, np.where(fold > 0, fx, dx), np.where(fold > 0, fy, dy)
+
+
+_BILATERAL_OFFSETS = [(dy, dx, (dx*dx + dy*dy) / (2 * 1.4**2))
+                      for dy in range(-2, 3) for dx in range(-2, 3) if dx or dy]
+
+
+def _joint_bilateral(lab, depth, valid):
+    """Filter dense row tiles or compact foreground transition bands with the same stencil."""
+    h, w = depth.shape
+    # A constant stencil returns its center color for every set of weights.
+    # Find varying neighborhoods on sparse renders before allocating dense tiles.
+    kernel = np.ones((5, 5), np.uint8)
+    spread = cv2.morphologyEx(lab, cv2.MORPH_GRADIENT, kernel)
+    active = (spread[..., 0] + spread[..., 1] + spread[..., 2]) > 0
+    active &= cv2.dilate(valid.astype(np.uint8), kernel).astype(bool)
+    sparse = np.count_nonzero(active) < h * w // 12
+    pitch = w + 4
+    planes = np.ascontiguousarray(lab.transpose(2, 0, 1))
+    colors = np.pad(planes, ((0, 0), (2, 2), (2, 2)), mode="edge").reshape(3, -1)
+    zs = np.pad(depth, 2).ravel()
+    fg = np.pad(valid, 2).ravel()
+    out = colors.copy()
+    if sparse:
+        y, x = np.nonzero(active)
+        blocks = [(y + 2) * pitch + x + 2]
+    else:
+        # Include the two side gutters between rows for contiguous SIMD loads.
+        # Those outputs are discarded when the padding is removed below.
+        first, stop = 2 * pitch + 2, (h + 2) * pitch - 2
+        tile = 48 * pitch
+        blocks = [slice(i, min(i + tile, stop)) for i in range(first, stop, tile)]
+    for block in blocks:
+        center = colors[:, block]
+        z = zs[block]
+        scale = 1. / (.015 * np.maximum(z, .25))
+        total = fg[block].astype(np.float32)
+        acc = center * total
+        for dy, dx, spatial in _BILATERAL_OFFSETS:
+            shift = dy * pitch + dx
+            near = block + shift if sparse else slice(block.start + shift, block.stop + shift)
+            neighbor = colors[:, near]
+            delta = neighbor - center
+            energy = np.einsum("ij,ij->j", delta, delta) / (2 * .14**2)
+            energy += ((zs[near] - z) * scale)**2
+            weight = np.exp(-(energy + spatial)) * fg[near]
+            total += weight
+            acc += weight * neighbor
+        out[:, block] = np.where(total > 0, acc / np.maximum(total, 1e-30), center)
+    return out.reshape(3, h + 4, pitch)[:, 2:-2, 2:-2].transpose(1, 2, 0)
+
+
+def _appearance_response(rgb, depth, alpha, valid, core, jump, u, v, iterations):
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2Lab) * .01
+    lab = _joint_bilateral(lab, depth, valid)
+    dx, dy = _grad(lab)
+    weights = np.array([.85, 1.45, 1.45], np.float32)
+    dx *= weights
+    dy *= weights
+    tensor = np.stack([np.einsum("ijk,ijk->ij", a, b)
+                       for a, b in ((dx, dx), (dx, dy), (dy, dy))], axis=-1)
+    continuous = (valid & (jump < .025)).astype(np.float32)[..., None]
+    denom = np.maximum(_blur(continuous[..., 0], 2.), 1e-8)[..., None]
+    tensor *= continuous
+    for _ in range(iterations):
+        tensor = _blur(tensor, 2.) / denom * continuous
+    xx, xy, yy = np.moveaxis(tensor, -1, 0)
+    theta = .5 * np.arctan2(2 * xy, xx - yy)
+    gx, gy = np.cos(theta), np.sin(theta)
+    sides = [(u + d * gx, v + d * gy) for d in (1.5, -1.5)]
+    plus, minus = [_sample(lab, *side) for side in sides]
+    zp, zm = [_sample(depth, *side) for side in sides]
+    same = core & (np.abs(zp - zm) < .022 * np.maximum(depth, .25))
+    valid_weight = valid.astype(np.float32)
+    for side in sides:
+        same &= (_sample(alpha, *side) > .75) & (_sample(valid_weight, *side) >= 1.)
+    dl = np.abs(plus[..., 0] - minus[..., 0])
+    dc = np.hypot(plus[..., 1] - minus[..., 1], plus[..., 2] - minus[..., 2])
+    energy = np.where(same, np.hypot(.85 * dl, 1.45 * dc), 0.)
+    return _nms(energy, u, v, gx, gy), gx, gy, dl, dc, np.maximum(plus[..., 0], minus[..., 0])
+
+
+def _camera(view, shape):
+    # Horizon fitting records a source label. Supply a constant and expose only calibration.
+    return SimpleNamespace(fx=view.fx, fy=view.fy, cx=view.cx, cy=view.cy,
+                           w2c=view.w2c, c2w=view.c2w, cam_center=view.cam_center,
+                           width=shape[1], height=shape[0], view_name="rendered")
+
+
+def _project(points, view):
+    camera = points @ view.w2c[:3, :3].T + view.w2c[:3, 3]
+    z = camera[:, 2]
+    uv = camera[:, :2] / np.maximum(z[:, None], 1e-9)
+    uv = uv * [view.fx, view.fy] + [view.cx, view.cy]
+    inside = (z > .15) & ((uv >= 0) & (uv <= [view.width-1, view.height-1])).all(axis=1)
+    return uv, z, inside
+
+
+def _project_curve(curve, view, p):
+    # Native horizon/suggestive fits lie on the current visible surface. Sample
+    # at subpixel spacing even when the reference network has a coarser scale.
+    samples = curve.evaluate(num_samples=32)[1]
+    uv, _, inside = _project(samples, view)
+    steps = np.linalg.norm(np.diff(uv, axis=0), axis=1)
+    visible_steps = steps[inside[1:] & inside[:-1]]
+    screen_count = 1 + int(np.ceil(31 * visible_steps.max() / .75)) if len(visible_steps) else 0
+    count = max(8, screen_count, int(np.ceil(curve.arc_length() / (.6 * p))) + 1)
+    return _project(curve.evaluate(num_samples=count)[1], view)
+
+
+def _runs(mask):
+    indices = np.flatnonzero(mask)
+    return np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1) if len(indices) else []
+
+
+def project_3d_backbone_polylines(net, hr, view, geom_buf, device):
+    """Project ordered samples on CPU, breaking paths at each culled sample."""
+    view = _camera(view, geom_buf.depth.shape)
+    backbone = replace(net, curves={k: c for k, c in net.curves.items()
+                                    if _grade(c) in G1_G2_BACKBONE_GRADES})
+    bank = backbone.to_line_gaussians(color_mode="ink")
+    bank["sample_index"] = np.arange(len(bank["means"]))
+    visible = hr.filter_static_bank_for_view(bank, view, geom_buf)
+    uv, z, inside = _project(visible["means"], view)
+    lines = []
+    for run in _runs(inside):
+        gaps = ((np.diff(visible["sample_index"][run]) != 1) |
+                (np.diff(visible["primitive_id"][run]) != 0))
+        lines.extend((uv[i], z[i]) for i in np.split(run, np.flatnonzero(gaps) + 1))
+    coverage, _ = _raster_depth(lines, geom_buf.depth.shape)
+    _, horizons = hr.extract_dynamic_horizon_gaussians(
+        view, geom_buf, coverage, allowed_cole_categories=G1_G2_BACKBONE_CATEGORIES)
+    for curve in horizons:
+        uv, z, inside = _project_curve(curve, view, hr.p_med)
+        lines.extend((uv[i], z[i]) for i in _runs(inside))
+    return lines
+
+
+def _split_chain(uv, z, max_jump):
+    discontinuity = np.abs(np.diff(z)) > max_jump * np.maximum(np.minimum(z[:-1], z[1:]), .25)
+    gaps = np.abs(np.diff(uv, axis=0)).max(axis=1) > 1.5
+    return np.split(np.arange(len(z)), np.flatnonzero(discontinuity | gaps) + 1)
+
+
+_CATEGORIES = {"IS_DEPTH_GEOM": "RIDGE_VALLEY_SUGGESTIVE",
+               "IS_FLOW_APPEARANCE": "MATERIAL_ALBEDO_EDGE",
+               "IS_SPECULAR_ACCENT": "SHADING_DETAIL_LINE"}
+
+
+def _stroke(view, geom, rgb, uv, depth, direction, p, layer, salience, index):
+    depth = depth.astype(np.float64)
+    xyz = _lift(view, *uv.T, depth)
+    x, y = np.rint(uv).astype(int).T
+    # A cliff lifted onto the nearer sheet needs that sheet's normal as well.
+    nx, ny = x.copy(), y.copy()
+    moved = np.flatnonzero(np.abs(geom.depth[y, x] - depth) > 1e-7 * depth)
+    if len(moved) and layer == "IS_DEPTH_GEOM":
+        dy, dx = np.indices((3, 3)).reshape(2, 9) - 1
+        h, w = geom.depth.shape
+        xs = np.clip(x[moved, None] + dx, 0, w - 1)
+        ys = np.clip(y[moved, None] + dy, 0, h - 1)
+        error = np.abs(geom.depth[ys, xs] - depth[moved, None])
+        nearest = np.argmin(np.where((geom.alpha[ys, xs] > .70) & np.isfinite(error),
+                                     error, np.inf), axis=1)
+        nx[moved] = xs[np.arange(len(moved)), nearest]
+        ny[moved] = ys[np.arange(len(moved)), nearest]
+    normals = geom.normal_world[ny, nx].astype(np.float64)
+    length = np.linalg.norm(normals, axis=1, keepdims=True)
+    normals = np.where(length > 1e-8, normals / np.maximum(length, 1e-8), -view.c2w[:3, 2])
+    dark = np.zeros_like(xyz)
+    if rgb is not None:
+        # Sample only along accepted chains instead of allocating two full RGB rasters.
+        sides = [uv + sign * 2 * direction for sign in (1, -1)]
+        a, b = [_sample(rgb, side[:, 0:1], side[:, 1:2])[:, 0] for side in sides]
+        light = np.array([.2126, .7152, .0722])
+        dark = np.where(((a - b) @ light <= 0)[:, None], a, b).astype(np.float64)
+    center = np.rint(xyz[len(xyz)//2] / (2 * p)).astype("<i8")
+    digest = hashlib.blake2b(center.tobytes(), digest_size=8).digest()
+    phase = (int.from_bytes(digest, "little") >> 11) / 2**53
+    return ImageSpaceStroke2D(index, layer, _CATEGORIES[layer], uv, depth, xyz, normals,
+                              dark, float(np.clip(salience, 0., 1.)), phase)
+
+
+def _fair_uv(uv):
+    padded = np.column_stack((uv, np.zeros(len(uv))))
+    return _bilateral_corner_preserving_fairing(padded, 1., .75)[:, :2]
+
+
+def extract_depth_coupled_image_space_lines(
+    view: MultiModalView,
+    geom_buf: RaDeGeometryBuffer,
+    sh_rgb_buf: np.ndarray | None,
+    backbone_polylines: list[tuple[np.ndarray, np.ndarray]],
+    hr: SurfaceCoupledHorizonRenderer | None = None,
+    *,
+    config: ImageSpaceLineConfig | None = None,
+) -> ImageSpaceLineLayerResult:
+    """Extract surface-coupled strokes using only camera calibration and rendered buffers."""
+    cfg = config or ImageSpaceLineConfig()
+    geom = geom_buf
+    shape = geom.depth.shape
+    view = _camera(view, shape)
+    valid = (geom.alpha > .70) & np.isfinite(geom.depth) & (geom.depth > .15)
+    depth = np.where(valid, geom.depth, 0.).astype(np.float32)
+    core = _core(view, depth, valid, hr, cfg)
+    coverage, backbone_z = _raster_depth(backbone_polylines, shape)
+    strokes = []
+    result = ImageSpaceLineLayerResult(strokes, core, coverage, backbone_z, {"stroke_count": 0})
+    if not core.any():
+        return result
+    eligible = core.copy()
+    if coverage.any():
+        distance, (ny, nx) = distance_transform_edt(~coverage, return_indices=True)
+        same_depth = np.abs(backbone_z[ny, nx] - depth) <= cfg.mutual_excl_rel_dz * np.maximum(depth, .25)
+        eligible &= ~((distance <= cfg.mutual_excl_radius_px) & same_depth)
+
+    rgb = None if sh_rgb_buf is None else np.clip(sh_rgb_buf, 0., 1.).astype(np.float32, copy=False)
+    v, u = np.indices(shape, dtype=np.float32)
+    z_ref = float(np.median(depth[core]))
+    p = hr.p_med if hr is not None else z_ref / np.sqrt(view.fx * view.fy)
+    if cfg.enable_depth_geom:
+        cliff, fold, gx, gy = _geom_response(geom, depth, valid, core, u, v)
+        weak = eligible & ((cliff >= cfg.depth_jump_weak) | (fold >= cfg.normal_fold_weak_deg))
+        strong = eligible & ((cliff >= cfg.depth_jump_strong) | (fold >= cfg.normal_fold_strong_deg))
+        minimum = max(6, cfg.min_chain_pixels - 2)
+        foreground_z = minimum_filter(np.where(valid, depth, np.inf), 3)
+        lifted = np.where(geom.depth_jump >= cfg.depth_jump_weak, foreground_z, depth)
+        for chain in _chains(weak, strong, minimum):
+            x, y = chain.T
+            z = lifted[y, x]
+            for i in _split_chain(chain, z, cfg.depth_split_rel_dz):
+                if len(i) < minimum:
+                    continue
+                pixels = (y[i], x[i])
+                strength = np.maximum(cliff[pixels] / cfg.depth_jump_strong,
+                                      fold[pixels] / cfg.normal_fold_strong_deg)
+                strokes.append(_stroke(view, geom, rgb, _fair_uv(chain[i]), z[i],
+                                       np.column_stack((gx[pixels], gy[pixels])), p,
+                                       "IS_DEPTH_GEOM", .65 * np.median(strength), len(strokes)))
+        if hr is not None and hr.core_net_tree is not None:
+            covered = rasterize_image_space_strokes_mask(strokes, *shape)
+            curves = hr.extract_dynamic_suggestive_contours(view, geom, coverage | covered)
+            for curve in curves:
+                uv, z, inside = _project_curve(curve, view, p)
+                idx = np.flatnonzero(inside)
+                x, y = np.rint(uv[idx]).astype(int).T
+                inside[idx] &= eligible[y, x] & (np.abs(z[idx] - depth[y, x]) <=
+                                                  cfg.depth_split_rel_dz * depth[y, x])
+                for run in _runs(inside):
+                    for part in _split_chain(uv[run], z[run], cfg.depth_split_rel_dz):
+                        i = run[part]
+                        if len(i) < 2:
+                            continue
+                        tangent = np.gradient(uv[i], axis=0)
+                        direction = tangent[:, ::-1] * [-1, 1]
+                        direction /= np.maximum(np.linalg.norm(direction, axis=1, keepdims=True), 1e-9)
+                        strokes.append(_stroke(view, geom, rgb, uv[i], z[i], direction, p,
+                                               "IS_DEPTH_GEOM", curve.ribbon.cole_salience, len(strokes)))
+    if cfg.enable_flow_appearance and rgb is not None:
+        geom_mask = rasterize_image_space_strokes_mask(strokes, *shape)
+        if geom_mask.any():
+            eligible &= distance_transform_edt(~geom_mask) > 2.2
+        energy, gx, gy, dl, dc, bright = _appearance_response(
+            rgb, depth, geom.alpha.astype(np.float32, copy=False), valid, core,
+            geom.depth_jump, u, v, cfg.etf_iterations)
+        weak = eligible & (energy >= cfg.lab_grad_weak)
+        strong = eligible & (energy >= cfg.lab_grad_strong)
+        for chain in _chains(weak, strong, 6):
+            x, y = chain.T
+            z = depth[y, x]
+            for i in _split_chain(chain, z, cfg.depth_split_rel_dz):
+                scale = np.clip(z_ref / np.median(z[i]), .75, 1.30)
+                if len(i) < max(6, round(cfg.min_chain_pixels * scale)):
+                    continue
+                pixels = (y[i], x[i])
+                luminance = np.median(dl[pixels])
+                accent = (cfg.enable_specular_accent and np.median(bright[pixels]) >= .76 and
+                          np.median(dc[pixels]) < .35 * luminance and luminance >= .10)
+                layer = "IS_SPECULAR_ACCENT" if accent else "IS_FLOW_APPEARANCE"
+                strokes.append(_stroke(view, geom, rgb, _fair_uv(chain[i]), z[i],
+                                       np.column_stack((gx[pixels], gy[pixels])), p, layer,
+                                       np.median(energy[pixels]), len(strokes)))
+    result.stats["stroke_count"] = len(strokes)
+    return result
