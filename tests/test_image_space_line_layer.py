@@ -40,6 +40,7 @@ def scene(h=64, w=120):
     rgb = np.full_like(normal, .2)
     rgb[:, w//3:w//2] = [1, 0, 0]
     rgb[:, w//2:2*w//3] = [0, 1, 0]
+    rgb[:, 3*w//4:4*w//5] = .56
     rgb[:, 4*w//5:] = .98
     return view, geom, rgb
 
@@ -141,7 +142,7 @@ class StageH0Tests(unittest.TestCase):
                 np.testing.assert_allclose(s.depth, 2.)
                 self.assertLess(np.max(abs(s.uv[:, 0] - 30)), 2.)
             if s.layer == "IS_SPECULAR_ACCENT":
-                np.testing.assert_allclose(s.darker_rgb, .2, atol=1e-5)
+                np.testing.assert_allclose(s.darker_rgb, .56, atol=1e-5)
         mask = rasterize_image_space_strokes_mask(strokes, *geom.depth.shape)
         self.assertTrue(mask[32, 59:61].any())
         no_accent = extract(view, geom, rgb, [], config=ImageSpaceLineConfig(enable_specular_accent=False))
@@ -184,13 +185,18 @@ class StageH0Tests(unittest.TestCase):
         hr.extract_dynamic_suggestive_contours.return_value = [curve]
         # Only the middle of the fitted suggestive curve conflicts with the backbone.
         bar = (np.array([[74., 0.], [74., 63.]]), np.array([2., 2.]))
-        result = extract(view, geom, None, [bar], hr)
+        result_unsnapped = extract(view, geom, None, [bar], hr, config=ImageSpaceLineConfig(enable_bidirectional_snap=False))
         self.assertTrue(hr.extract_dynamic_suggestive_contours.call_args.args[2][32, 74])
-        self.assertEqual(len(result.strokes), 2)
-        self.assertTrue(all(s.layer == "IS_DEPTH_GEOM" for s in result.strokes))
-        mask = rasterize_image_space_strokes_mask(result.strokes, *geom.depth.shape)
-        self.assertTrue(mask[32, 65] and mask[32, 85])
-        self.assertFalse(mask[32, 74])
+        self.assertEqual(len(result_unsnapped.strokes), 2)
+        self.assertTrue(all(s.layer == "IS_DEPTH_GEOM" for s in result_unsnapped.strokes))
+        mask_unsnapped = rasterize_image_space_strokes_mask(result_unsnapped.strokes, *geom.depth.shape)
+        self.assertTrue(mask_unsnapped[32, 65] and mask_unsnapped[32, 85])
+        self.assertFalse(mask_unsnapped[32, 74])
+        # With H1 bidirectional endpoint welding enabled, both halves weld cleanly to x=74.
+        result_welded = extract(view, geom, None, [bar], hr)
+        self.assertEqual(result_welded.stats["snapped_endpoints_to_3d"], 2)
+        mask_welded = rasterize_image_space_strokes_mask(result_welded.strokes, *geom.depth.shape)
+        self.assertTrue(mask_welded[32, 74])
 
     def test_backbone_raster_clipping_and_occlusion_gaps(self):
         view, geom, _ = scene()

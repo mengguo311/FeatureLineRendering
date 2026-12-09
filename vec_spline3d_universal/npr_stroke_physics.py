@@ -20,6 +20,7 @@ from scipy.spatial.transform import Rotation
 from scipy.special import expit
 
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
+from .image_space_line_layer import ImageSpaceStroke2D
 from .multimodal_data import MultiModalView
 from .npr_style_spec import LevelStrokeRule, PersonalizedNPRStyleSpec
 from .radegs_backend import RaDeGeometryBuffer
@@ -129,6 +130,7 @@ class ViewStrokePlan:
     stipple_dots: list[StippleDot2D] = field(default_factory=list)
     view_promoted_chain_count: int = 0
     mean_view_promotion_weight: float = 0.0
+    image_space_ribbon_count: int = 0
 
 
 def _deterministic_phase(chain_id: int, pts: np.ndarray) -> float:
@@ -819,6 +821,59 @@ def _suppressed_indications(chains, sparsity, p_med):
     return {candidates[i].chain_id for i in suppressed}
 
 
+def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewport_scale, paper):
+    categories = {"IS_DEPTH_GEOM": "RIDGE_VALLEY_SUGGESTIVE",
+                  "IS_FLOW_APPEARANCE": "MATERIAL_ALBEDO_EDGE",
+                  "IS_SPECULAR_ACCENT": "SHADING_DETAIL_LINE"}
+    for st in strokes:
+        if len(st.uv) < 2 or st.layer not in categories:
+            continue
+        cat = categories[st.layer]
+        role = "IMAGE_SPACE_" + st.layer[3:]
+        rule = style.effective_rule_for_curve(cat, role)
+        glint = st.layer == "IS_SPECULAR_ACCENT"
+        if not rule.enabled or (glint and rule.stroke_mode != "glint"):
+            continue
+        n = len(st.uv)
+        width = np.full(n, rule.width_px * viewport_scale)
+        rgb = np.tile(rule.ink_rgb, (n, 1))
+        alpha = np.full(n, rule.opacity * (.70 + .30 * st.salience))
+        if not glint:
+            points = st.pts_3d
+            if np.shape(points) != (n, 3) or not np.isfinite(points).all():
+                points = st.uv * cues.p_med
+            arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+            taper = np.ones(n)
+            for length, distance, welded in zip(
+                (rule.taper_in_p, rule.taper_out_p), (arc, arc[-1] - arc), st.snapped_3d_endpoints
+            ):
+                if length > 0 and not welded:
+                    envelope = _smoothstep(0., length * cues.p_med, distance) ** rule.taper_power
+                    taper = np.minimum(taper, envelope)
+            taper = rule.min_taper_frac + (1. - rule.min_taper_frac) * taper
+            for tip, welded in zip((0, -1), st.snapped_3d_endpoints):
+                if welded:
+                    taper[tip] = 1.
+            lit = np.maximum(0., st.normals_3d @ light_dir)
+            shade = (1. + style.light_weight_gain * (1. - lit)
+                     - style.gravity_weight_gain * (st.normals_3d @ cues.gravity_up))
+            width *= (z_ref / np.maximum(st.depth, .25)) ** style.depth_width_exponent
+            width *= taper * np.clip(shade, .62, 1.72)
+            if rule.color_mode == "self_albedo":
+                rgb = np.clip(st.darker_rgb * rule.albedo_darken_factor, .04, .78)
+            elif rule.color_mode == "cavity_shaded":
+                rgb = np.clip(rgb * (.78 + .22 * lit[:, None]), .02, .96)
+            fade = style.aerial_fade_strength * np.clip((st.depth - z_ref) / max(.85 * z_ref, .25), 0., 1.)
+            rgb = rgb + fade[:, None] * (paper - rgb)
+            alpha *= _self_similar_paper_modulation(
+                arc / cues.p_med, st.depth, z_ref, st.phase_seed,
+                rule.dry_brush_strength if rule.stroke_mode == "dry_brush" else 0.)
+        ribbon = VisibleStrokeRibbon(st.stroke_id, cat, role, st.layer, st.uv, width, rgb, alpha, st.depth)
+        target = plan.glint_ribbons if glint else plan.ribbons_by_category[cat]
+        target.append(ribbon)
+        plan.image_space_ribbon_count += 1
+
+
 def evaluate_view_stroke_plan(
     net: CurveNetwork3D,
     chains: list[StrokeChain3D],
@@ -831,6 +886,7 @@ def evaluate_view_stroke_plan(
     device: Any = None,
     cached_dyn_prims: list[ParametricCurvePrimitive] | None = None,
     view_g1_weights: dict[int, float] | None = None,
+    image_space_strokes: list[ImageSpaceStroke2D] | None = None,
 ) -> ViewStrokePlan:
     """Evaluate 8-D view-coupled physical stroke attributes, occlusion halos, stipples,
     specular glints, and optional X-ray canonical dashed overlays for `view`.
@@ -855,6 +911,10 @@ def evaluate_view_stroke_plan(
     fg_depths = geom_buf.depth[geom_buf.alpha > 0.5]
     z_ref = float(np.median(fg_depths)) if fg_depths.size > 0 else float(np.linalg.norm(view.cam_center))
     z_ref = max(z_ref, 0.25)
+
+    if image_space_strokes:
+        _add_image_space_ribbons(plan, image_space_strokes, style_spec, cues, light_dir,
+                                 z_ref, viewport_scale, paper_arr)
 
     # Append visible dynamic curves for the enabled contour and ridge categories.
     active_cats = {
@@ -893,7 +953,7 @@ def evaluate_view_stroke_plan(
             _, dyn_prims = hr.extract_dynamic_horizon_gaussians(
                 view, geom_buf, cov_mask, color_mode="ink", allowed_cole_categories=active_cats
             )
-            if "RIDGE_VALLEY_SUGGESTIVE" in active_cats:
+            if image_space_strokes is None and "RIDGE_VALLEY_SUGGESTIVE" in active_cats:
                 dyn_prims.extend(hr.extract_dynamic_suggestive_contours(view, geom_buf, cov_mask))
         for d_idx, dc in enumerate(dyn_prims):
             d_len = max(dc.arc_length(num_samples=24), 1e-6)

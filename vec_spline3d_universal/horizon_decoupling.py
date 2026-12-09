@@ -223,12 +223,6 @@ class SurfaceCoupledHorizonRenderer:
     ) -> None:
         _validate_training_only_views(train_views_for_orientation)
         self.device = device
-        self.net = net
-        self.p_med = max(
-            float(np.median([c.pixel_scale for c in net.curves.values()])) if net.curves else 0.002,
-            1e-5,
-        )
-        self.cal = net.stroke_calibration or StrokeCalibrationSpec()
         cam_centers = (
             np.stack([v.cam_center for v in train_views_for_orientation], axis=0)
             if train_views_for_orientation
@@ -245,6 +239,16 @@ class SurfaceCoupledHorizonRenderer:
         self.surfel_tree = self.rade_model.surfel_tree
         self.surfel_normals = self.rade_model.surfel_normals
 
+        self.bind_network(net)
+
+    def bind_network(self, net: CurveNetwork3D) -> None:
+        """Recompute network-specific scale and foreground support for the loaded surface."""
+        self.net = net
+        self.p_med = max(
+            float(np.median([c.pixel_scale for c in net.curves.values()])) if net.curves else 0.002,
+            1e-5,
+        )
+        self.cal = net.stroke_calibration or StrokeCalibrationSpec()
         _, core_pts, _ = identify_foreground_object_core(net, self.p_med)
         self.core_net_tree = cKDTree(core_pts) if len(core_pts) else None
 

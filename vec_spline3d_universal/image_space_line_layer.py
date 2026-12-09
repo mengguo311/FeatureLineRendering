@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import time
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -11,6 +13,7 @@ from typing import Any
 import cv2
 import numpy as np
 from scipy.ndimage import distance_transform_edt, label, minimum_filter
+from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
@@ -63,13 +66,16 @@ class ImageSpaceLineConfig:
     enable_specular_accent: bool = True
     depth_jump_strong: float = 0.022
     depth_jump_weak: float = 0.012
-    normal_fold_strong_deg: float = 26.0
-    normal_fold_weak_deg: float = 15.0
-    lab_grad_strong: float = 0.135
-    lab_grad_weak: float = 0.068
-    min_chain_pixels: int = 10
+    normal_fold_strong_deg: float = 21.0
+    normal_fold_weak_deg: float = 11.5
+    lab_grad_strong: float = 0.102
+    lab_grad_weak: float = 0.048
+    min_chain_pixels: int = 8
     etf_iterations: int = 2
     depth_split_rel_dz: float = 0.028
+    snap_3d_radius_px: float = 5.5
+    snap_3d_rel_dz: float = 0.038
+    enable_bidirectional_snap: bool = True
 
 
 @dataclass
@@ -96,14 +102,17 @@ class ImageSpaceLineLayerResult:
     stats: dict[str, Any]
 
 
-def _raster_depth(polylines, shape):
+def _backbone_samples(polylines, shape, for_welding=False):
     """Clip segments before allocating samples, retaining subpixel depth interpolation."""
     h, w = shape
-    buf = np.full(shape, np.inf, np.float32)
     for uv, depth in polylines:
         uv, depth = np.asarray(uv, dtype=float), np.asarray(depth, dtype=float)
         if not len(uv):
             continue
+        if for_welding:
+            inside = (np.isfinite(uv).all(axis=1) & np.isfinite(depth) & (depth > 0)
+                      & ((uv >= 0) & (uv <= [w - 1, h - 1])).all(axis=1))
+            yield uv[inside], depth[inside]
         a, b = (uv[:-1], uv[1:]) if len(uv) > 1 else (uv, uv)
         za, zb = (depth[:-1], depth[1:]) if len(uv) > 1 else (depth, depth)
         delta = b - a
@@ -113,19 +122,37 @@ def _raster_depth(polylines, shape):
             start, step = a[:, axis], delta[:, axis]
             moving = step != 0
             denom = np.where(moving, step, 1.)
-            t0, t1 = (-0.499999 - start) / denom, (limit - 0.500001 - start) / denom
+            lower, upper = (0., limit - 1.) if for_welding else (-0.499999, limit - 0.500001)
+            t0, t1 = (lower - start) / denom, (upper - start) / denom
             lo = np.where(moving, np.maximum(lo, np.minimum(t0, t1)), lo)
             hi = np.where(moving, np.minimum(hi, np.maximum(t0, t1)), hi)
-            valid &= moving | ((start > -0.5) & (start < limit - 0.5))
+            valid &= moving | ((start >= lower) & (start <= upper))
         seg = np.flatnonzero(valid & (lo <= hi))
         span = hi[seg] - lo[seg]
-        steps = np.ceil(span * np.abs(delta[seg]).max(axis=1)).astype(int)
+        if for_welding:
+            length = span * np.linalg.norm(delta[seg], axis=1)
+            long = length > 2.
+            seg, span = seg[long], span[long]
+            steps = np.ceil(length[long] / 1.5).astype(int)
+        else:
+            steps = np.ceil(span * np.abs(delta[seg]).max(axis=1)).astype(int)
         count = steps + 1
         index = np.repeat(seg, count)
         offset = np.arange(len(index)) - np.repeat(np.cumsum(count) - count, count)
         t = lo[index] + offset * np.repeat(span / np.maximum(steps, 1), count)
-        x, y = np.rint(a[index] + t[:, None] * delta[index]).astype(int).T
-        np.minimum.at(buf, (y, x), za[index] + t * (zb[index] - za[index]))
+        screen_uv = a[index] + t[:, None] * delta[index]
+        if for_welding:
+            # Reciprocal depth interpolates linearly along a perspective-projected segment.
+            yield screen_uv, 1. / ((1. - t) / za[index] + t / zb[index])
+        else:
+            yield screen_uv, za[index] + t * (zb[index] - za[index])
+
+
+def _raster_depth(polylines, shape):
+    buf = np.full(shape, np.inf, np.float32)
+    for uv, depth in _backbone_samples(polylines, shape):
+        x, y = np.rint(uv).astype(int).T
+        np.minimum.at(buf, (y, x), depth)
     return np.isfinite(buf), buf
 
 
@@ -152,7 +179,7 @@ def _core(view, depth, valid, hr, config):
     y, x = np.nonzero(grid)
     world = _lift(view, x * stride, y * stride, depth[y * stride, x * stride])
     near = np.zeros_like(grid)
-    near[y, x] = hr.core_net_tree.query(world)[0] <= config.fg_core_max_dist_p * hr.p_med
+    near[y, x] = hr.core_net_tree.query(world, workers=-1)[0] <= config.fg_core_max_dist_p * hr.p_med
     if stride == 2:
         h, w = depth.shape
         near = near.repeat(2, 0).repeat(2, 1)[:h, :w]
@@ -286,7 +313,9 @@ def _appearance_response(rgb, depth, alpha, valid, core, jump, u, v, iterations)
     dl = np.abs(plus[..., 0] - minus[..., 0])
     dc = np.hypot(plus[..., 1] - minus[..., 1], plus[..., 2] - minus[..., 2])
     energy = np.where(same, np.hypot(.85 * dl, 1.45 * dc), 0.)
-    return _nms(energy, u, v, gx, gy), gx, gy, dl, dc, np.maximum(plus[..., 0], minus[..., 0])
+    bright = np.maximum(plus[..., 0], minus[..., 0])
+    dark_l = np.minimum(plus[..., 0], minus[..., 0])
+    return _nms(energy, u, v, gx, gy), gx, gy, dl, dc, bright, dark_l
 
 
 def _camera(view, shape):
@@ -322,11 +351,29 @@ def _runs(mask):
     return np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1) if len(indices) else []
 
 
-def project_3d_backbone_polylines(net, hr, view, geom_buf, device):
+def drawable_backbone(net, hr, cfg):
+    """Select drawable G1/G2 geometry while preserving the session's pruned network."""
+    kept = {}
+    for k, curve in net.curves.items():
+        grade = _grade(curve)
+        if grade not in G1_G2_BACKBONE_GRADES:
+            continue
+        if (grade == COLE_GRADES[1] and not curve.role.startswith("CANONICAL_")
+                and curve.role != "CLOSED_CIRCLE_ARC"
+                and hr.core_net_tree is not None and curve.arc_length() < 4.5 * hr.p_med
+                and len(hr.net.curves) >= 16):
+            midpoint = curve.evaluate(num_samples=3)[1][1]
+            if hr.core_net_tree.query(midpoint)[0] > cfg.fg_core_max_dist_p * hr.p_med:
+                continue
+        kept[k] = curve
+    return replace(net, curves=kept)
+
+
+def project_3d_backbone_polylines(net, hr, view, geom_buf, device, config=None, *, horizon_prims=None):
     """Project ordered samples on CPU, breaking paths at each culled sample."""
     view = _camera(view, geom_buf.depth.shape)
-    backbone = replace(net, curves={k: c for k, c in net.curves.items()
-                                    if _grade(c) in G1_G2_BACKBONE_GRADES})
+    cfg = config or ImageSpaceLineConfig()
+    backbone = drawable_backbone(net, hr, cfg)
     bank = backbone.to_line_gaussians(color_mode="ink")
     bank["sample_index"] = np.arange(len(bank["means"]))
     visible = hr.filter_static_bank_for_view(bank, view, geom_buf)
@@ -339,6 +386,8 @@ def project_3d_backbone_polylines(net, hr, view, geom_buf, device):
     coverage, _ = _raster_depth(lines, geom_buf.depth.shape)
     _, horizons = hr.extract_dynamic_horizon_gaussians(
         view, geom_buf, coverage, allowed_cole_categories=G1_G2_BACKBONE_CATEGORIES)
+    if horizon_prims is not None:
+        horizon_prims.extend(horizons)
     for curve in horizons:
         uv, z, inside = _project_curve(curve, view, hr.p_med)
         lines.extend((uv[i], z[i]) for i in _runs(inside))
@@ -395,6 +444,54 @@ def _fair_uv(uv):
     return _bilateral_corner_preserving_fairing(padded, 1., .75)[:, :2]
 
 
+def fuse_image_space_endpoints_to_3d_backbone(
+    strokes: list[ImageSpaceStroke2D], backbone_polylines: list[tuple[np.ndarray, np.ndarray]],
+    view: MultiModalView, geom_buf: RaDeGeometryBuffer, config: ImageSpaceLineConfig,
+) -> int:
+    """Extend eligible stroke tips in place and return the number of new welds."""
+    samples = [(uv, z) for uv, z in _backbone_samples(
+        backbone_polylines, geom_buf.depth.shape, for_welding=True) if len(uv)]
+    if not samples:
+        return 0
+    uv_bb, z_bb = (np.concatenate(parts) for parts in zip(*samples))
+    tree = cKDTree(uv_bb)
+    min_alignment = math.cos(math.radians(58.0))
+    snapped = 0
+    for st in strokes:
+        if st.layer not in ("IS_DEPTH_GEOM", "IS_FLOW_APPEARANCE") or len(st.uv) < 3:
+            continue
+        original = st.uv
+        flags = list(st.snapped_3d_endpoints)
+        for side, tip, inner in ((0, 0, min(3, len(original)-1)),
+                                 (1, -1, max(0, len(original)-4))):
+            if flags[side]:
+                continue
+            uv, z = original[tip], st.depth[tip]
+            tangent = uv - original[inner]
+            tangent = tangent / max(np.linalg.norm(tangent), 1e-12)
+            indices = tree.query_ball_point(uv, config.snap_3d_radius_px)
+            if not indices:
+                continue
+            delta = uv_bb[indices] - uv
+            dist = np.linalg.norm(delta, axis=1)
+            valid = ((dist > .25) & (delta @ tangent >= min_alignment * dist)
+                     & (np.abs(z_bb[indices] - z) <= config.snap_3d_rel_dz * max(z, .25)))
+            if not valid.any():
+                continue
+            i = indices[np.argmin(np.where(valid, dist, np.inf))]
+            target, depth = uv_bb[i], z_bb[i]
+            xyz = _lift(view, *target, depth)
+            for name, value in (("uv", target), ("depth", depth), ("pts_3d", xyz),
+                                ("normals_3d", st.normals_3d[tip]), ("darker_rgb", st.darker_rgb[tip])):
+                old = getattr(st, name)
+                row = np.asarray(value)[None]
+                setattr(st, name, np.concatenate((old, row) if side else (row, old)))
+            flags[side] = True
+            snapped += 1
+        st.snapped_3d_endpoints = tuple(flags)
+    return snapped
+
+
 def extract_depth_coupled_image_space_lines(
     view: MultiModalView,
     geom_buf: RaDeGeometryBuffer,
@@ -406,6 +503,7 @@ def extract_depth_coupled_image_space_lines(
 ) -> ImageSpaceLineLayerResult:
     """Extract surface-coupled strokes using only camera calibration and rendered buffers."""
     cfg = config or ImageSpaceLineConfig()
+    start = time.perf_counter()
     geom = geom_buf
     shape = geom.depth.shape
     view = _camera(view, shape)
@@ -414,8 +512,11 @@ def extract_depth_coupled_image_space_lines(
     core = _core(view, depth, valid, hr, cfg)
     coverage, backbone_z = _raster_depth(backbone_polylines, shape)
     strokes = []
-    result = ImageSpaceLineLayerResult(strokes, core, coverage, backbone_z, {"stroke_count": 0})
+    stats = {layer.lower() + "_count": 0 for layer in _CATEGORIES}
+    stats.update(stroke_count=0, snapped_endpoints_to_3d=0)
+    result = ImageSpaceLineLayerResult(strokes, core, coverage, backbone_z, stats)
     if not core.any():
+        stats["extract_ms"] = 1000 * (time.perf_counter() - start)
         return result
     eligible = core.copy()
     if coverage.any():
@@ -469,7 +570,7 @@ def extract_depth_coupled_image_space_lines(
         geom_mask = rasterize_image_space_strokes_mask(strokes, *shape)
         if geom_mask.any():
             eligible &= distance_transform_edt(~geom_mask) > 2.2
-        energy, gx, gy, dl, dc, bright = _appearance_response(
+        energy, gx, gy, dl, dc, bright, dark_l = _appearance_response(
             rgb, depth, geom.alpha.astype(np.float32, copy=False), valid, core,
             geom.depth_jump, u, v, cfg.etf_iterations)
         weak = eligible & (energy >= cfg.lab_grad_weak)
@@ -483,11 +584,18 @@ def extract_depth_coupled_image_space_lines(
                     continue
                 pixels = (y[i], x[i])
                 luminance = np.median(dl[pixels])
-                accent = (cfg.enable_specular_accent and np.median(bright[pixels]) >= .76 and
-                          np.median(dc[pixels]) < .35 * luminance and luminance >= .10)
+                accent = (cfg.enable_specular_accent and np.median(dark_l[pixels]) >= .50 and
+                          np.median(bright[pixels]) >= .80 and
+                          np.median(dc[pixels]) < .30 * luminance and luminance >= .10)
                 layer = "IS_SPECULAR_ACCENT" if accent else "IS_FLOW_APPEARANCE"
                 strokes.append(_stroke(view, geom, rgb, _fair_uv(chain[i]), z[i],
                                        np.column_stack((gx[pixels], gy[pixels])), p, layer,
                                        np.median(energy[pixels]), len(strokes)))
-    result.stats["stroke_count"] = len(strokes)
+    if cfg.enable_bidirectional_snap and backbone_polylines and strokes:
+        stats["snapped_endpoints_to_3d"] = fuse_image_space_endpoints_to_3d_backbone(
+            strokes, backbone_polylines, view, geom, cfg)
+    for st in strokes:
+        stats[st.layer.lower() + "_count"] += 1
+    stats["stroke_count"] = len(strokes)
+    stats["extract_ms"] = 1000 * (time.perf_counter() - start)
     return result

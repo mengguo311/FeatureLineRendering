@@ -12,7 +12,9 @@ from __future__ import annotations
 import math
 import os
 import xml.etree.ElementTree as ET
+from copy import copy
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import cv2
@@ -21,6 +23,10 @@ import torch
 
 from .g1_boundary_optimizer import compute_view_dependent_g1_weights
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
+from .image_space_line_layer import (
+    ImageSpaceLineConfig, ImageSpaceLineLayerResult, drawable_backbone, extract_depth_coupled_image_space_lines,
+    project_3d_backbone_polylines, prune_network_to_g1_g2_backbone,
+)
 from .multimodal_data import MultiModalView
 from .npr_stroke_physics import (
     NetworkSurfaceCues,
@@ -376,42 +382,25 @@ def render_personalized_npr_from_plan(
         _rasterize_ribbon_onto_canvas(comp_ss, under_ss, stroke_z_ss, rib, ss, p_med, apply_halo_knockout=False)
 
     halo_ids = {id(rib) for rib in stroke_plan.halo_ribbons}
-    # Tier 2: C6 3D-locked stipples + C5 subordinate self-colored material/muntin lines
     _rasterize_stipples_onto_canvas(comp_ss, stroke_z_ss, stroke_plan.stipple_dots, ss)
-    for cat in ("SHADING_DETAIL_LINE", "MATERIAL_ALBEDO_EDGE"):
-        for rib in sorted(stroke_plan.ribbons_by_category.get(cat, []), key=lambda r: -float(np.median(r.depth))):
-            _rasterize_ribbon_onto_canvas(comp_ss, under_ss, stroke_z_ss, rib, ss, p_med, apply_halo_knockout=id(rib) in halo_ids)
-
-    # Tier 3: C4 grazing/coaxial sculptural arcs + C3 sharp creases & window frames
-    for cat in ("RIDGE_VALLEY_SUGGESTIVE", "SHARP_CREASE"):
-        for rib in sorted(stroke_plan.ribbons_by_category.get(cat, []), key=lambda r: -float(np.median(r.depth))):
-            _rasterize_ribbon_onto_canvas(comp_ss, under_ss, stroke_z_ss, rib, ss, p_med, apply_halo_knockout=id(rib) in halo_ids)
-
-    # Tier 4: Depth-sorted (back-to-front) C2 occluding contours & C1 exterior silhouettes WITH Occlusion Halo Knockout!
-    fg_contours = list(stroke_plan.ribbons_by_category.get("OCCLUDING_CONTOUR", [])) + list(
-        stroke_plan.ribbons_by_category.get("EXTERIOR_SILHOUETTE", [])
-    )
-    # Sort descending by depth (far -> near); at equal depth, OCCLUDING_CONTOUR before EXTERIOR_SILHOUETTE
-    fg_contours.sort(
-        key=lambda r: (
-            -round(float(np.median(r.depth)), 3),
-            0 if r.cole_category == "OCCLUDING_CONTOUR" else 1,
-        )
-    )
-    for rib in fg_contours:
-        _rasterize_ribbon_onto_canvas(
-            comp_ss,
-            under_ss,
-            stroke_z_ss,
-            rib,
-            ss,
-            p_med,
-            apply_halo_knockout=(rib.halo_width_px > 0.0),
-        )
-
-    # Tier 5: Top specular white glints (e.g. Ligne Claire glossy glaze / metal highlights)
-    for rib in stroke_plan.glint_ribbons:
-        _rasterize_ribbon_onto_canvas(comp_ss, under_ss, stroke_z_ss, rib, ss, p_med, apply_halo_knockout=False)
+    contours = ("OCCLUDING_CONTOUR", "EXTERIOR_SILHOUETTE")
+    layers = ("SHADING_DETAIL_LINE", "MATERIAL_ALBEDO_EDGE", "RIDGE_VALLEY_SUGGESTIVE", "SHARP_CREASE")
+    if stroke_plan.image_space_ribbon_count:
+        # One back-to-front pass across both sources, retaining semantic order at equal depth.
+        ribbons = [r for cat in layers + contours for r in stroke_plan.ribbons_by_category.get(cat, [])]
+        ribbons.extend(stroke_plan.glint_ribbons)
+        ribbons.sort(key=lambda r: -float(np.median(r.depth)))
+    else:
+        ribbons = []
+        for cat in layers:
+            ribbons.extend(sorted(stroke_plan.ribbons_by_category.get(cat, []),
+                                  key=lambda r: -float(np.median(r.depth))))
+        foreground = [r for cat in contours for r in stroke_plan.ribbons_by_category.get(cat, [])]
+        ribbons.extend(sorted(foreground, key=lambda r: -round(float(np.median(r.depth)), 3)))
+        ribbons.extend(stroke_plan.glint_ribbons)
+    for rib in ribbons:
+        halo = id(rib) in halo_ids or (rib.cole_category in contours and rib.halo_width_px > 0.)
+        _rasterize_ribbon_onto_canvas(comp_ss, under_ss, stroke_z_ss, rib, ss, p_med, apply_halo_knockout=halo)
 
     if ss > 1:
         out = cv2.resize(comp_ss, (w, h), interpolation=cv2.INTER_AREA)
@@ -489,6 +478,10 @@ def export_layered_npr_svg(
 
     halo_ids = {id(rib) for rib in stroke_plan.halo_ribbons}
 
+    def provenance(rib):
+        return {"data-source": "image_space_depth" if str(rib.role).startswith("IMAGE_SPACE_") else "3d_vector",
+                "data-depth-med": f"{float(np.median(rib.depth)):.4f}"}
+
     def _emit_ribbon_group(group_id: str, ribbons: list[VisibleStrokeRibbon], emit_halo: bool = False) -> None:
         g_el = ET.SubElement(svg_el, "g", attrib={"id": group_id})
         for idx, rib in enumerate(ribbons):
@@ -505,6 +498,7 @@ def export_layered_npr_svg(
                         g_el,
                         "path",
                         attrib={
+                            **provenance(rib),
                             "id": f"{group_id}_halo_{idx}",
                             "d": d_halo,
                             "fill": paper_hex,
@@ -518,6 +512,7 @@ def export_layered_npr_svg(
                     g_el,
                     "path",
                     attrib={
+                        **provenance(rib),
                         "id": f"{group_id}_stroke_{idx}",
                         "data-role": str(rib.role),
                         "d": d_main,
@@ -550,6 +545,7 @@ def export_layered_npr_svg(
                 g_c6,
                 "path",
                 attrib={
+                    **provenance(rib),
                     "id": f"c6_stroke_{idx_r}",
                     "d": d_s,
                     "fill": _rgb_to_hex(np.mean(rib.rgb, axis=0)),
@@ -557,14 +553,20 @@ def export_layered_npr_svg(
                 },
             )
 
-    _emit_ribbon_group(
-        "C5_MATERIAL_ALBEDO_EDGE",
-        stroke_plan.ribbons_by_category.get("MATERIAL_ALBEDO_EDGE", []),
-    )
-    _emit_ribbon_group(
-        "C4_RIDGE_VALLEY_SUGGESTIVE",
-        stroke_plan.ribbons_by_category.get("RIDGE_VALLEY_SUGGESTIVE", []),
-    )
+    def emit_mixed(group, image_group, ribbons):
+        projected = [r for r in ribbons if str(r.role).startswith("IMAGE_SPACE_")]
+        if projected:
+            spatial = [r for r in ribbons if not str(r.role).startswith("IMAGE_SPACE_")]
+            if spatial:
+                _emit_ribbon_group(group, spatial)
+            _emit_ribbon_group(image_group, projected)
+        else:
+            _emit_ribbon_group(group, ribbons)
+
+    emit_mixed("C5_MATERIAL_ALBEDO_EDGE", "L4_IS_FLOW_APPEARANCE",
+               stroke_plan.ribbons_by_category.get("MATERIAL_ALBEDO_EDGE", []))
+    emit_mixed("C4_RIDGE_VALLEY_SUGGESTIVE", "L3_IS_DEPTH_GEOM",
+               stroke_plan.ribbons_by_category.get("RIDGE_VALLEY_SUGGESTIVE", []))
     _emit_ribbon_group(
         "C3_SHARP_CREASE",
         stroke_plan.ribbons_by_category.get("SHARP_CREASE", []),
@@ -586,12 +588,16 @@ def export_layered_npr_svg(
         emit_halo=True,
     )
     if stroke_plan.glint_ribbons:
-        _emit_ribbon_group("C6_SPECULAR_GLINTS", stroke_plan.glint_ribbons, emit_halo=False)
+        emit_mixed("C6_SPECULAR_GLINTS", "L5_IS_SPECULAR_ACCENT", stroke_plan.glint_ribbons)
 
     xml_bytes = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(svg_el, encoding="utf-8")
-    tmp = dest.with_name(f"{dest.name}.tmp-{os.getpid()}")
-    tmp.write_bytes(xml_bytes + b"\n")
-    os.replace(tmp, dest)
+    tmp = NamedTemporaryFile(dir=dest.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(xml_bytes + b"\n")
+        os.replace(tmp.name, dest)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
     return dest
 
 
@@ -609,7 +615,24 @@ class PersonalizedNPRSceneSession:
         *,
         hor_renderer: SurfaceCoupledHorizonRenderer | None = None,
         enable_sh_underpainting: bool = True,
+        hybrid_image_space: bool = False,
+        image_space_config: ImageSpaceLineConfig | None = None,
     ) -> None:
+        self.hybrid_image_space = hybrid_image_space
+        self.image_space_config = image_space_config or ImageSpaceLineConfig()
+        self.backbone_prune_stats = None
+        self._is_cache_key = None
+        self._is_cache_result: ImageSpaceLineLayerResult | None = None
+        self._is_backbone_lines = []
+        self._is_horizons = []
+        self._prepared_view = self._prepared_buffers = None
+        if hybrid_image_space:
+            net, self.backbone_prune_stats = prune_network_to_g1_g2_backbone(net)
+            enable_sh_underpainting = True
+            # The renderer owns a network-specific core tree and scale calibration.
+            if hor_renderer is not None:
+                hor_renderer = copy(hor_renderer)
+                hor_renderer.bind_network(net)
         self.net = net
         self.device = device
         self.surface_ply_path = resolve_safe_path(surface_ply_path)
@@ -618,6 +641,9 @@ class PersonalizedNPRSceneSession:
             if hor_renderer is not None
             else SurfaceCoupledHorizonRenderer(self.surface_ply_path, net, train_views_for_orientation, device=device)
         )
+        if hybrid_image_space:
+            # Stroke assembly must use the same splinter guard as the weld target bank.
+            net = drawable_backbone(net, self.hr, self.image_space_config)
         self.chains: list[StrokeChain3D] = assemble_stroke_chains(net)
         self.cues: NetworkSurfaceCues = precompute_network_surface_cues(
             net=net,
@@ -686,6 +712,27 @@ class PersonalizedNPRSceneSession:
         self._dyn_cache_prims = dyn_prims
         return dyn_prims
 
+    def get_image_space_layer(
+        self, view: MultiModalView, geom_buf: RaDeGeometryBuffer, sh_rgb_buf: np.ndarray | None
+    ) -> ImageSpaceLineLayerResult:
+        """Reuse the projection and extraction across styles sharing the rendered buffers."""
+        key = self._is_cache_key
+        same_geometry = key is not None and key[0] is geom_buf and key[1] is view
+        if same_geometry and key[2] is sh_rgb_buf:
+            return self._is_cache_result
+        if not same_geometry:
+            horizons = []
+            lines = project_3d_backbone_polylines(
+                self.net, self.hr, view, geom_buf, self.device, self.image_space_config,
+                horizon_prims=horizons)
+        else:
+            lines, horizons = self._is_backbone_lines, self._is_horizons
+        result = extract_depth_coupled_image_space_lines(
+            view, geom_buf, sh_rgb_buf, lines, self.hr, config=self.image_space_config)
+        self._is_backbone_lines, self._is_horizons = lines, horizons
+        self._is_cache_key, self._is_cache_result = (geom_buf, view, sh_rgb_buf), result
+        return result
+
     def prepare_view_buffers(
         self, view: MultiModalView, bg_val: float = 1.0
     ) -> tuple[RaDeGeometryBuffer, np.ndarray | None]:
@@ -714,7 +761,12 @@ class PersonalizedNPRSceneSession:
         supersample: int = 3,
     ) -> tuple[np.ndarray, ViewStrokePlan]:
         """Render `(image_f32_HxWx3, stroke_plan)` for `view` under `style_spec`."""
-        if geom_buf is None:
+        if geom_buf is None and self.hybrid_image_space:
+            if self._prepared_view is not view:
+                self._prepared_buffers = self.prepare_view_buffers(view)
+                self._prepared_view = view
+            geom_buf, sh_rgb_buf = self._prepared_buffers
+        elif geom_buf is None:
             geom_buf, sh_rgb_buf = self.prepare_view_buffers(
                 view, bg_val=float(sum(style_spec.paper_rgb) / 3.0)
             )
@@ -725,8 +777,13 @@ class PersonalizedNPRSceneSession:
             sh_rgb_buf=sh_rgb_buf,
             rade_sh_model=self.rade_sh_model,
         )
-        dyn_prims = self._get_dynamic_horizon_prims(view, geom_buf)
-        if style_spec.level_rules["RIDGE_VALLEY_SUGGESTIVE"].enabled and self.net.curves:
+        is_result = None
+        if self.hybrid_image_space:
+            is_result = self.get_image_space_layer(view, geom_buf, sh_rgb_buf)
+            dyn_prims = self._is_horizons
+        else:
+            dyn_prims = self._get_dynamic_horizon_prims(view, geom_buf)
+        if is_result is None and style_spec.level_rules["RIDGE_VALLEY_SUGGESTIVE"].enabled and self.net.curves:
             if self._suggestive_cache is None:
                 self._suggestive_cache = self.hr.extract_dynamic_suggestive_contours(
                     view, geom_buf, self._cached_coverage
@@ -742,6 +799,7 @@ class PersonalizedNPRSceneSession:
             style_spec=style_spec,
             device=self.device,
             cached_dyn_prims=dyn_prims,
+            image_space_strokes=is_result.strokes if is_result is not None else None,
             view_g1_weights=compute_view_dependent_g1_weights(self.net, view, geom_b=geom_buf, hr=self.hr),
         )
         img_f32 = render_personalized_npr_from_plan(

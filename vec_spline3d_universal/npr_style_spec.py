@@ -228,6 +228,11 @@ class PersonalizedNPRStyleSpec:
             if cat not in self.level_rules:
                 self.level_rules[cat] = LevelStrokeRule()
 
+    @property
+    def depth_width_exponent(self) -> float:
+        """Perspective width exponent shared by projected and image-space strokes."""
+        return self.persp_scale_exp
+
     def effective_rule_for_curve(self, cole_category: str, role: str = "PRIMARY") -> LevelStrokeRule:
         """Resolve effective stroke rule by applying optional canonical role overrides on top of level rule."""
         base = self.level_rules.get(cole_category, self.level_rules["SHARP_CREASE"])

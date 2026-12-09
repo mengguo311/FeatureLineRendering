@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import numpy as np
+import torch
+from scipy.spatial import cKDTree
+from plyfile import PlyData, PlyElement
+
+from test_image_space_line_layer import line, scene
+from vec_spline3d_universal import npr_layered_renderer as renderer
+from vec_spline3d_universal.image_space_line_layer import (
+    ImageSpaceLineConfig, ImageSpaceStroke2D, extract_depth_coupled_image_space_lines,
+    fuse_image_space_endpoints_to_3d_backbone, project_3d_backbone_polylines,
+)
+from vec_spline3d_universal.npr_stroke_physics import evaluate_view_stroke_plan, precompute_network_surface_cues
+from vec_spline3d_universal.npr_style_spec import get_npr_style_preset
+from vec_spline3d_universal.schema import COLE_GRADES, CurveNetwork3D
+
+
+def stroke(view, layer="IS_DEPTH_GEOM"):
+    uv = np.column_stack((np.arange(13.5, 34.), np.full(21, 15.)))
+    depth = np.full(len(uv), 2.)
+    camera = np.column_stack(((uv - [view.cx, view.cy]) / [view.fx, view.fy], np.ones(len(uv))))
+    points = (camera * depth[:, None]) @ view.c2w[:3, :3].T + view.cam_center
+    return ImageSpaceStroke2D(7, layer, "", uv, depth, points, np.tile([0., 0., -1.], (len(uv), 1)),
+                              np.full_like(points, .4), .8, .123)
+
+
+def write_surface(path):
+    fields = ["x", "y", "z", "opacity", "rot_0", "rot_1", "rot_2", "rot_3",
+              "scale_0", "scale_1", "scale_2"]
+    fields += [f"f_dc_{i}" for i in range(3)] + [f"f_rest_{i}" for i in range(45)]
+    data = np.zeros(3, dtype=[(f, "f4") for f in fields])
+    data["z"], data["rot_0"], data["scale_2"] = 2., 1., -2.
+    data["x"] = [0., .25, .5]
+    PlyData([PlyElement.describe(data, "vertex")]).write(path)
+
+
+class HybridPipelineTests(unittest.TestCase):
+    def test_white_on_dark_stays_flow_appearance_not_specular(self):
+        view, geom, rgb = scene()
+        geom.depth.fill(2.)
+        geom.depth_jump.fill(0.)
+        for low, expected in ((.15, "IS_FLOW_APPEARANCE"), (.65, "IS_SPECULAR_ACCENT")):
+            rgb[:, :60], rgb[:, 60:] = low, .98
+            result = extract_depth_coupled_image_space_lines(view, geom, rgb, [])
+            self.assertEqual([s.layer for s in result.strokes], [expected])
+            self.assertEqual(result.stats[expected.lower() + "_count"], 1)
+            self.assertEqual(result.stats["stroke_count"], 1)
+            self.assertEqual(result.stats["snapped_endpoints_to_3d"], 0)
+            self.assertGreater(result.stats["extract_ms"], 0.)
+        geom.alpha.fill(0.)
+        empty = extract_depth_coupled_image_space_lines(view, geom, rgb, [])
+        self.assertEqual(set(result.stats), set(empty.stats))
+        self.assertEqual(empty.stats["stroke_count"], 0)
+
+    def test_bidirectional_depth_consistent_endpoint_snap(self):
+        view, geom, _ = scene()
+        for z, expected in ((2.02, 2), (2.5, 0)):
+            st = stroke(view)
+            lines = [(np.array([[x, 0.], [x, 30.]]), np.full(2, z)) for x in (10., 37.)]
+            # A closer, co-depth point behind the start must lose to the forward target.
+            lines.append((np.array([[14., 15.]]), np.array([2.])))
+            count = fuse_image_space_endpoints_to_3d_backbone([st], lines, view, geom, ImageSpaceLineConfig())
+            self.assertEqual(count, expected)
+            self.assertEqual(st.snapped_3d_endpoints, (bool(expected), bool(expected)))
+            if count:
+                np.testing.assert_equal(st.uv[[0, -1]], [[10., 15.], [37., 15.]])
+                np.testing.assert_equal(st.depth[[0, -1]], z)
+                camera = (st.pts_3d - view.cam_center) @ view.c2w[:3, :3]
+                np.testing.assert_allclose(camera[:, 2], st.depth)
+                np.testing.assert_allclose(camera[:, :2] / st.depth[:, None] * [view.fx, view.fy]
+                                           + [view.cx, view.cy], st.uv)
+                for data in (st.normals_3d, st.darker_rgb):
+                    np.testing.assert_equal(data[[0, -1]], data[[1, -2]])
+
+    def test_hybrid_npr_plan_taper_and_glints(self):
+        view, geom, _ = scene()
+        net = CurveNetwork3D("test")
+        cues = precompute_network_surface_cues(net, [])
+        depth, flow, accent = [stroke(view, layer) for layer in
+                               ("IS_DEPTH_GEOM", "IS_FLOW_APPEARANCE", "IS_SPECULAR_ACCENT")]
+        depth.snapped_3d_endpoints = (True, False)
+        flow.snapped_3d_endpoints = (False, True)
+        for name, glints in (("ligne_claire_cel", 1), ("scientific_stipple_engraving", 0),
+                             ("arch_pen_wash", 0)):
+            style = get_npr_style_preset(name)
+            plan = evaluate_view_stroke_plan(net, [], cues, view, None, geom, style,
+                                             image_space_strokes=[depth, flow, accent])
+            self.assertEqual(plan.image_space_ribbon_count, 2 + glints)
+            self.assertEqual(len(plan.glint_ribbons), glints)
+            self.assertFalse(plan.stipple_dots)
+            self.assertFalse(plan.ribbons_by_category["SHADING_DETAIL_LINE"])
+            if glints:
+                glint = plan.glint_ribbons[0]
+                np.testing.assert_equal(glint.rgb[0], style.level_rules["SHADING_DETAIL_LINE"].ink_rgb)
+                self.assertEqual(glint.role, "IMAGE_SPACE_SPECULAR_ACCENT")
+            for cat, st, welded, free in (("RIDGE_VALLEY_SUGGESTIVE", depth, 0, -1),
+                                         ("MATERIAL_ALBEDO_EDGE", flow, -1, 0)):
+                rib, = plan.ribbons_by_category[cat]
+                np.testing.assert_equal(rib.depth, st.depth)
+                self.assertEqual(rib.width_px[welded], rib.width_px[10])
+                self.assertLess(rib.width_px[free], rib.width_px[welded])
+
+    def test_isolated_splinter_guard_preserves_g1_canonical_and_nearby_g2(self):
+        view, geom, _ = scene()
+        net = CurveNetwork3D("fixture", {i: line(i, COLE_GRADES[1]) for i in range(16)})
+        for c in net.curves.values():
+            c.control_points[1, 0] = .01
+        net.curves[0].ribbon.cole_grade = COLE_GRADES[0]
+        net.curves[1].role = "CANONICAL_WINDOW_MUNTIN"
+        net.curves[2].control_points[:, 0] += 2.
+        net.curves[3].control_points[1, 0] = .5
+        hr = Mock(net=net, p_med=.02, core_net_tree=cKDTree([[2., 0., 2.]]))
+        hr.filter_static_bank_for_view.side_effect = lambda bank, *_: bank
+        hr.extract_dynamic_horizon_gaussians.return_value = ({}, [])
+        project_3d_backbone_polylines(net, hr, view, geom, None)
+        bank = hr.filter_static_bank_for_view.call_args.args[0]
+        self.assertEqual(set(bank["primitive_id"]), {0, 1, 2, 3})
+        self.assertEqual(len(net.curves), 16)
+
+    def test_hybrid_compositor_sorts_crossing_sources_by_depth(self):
+        view, geom, _ = scene()
+        net = CurveNetwork3D("test")
+        style = get_npr_style_preset("ligne_claire_cel")
+        plan = evaluate_view_stroke_plan(net, [], precompute_network_surface_cues(net, []),
+                                         view, None, geom, style, image_space_strokes=[stroke(view)])
+        image_ribbon, = plan.ribbons_by_category["RIDGE_VALLEY_SUGGESTIVE"]
+        image_ribbon.rgb[:] = [1., 0., 0.]
+        image_ribbon.alpha[:] = 1.
+        image_ribbon.width_px[:] = 4.
+        spatial = replace(image_ribbon, cole_category="SHARP_CREASE", role="STRUCTURAL",
+                          rgb=np.tile([0., 0., 1.], (len(image_ribbon.uv), 1)),
+                          depth=image_ribbon.depth + 1.)
+        plan.ribbons_by_category["SHARP_CREASE"].append(spatial)
+        paper = np.ones_like(geom.normal_world)
+        for depth, color in ((3., [1., 0., 0.]), (1., [0., 0., 1.])):
+            spatial.depth.fill(depth)
+            image = renderer.render_personalized_npr_from_plan(paper, plan, .01, supersample=1)
+            np.testing.assert_allclose(image[15, 20], color, atol=.02)
+
+    def test_hybrid_session_prunes_g3_g4_g5_caches_is_and_exports_layered_svg(self):
+        view, geom, rgb = scene()
+        view.w2c = view.c2w = np.eye(4)
+        view.cam_center = np.zeros(3)
+        geom.depth.fill(2.)
+        geom.depth_jump.fill(0.)
+        geom.normal_world[:, 35:] = [1., 0., 0.]
+        rgb[:, :80], rgb[:, 80:100], rgb[:, 100:] = .15, .65, .98
+        net = CurveNetwork3D("hybrid", {i: line(i, g) for i, g in enumerate(COLE_GRADES)})
+        for c in net.curves.values():
+            c.pixel_scale = .05
+        style = get_npr_style_preset("ligne_claire_cel")
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            path = Path(folder) / "surface.ply"
+            write_surface(path)
+            session = renderer.PersonalizedNPRSceneSession(
+                net, path, [], torch.device("cpu"), hybrid_image_space=True, enable_sh_underpainting=False)
+            self.assertEqual(set(session.net.curves), {0, 1})
+            self.assertIs(session.hr.net, session.net)
+            self.assertEqual(len(net.curves), 5)
+            self.assertEqual(session.backbone_prune_stats["dropped_total_curves"], 3)
+            self.assertIsNotNone(session.rade_sh_model.shs_t)
+            with patch.object(renderer, "extract_depth_coupled_image_space_lines",
+                              wraps=extract_depth_coupled_image_space_lines) as extract:
+                def render(camera, spec):
+                    return session.render_view(camera, spec, geom_buf=geom, sh_rgb_buf=rgb)
+                pixels, plan = render(view, style)
+                render(view, get_npr_style_preset("arch_pen_wash"))
+                self.assertEqual(extract.call_count, 1)
+                poisoned = replace(view, rgb=np.full_like(rgb, np.nan), edge_mask=np.ones_like(geom.depth),
+                                   edge_dt=None, edge_strength=None)
+                other, other_plan = render(poisoned, style)
+                self.assertEqual(extract.call_count, 2)
+                np.testing.assert_array_equal(other, pixels)
+                self.assertEqual(other_plan.image_space_ribbon_count, plan.image_space_ribbon_count)
+            svg = renderer.export_layered_npr_svg(Path(folder) / "hybrid.svg", plan, style, allowed_root=folder)
+            root = ET.parse(svg).getroot()
+            for name in ("L3_IS_DEPTH_GEOM", "L4_IS_FLOW_APPEARANCE", "L5_IS_SPECULAR_ACCENT"):
+                paths = root.findall(f".//{{*}}g[@id='{name}']/{{*}}path")
+                self.assertTrue(paths, name)
+                for path in paths:
+                    self.assertEqual(path.get("data-source"), "image_space_depth")
+                    self.assertEqual(path.get("data-depth-med"), "2.0000")
+            paths = root.findall(".//{*}g[@id='C3_SHARP_CREASE']/{*}path")
+            self.assertTrue(paths)
+            self.assertTrue(all(p.get("data-source") == "3d_vector" for p in paths))
