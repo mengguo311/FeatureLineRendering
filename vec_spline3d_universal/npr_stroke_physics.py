@@ -830,7 +830,7 @@ def evaluate_view_stroke_plan(
     z_ref = float(np.median(fg_depths)) if fg_depths.size > 0 else float(np.linalg.norm(view.cam_center))
     z_ref = max(z_ref, 0.25)
 
-    # 1) Append dynamic smooth-surface horizon contours if C1 or C2 is enabled
+    # Append visible dynamic curves for the enabled contour and ridge categories.
     active_cats = {
         cat for cat in COLE_CATEGORIES if style_spec.level_rules[cat].enabled
     }
@@ -839,7 +839,7 @@ def evaluate_view_stroke_plan(
     all_dark: list[np.ndarray] = list(cues.chain_darker_albedo)
     all_blum: list[np.ndarray] = list(cues.chain_brighter_lum)
 
-    if ({"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"} & active_cats) and (
+    if ({"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR", "RIDGE_VALLEY_SUGGESTIVE"} & active_cats) and (
         cached_dyn_prims is not None or (device is not None and net.curves)
     ):
         if cached_dyn_prims is not None:
@@ -867,6 +867,8 @@ def evaluate_view_stroke_plan(
             _, dyn_prims = hr.extract_dynamic_horizon_gaussians(
                 view, geom_buf, cov_mask, color_mode="ink", allowed_cole_categories=active_cats
             )
+            if "RIDGE_VALLEY_SUGGESTIVE" in active_cats:
+                dyn_prims.extend(hr.extract_dynamic_suggestive_contours(view, geom_buf, cov_mask))
         for d_idx, dc in enumerate(dyn_prims):
             d_len = max(dc.arc_length(num_samples=24), 1e-6)
             n_s = max(10, min(96, int(np.ceil(d_len / max(0.60 * p_med, 1e-5))) + 1))
@@ -882,7 +884,7 @@ def evaluate_view_stroke_plan(
                 is_closed_loop=False,
                 cole_category=d_cat,
                 cole_salience=d_sal,
-                role="DYNAMIC_HORIZON",
+                role=dc.role,
                 view_mode="STATIC_FEATURE",  # already extracted specifically for this view's horizon
                 grazing_sigma=0.30,
                 dihedral_deg=0.0,
@@ -1079,7 +1081,7 @@ def evaluate_view_stroke_plan(
         opacity = rule.opacity
         halo = rule.halo_width_px
         w_sil = 0.0
-        if view_g1_weights and ch.cole_category != "EXTERIOR_SILHOUETTE" and ch.role != "DYNAMIC_HORIZON":
+        if view_g1_weights and ch.cole_category != "EXTERIOR_SILHOUETTE" and ch.role not in ("DYNAMIC_HORIZON", "DYNAMIC_SUGGESTIVE"):
             w_sil = max((view_g1_weights.get(cid, 0.0) for cid in ch.curve_ids), default=0.0)
         if w_sil > 0.01:
             target = style_spec.effective_rule_for_curve("EXTERIOR_SILHOUETTE", ch.role)

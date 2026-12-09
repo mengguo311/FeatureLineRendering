@@ -55,6 +55,7 @@ from vec_spline3d_universal.g1_boundary_optimizer import (
     optimize_g1_outer_boundaries,
 )
 from vec_spline3d_universal.g2_wireframe_optimizer import optimize_g2_structural_wireframe
+from vec_spline3d_universal.g3_sculptural_optimizer import optimize_g3_sculptural_curves
 from vec_spline3d_universal.horizon_decoupling import (
     SurfaceCoupledHorizonRenderer,
     decouple_static_vs_horizon_curves,
@@ -248,6 +249,7 @@ def _extract_visible_2d_polylines_for_view(
     allowed_grades: frozenset[str] | None = None,
     allowed_categories: frozenset[str] | None = None,
     include_dynamic_horizon: bool = True,
+    include_dynamic_suggestive: bool = False,
     consolidate_g1_2d: bool = True,
 ) -> list[dict[str, Any]]:
     """Project visible 3D curve segments & dynamic smooth-surface occluding contours into 2D polylines."""
@@ -361,6 +363,7 @@ def _extract_visible_2d_polylines_for_view(
     want_c12 = (allowed_categories is None) or bool(
         {"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"} & set(allowed_categories)
     )
+    dyn_prims = []
     if include_dynamic_horizon and want_g1 and want_c12:
         # Compute static coverage mask strictly from G1 primary contours (including view-promoted polyhedral G1)
         if view_prom_g1:
@@ -384,29 +387,35 @@ def _extract_visible_2d_polylines_for_view(
         im_stat = render_gaussian_bank(vis_stat, view, device=device, bg_val=1.0)
         cov_mask = np.min(im_stat, axis=2) < 0.86
         _, dyn_prims = hr.extract_dynamic_horizon_gaussians(view, geom_b, cov_mask, color_mode="ink")
-        for dc in dyn_prims:
-            d_cat = dc.ribbon.cole_category if dc.ribbon is not None else "EXTERIOR_SILHOUETTE"
-            if allowed_categories is not None and d_cat not in allowed_categories:
-                continue
-            _, pts_d, _, _ = dc.evaluate(num_samples=max(16, len(dc.control_points) * 4))
-            Xc = pts_d @ R.T + t[None, :]
-            ok = Xc[:, 2] > 0.15
-            if int(ok.sum()) < 2:
-                continue
-            z = np.maximum(Xc[ok, 2], 1e-4)
-            uv = np.column_stack([view.fx * (Xc[ok, 0] / z) + view.cx, view.fy * (Xc[ok, 1] / z) + view.cy])
-            items_out.append(
-                {
-                    "curve_id": int(dc.curve_id),
-                    "uv": uv,
-                    "z_med": float(np.median(z)),
-                    "cole_category": d_cat,
-                    "cole_grade": "G1_PRIMARY_CONTOUR",
-                    "p_draw": float(dc.ribbon.cole_salience) if dc.ribbon is not None else 0.94,
-                    "role": "DYNAMIC_HORIZON",
-                    "is_dynamic": True,
-                }
-            )
+    if (include_dynamic_suggestive and allowed_grades is None and
+            (allowed_categories is None or "RIDGE_VALLEY_SUGGESTIVE" in allowed_categories)):
+        coverage = np.zeros(geom_b.alpha.shape, dtype=np.uint8)
+        for item in items_out:
+            cv2.polylines(coverage, [np.rint(item["uv"]).astype(np.int32)], False, 1, 1)
+        dyn_prims.extend(hr.extract_dynamic_suggestive_contours(view, geom_b, coverage.astype(bool)))
+    for dc in dyn_prims:
+        d_cat = dc.ribbon.cole_category if dc.ribbon is not None else "EXTERIOR_SILHOUETTE"
+        if allowed_categories is not None and d_cat not in allowed_categories:
+            continue
+        _, pts_d, _, _ = dc.evaluate(num_samples=max(16, len(dc.control_points) * 4))
+        Xc = pts_d @ R.T + t[None, :]
+        ok = Xc[:, 2] > 0.15
+        if int(ok.sum()) < 2:
+            continue
+        z = np.maximum(Xc[ok, 2], 1e-4)
+        uv = np.column_stack([view.fx * (Xc[ok, 0] / z) + view.cx, view.fy * (Xc[ok, 1] / z) + view.cy])
+        items_out.append(
+            {
+                "curve_id": int(dc.curve_id),
+                "uv": uv,
+                "z_med": float(np.median(z)),
+                "cole_category": d_cat,
+                "cole_grade": dc.ribbon.cole_grade if dc.ribbon else "G1_PRIMARY_CONTOUR",
+                "p_draw": float(dc.ribbon.cole_salience) if dc.ribbon is not None else 0.94,
+                "role": dc.role,
+                "is_dynamic": True,
+            }
+        )
 
     if consolidate_g1_2d and want_g1:
         items_out = _consolidate_g1_2d_boundary_polylines(items_out)
@@ -586,6 +595,7 @@ def export_cole_2008_layered_svg(
                 "stroke-width": str(sw),
                 "stroke-opacity": str(op),
                 "data-cole-grade": grd,
+                "data-is-dynamic": str(bool(it.get("is_dynamic", False))).lower(),
                 "data-cole-category": str(it["cole_category"]),
                 "data-p-draw": f"{p_d:.4f}",
             },
@@ -737,6 +747,11 @@ def main() -> None:
         g2_opt_stats = optimize_g2_structural_wireframe(
             net=net, bundle=train_bundle, evaluator=evaluator, device=device, detail_evaluator=detail_ev
         )
+        g3_opt_stats = optimize_g3_sculptural_curves(
+            net=net, bundle=train_bundle, evaluator=evaluator, device=device, detail_evaluator=detail_ev
+        )
+        print(f"  [{sc}] G3 Strokes: {g3_opt_stats['before_g3_curves']} -> {g3_opt_stats['after_g3_curves']} "
+              f"(-{g3_opt_stats['reduction_pct']:.1f}%)", flush=True)
         print(
             f"  [{sc}] G2 Strokes: {g2_opt_stats['before_g2_curves']} -> {g2_opt_stats['after_g2_curves']} "
             f"(-{g2_opt_stats['reduction_pct']:.1f}% | par={g2_opt_stats['parallel_absorbed']}, "
@@ -770,7 +785,9 @@ def main() -> None:
         }
         cole_stats["g1_boundary_optimization"] = g1_opt_stats
         cole_stats["g2_wireframe_optimization"] = g2_opt_stats
+        cole_stats["g3_sculptural_optimization"] = g3_opt_stats
         net.metadata["g2_wireframe_optimization"] = g2_opt_stats
+        net.metadata["g3_sculptural_optimization"] = g3_opt_stats
         net.metadata["cole_line_taxonomy"] = cole_stats
         net.metadata["horizon_decoupling"] = hor_stats
         net.metadata["g1_boundary_optimization"] = g1_opt_stats
@@ -903,7 +920,7 @@ def main() -> None:
             else np.full((vw.height, vw.width, 3), 245, dtype=np.uint8)
         )
 
-        all_polys = _extract_visible_2d_polylines_for_view(net, hr, vw, geom_b, device)
+        all_polys = _extract_visible_2d_polylines_for_view(net, hr, vw, geom_b, device, include_dynamic_suggestive=True)
         svg_path = export_cole_2008_layered_svg(
             out_dir / f"{sc}_{vw.view_name}_cole_2008_grades.svg",
             all_polys,
@@ -1123,6 +1140,7 @@ def main() -> None:
             "wall_seconds": elapsed,
             "g1_boundary_optimization": g1_opt_stats,
             "g2_wireframe_optimization": g2_opt_stats,
+            "g3_sculptural_optimization": g3_opt_stats,
             "cole_taxonomy": cole_stats,
             "grade_ladder_held_eval": grade_ladder_eval,
             "mechanism_ladder_held_eval": mech_ladder_eval,

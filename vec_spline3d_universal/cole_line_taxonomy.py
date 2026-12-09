@@ -400,9 +400,13 @@ def _find_object_support_planes(
     return _detect_dominant_support_planes(xyz[basal], normals[basal], area[basal], p_med)
 
 
-def _validate_training_only_views(bundle: MultiModalSceneBundle, ev: GPUViewFieldEvaluator) -> None:
-    training_names = {vw.view_name for vw in bundle.train_views if vw.split == "train"}
-    for vw in [*bundle.train_views, *ev.views]:
+def _validate_training_only_views(
+    bundle: MultiModalSceneBundle | list[MultiModalView], ev: GPUViewFieldEvaluator | None = None
+) -> None:
+    train_views = getattr(bundle, "train_views", bundle)
+    training_names = {vw.view_name for vw in train_views if vw.split == "train"}
+    checked = [*train_views, *ev.views] if ev is not None else train_views
+    for vw in checked:
         if vw.split != "train" or vw.view_name not in training_names:
             raise ValueError(
                 f"Cole-2008 line grading forbids held-out test views during classification: '{vw.view_name}'."
@@ -513,6 +517,7 @@ def classify_cole_line_categories(
     if not net.curves:
         return {
             "total_curves": 0,
+            "micro_bump_demoted_from_g3": 0,
             "category_counts": {k: 0 for k in COLE_CATEGORIES},
             "category_percentages": {k: 0.0 for k in COLE_CATEGORIES},
             "grade_counts": {g: 0 for g in COLE_GRADES},
@@ -605,21 +610,27 @@ def classify_cole_line_categories(
         b_dlen = np.linalg.norm(b_disk, axis=1, keepdims=True)
         B_use = np.where((valid_b & (b_dlen[:, 0] > 1e-6))[:, None], b_disk / np.maximum(b_dlen, 1e-9), b_cat)
 
-        dp, ip = tree.query(pts_cat + 3.2 * p_med * B_use, k=6, distance_upper_bound=4.5 * p_med, workers=-1)
-        dm, im = tree.query(pts_cat - 3.2 * p_med * B_use, k=6, distance_upper_bound=4.5 * p_med, workers=-1)
-        okp = np.isfinite(dp) & (ip < len(xyz_d))
-        okm = np.isfinite(dm) & (im < len(xyz_d))
-        sp_safe = np.where(okp, ip, 0)
-        sm_safe = np.where(okm, im, 0)
-        np_v = (np.where(okp, area_w[sp_safe], 0.0)[..., None] * nrm_d[sp_safe]).sum(axis=1)
-        nm_v = (np.where(okm, area_w[sm_safe], 0.0)[..., None] * nrm_d[sm_safe]).sum(axis=1)
-        lp, lm = np.linalg.norm(np_v, axis=1), np.linalg.norm(nm_v, axis=1)
-        both_s = (lp > 1e-12) & (lm > 1e-12)
-        np_u = np_v / np.maximum(lp[:, None], 1e-12)
-        nm_u = nm_v / np.maximum(lm[:, None], 1e-12)
-        cos_dih = np.clip(np.abs(np.sum(np_u * nm_u, axis=1)), 0.0, 1.0)
-        dih_samples = np.where(both_s, np.degrees(np.arccos(cos_dih)), 0.0).reshape(n_curves, S)
-        planar_dih_arr = np.percentile(dih_samples, 75.0, axis=1)
+        def lateral_faces(offset, neighbors, radius, percentile: float = 75.0):
+            sides = []
+            for sign in (1, -1):
+                dist, indices = tree.query(
+                    pts_cat + sign * offset * p_med * B_use, k=neighbors,
+                    distance_upper_bound=radius * p_med, workers=-1,
+                )
+                ok = np.isfinite(dist)
+                safe = np.where(ok, indices, 0)
+                weights = np.where(ok, area_w[safe], 0.0)
+                normal = (weights[..., None] * nrm_d[safe]).sum(axis=1)
+                length = np.linalg.norm(normal, axis=1)
+                sides.append((ok, normal / np.maximum(length[:, None], 1e-12), length > 1e-12))
+            (okp, np_u, pos), (okm, nm_u, neg) = sides
+            both = pos & neg
+            cosine = np.clip(np.abs(np.sum(np_u * nm_u, axis=1)), 0., 1.)
+            angles = np.where(both, np.degrees(np.arccos(cosine)), 0.).reshape(n_curves, S)
+            return np.percentile(angles, percentile, axis=1), okp, okm, np_u, nm_u, both
+
+        planar_dih_arr, okp, okm, np_u, nm_u, both_s = lateral_faces(3.2, 6, 4.5, 75.0)
+        macro_dih_arr = lateral_faces(7.8, 10, 9.5, 50.0)[0]
         one_side_3d = ((okp.sum(axis=1) >= 2) & (okm.sum(axis=1) == 0)) | (
             (okm.sum(axis=1) >= 2) & (okp.sum(axis=1) == 0)
         )
@@ -666,8 +677,7 @@ def classify_cole_line_categories(
                     support_contact_arr[idx] |= max(a, b) >= cos_28 and min(a, b) <= cos_38
                 turns = np.median(np.abs(curve_normals[idx] @ normal)) <= cos_28
                 at_rim = min(plus[idx], minus[idx]) == 0 and max(plus[idx], minus[idx]) >= 0.35
-                cd50 = net.curves[cids[idx]].ribbon.albedo_contrast
-                support_contact_arr[idx] |= turns and at_rim and (planar_dih_arr[idx] >= 18 or cd50 >= 0.08)
+                support_contact_arr[idx] |= turns and at_rim and (planar_dih_arr[idx] >= 18.0)
 
     else:
         planar_dih_arr = np.array(
@@ -679,6 +689,7 @@ def classify_cole_line_categories(
             ],
             dtype=np.float64,
         )
+        macro_dih_arr = planar_dih_arr.copy()
         open_boundary_3d_frac = np.zeros(n_curves, dtype=np.float64)
         for idx_c_f, cid_f in enumerate(cids):
             rib_f = net.curves[cid_f].ribbon
@@ -829,6 +840,7 @@ def classify_cole_line_categories(
     f_geom_arr = np.zeros(n_curves, dtype=np.float64)
     f_albedo_arr = np.zeros(n_curves, dtype=np.float64)
     f_scale_arr = np.zeros(n_curves, dtype=np.float64)
+    micro_bump_demoted_from_g3 = 0
     raw_strength = np.zeros(n_curves, dtype=np.float64)
     stat_r_curve = np.ones(n_curves, dtype=np.float64)
     cd50_curve = np.zeros(n_curves, dtype=np.float64)
@@ -868,8 +880,15 @@ def classify_cole_line_categories(
             cat = "MATERIAL_ALBEDO_EDGE"
         elif dih >= 34.0:
             cat = "SHARP_CREASE"
-        elif rib.view_mode == "HORIZON_CONTOUR" or dih >= 15.0:
+        elif rib.view_mode == "HORIZON_CONTOUR" or (dih >= 15.0 and (
+            c.role.startswith("CANONICAL_") or macro_dih_arr[idx] >= 12.5
+            or (len_p >= 14.0 and macro_dih_arr[idx] >= 9.0)
+        )):
             cat = "RIDGE_VALLEY_SUGGESTIVE"
+        elif dih >= 15.0:
+            micro_bump_demoted_from_g3 += 1
+            cat = ("MATERIAL_ALBEDO_EDGE" if cd50 >= 0.085 and stat_r >= 0.30 and len_p >= 3.5
+                   else "SHADING_DETAIL_LINE")
         elif cd50 >= 0.070 and stat_r >= 0.27 and len_p >= 2.6:
             cat = "MATERIAL_ALBEDO_EDGE"
         else:
@@ -967,6 +986,7 @@ def classify_cole_line_categories(
         "grade_counts": grade_counts,
         "grade_percentages": grade_pcts,
         "support_contact_curves": int(np.sum(support_contact_arr)),
+        "micro_bump_demoted_from_g3": int(micro_bump_demoted_from_g3),
         "two_face_normal_curves": sum(1 for x in face_pos_out if x is not None),
         "proximity_suppressed_curves": int(np.sum(prox_pen >= 0.25)),
         "consensus_prob_quantiles": {

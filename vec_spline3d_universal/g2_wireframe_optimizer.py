@@ -311,10 +311,10 @@ def _implicit_hubs(net, p):
     return hubs
 
 
-def _chain(net, tracks, ev, p, stats, changed, weights, fixed):
+def _chain(net, tracks, ev, p, stats, changed, weights, fixed, *, sculptural_refit=None):
     # Include other tiers when testing for an oblique leg or competing continuation.
     fixed_ends = _endpoints(fixed) if fixed else None
-    for _ in range(8):
+    for _ in range(6 if sculptural_refit else 8):
         if len(tracks) < 2:
             break
         ids, x, t = _endpoints(tracks)
@@ -324,23 +324,27 @@ def _chain(net, tracks, ev, p, stats, changed, weights, fixed):
         local = cKDTree(points).query_ball_point(x, 2.2*p)
         hub_neighbors = [row if len({all_ids[h] for h in row}) >= 3 else () for row in local]
         closed = np.linalg.norm(x[::2] - x[1::2], axis=1) <= 1e-8*p
-        pairs = cKDTree(x).query_pairs(16*p, output_type="ndarray")
+        pairs = cKDTree(x).query_pairs((11 if sculptural_refit else 16)*p, output_type="ndarray")
         a, b = pairs.T
         chord = x[b] - x[a]
         gap = np.linalg.norm(chord, axis=1)
         chord = _unit(chord)
         turn = -np.sum(t[a]*t[b], axis=1)
         align = np.minimum(np.sum(t[a]*chord, axis=1), -np.sum(t[b]*chord, axis=1))
-        straight = []
-        for i in ids[::2]:
-            tr = tracks[i]
-            for ts in (tr.t, tr.t[::-1]):
-                straight.append(np.min(ts[:min(5, len(ts))] @ ts[0]) >= COS[16])
-        straight = np.array(straight)
         micro = gap <= 2.6*p
-        ok = ((micro & (turn >= COS[36])) | (~micro & (
-            ((turn >= COS[22]) & (align >= COS[20]) & straight[a] & straight[b]) |
-            ((gap <= 10*p) & (turn >= COS[30]) & (align >= COS[24])))))
+        if sculptural_refit:
+            ok = ((micro & (turn >= COS[38])) |
+                  (~micro & (turn >= COS[30]) & (align >= COS[24])))
+        else:
+            straight = []
+            for i in ids[::2]:
+                tr = tracks[i]
+                for ts in (tr.t, tr.t[::-1]):
+                    straight.append(np.min(ts[:min(5, len(ts))] @ ts[0]) >= COS[16])
+            straight = np.array(straight)
+            ok = ((micro & (turn >= COS[36])) | (~micro & (
+                ((turn >= COS[22]) & (align >= COS[20]) & straight[a] & straight[b]) |
+                ((gap <= 10*p) & (turn >= COS[30]) & (align >= COS[24])))))
         candidates, bridges = [], []
         for k in np.flatnonzero(ok & (ids[a] != ids[b])):
             u, v = a[k], b[k]
@@ -352,7 +356,15 @@ def _chain(net, tracks, ev, p, stats, changed, weights, fixed):
             # At an actual hub, require a unique through pair on the local rail.
             neighbors = set(hub_neighbors[u]).union(hub_neighbors[v])
             others = [h for h in neighbors if all_ids[h] not in (ids[u], ids[v])]
-            if others:
+            if sculptural_refit:
+                if others:
+                    continue
+                # Joining removes these endpoints. Preserve any node which also
+                # belongs to a third curve, including a canonical anchor.
+                nodes = (net.nodes.get(_nid(ca, u%2)), net.nodes.get(_nid(cb, v%2)))
+                if any(cid not in (ids[u], ids[v]) for node in nodes if node for cid, _ in node.incident):
+                    continue
+            elif others:
                 limit = 22 if straight[u] and straight[v] else 28
                 if (turn[k] < COS[limit]
                         or np.any(abs(tangents[others] @ t[[u, v]].T) > COS[42])):
@@ -382,7 +394,10 @@ def _chain(net, tracks, ev, p, stats, changed, weights, fixed):
             ca.start_node_id, ca.end_node_id = _nid(ca, 1-u%2), _nid(cb, 1-v%2)
             _blend(ca, cb, weights[i], weights[j])
             weights[i] += weights[j]
-            _refit(ca, np.vstack(path), p, [ca, cb])
+            if sculptural_refit:
+                sculptural_refit(ca, cb, path, u%2, v%2, p)
+            else:
+                _refit(ca, np.vstack(path), p, [ca, cb])
             tracks[i] = _Track(ca, p)
             del net.curves[j], tracks[j]
             used.update((i, j))

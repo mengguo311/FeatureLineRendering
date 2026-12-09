@@ -240,29 +240,31 @@ def _bilateral_corner_preserving_fairing(pts: np.ndarray, p_scale: float, sigma_
 
     # Estimate chord-smoothed local tangents over ~2p window so sharp corners block cross-corner blurring
     win_t = max(1.8 * p_scale, sig_s)
-    loc_t = np.zeros_like(pts)
-    for i in range(len(pts)):
-        i0 = int(np.searchsorted(s_cum, max(0.0, s_cum[i] - win_t), side="left"))
-        i1 = min(len(pts) - 1, int(np.searchsorted(s_cum, min(tot, s_cum[i] + win_t), side="right")))
-        dv = pts[i1] - pts[i0]
-        ln = float(np.linalg.norm(dv))
-        loc_t[i] = dv / ln if ln > 1e-9 else np.array([1.0, 0.0, 0.0])
+    left = np.searchsorted(s_cum, s_cum - win_t, side="left")
+    right = np.minimum(len(pts) - 1, np.searchsorted(s_cum, s_cum + win_t, side="right"))
+    tangent = pts[right] - pts[left]
+    norm = np.linalg.norm(tangent, axis=1, keepdims=True)
+    tangent = np.where(norm > 1e-9, tangent / np.maximum(norm, 1e-9), [1., 0., 0.])
 
+    # Gather just the arc-length neighborhood of each sample. Bound temporary
+    # storage even when a projected path contains many tightly clustered points.
+    lo = np.searchsorted(s_cum, s_cum - 2.6 * sig_s)
+    hi = np.searchsorted(s_cum, s_cum + 2.6 * sig_s, side="right")
+    width = int(np.max(hi - lo))
+    batch = max(1, 32768 // width)
     out = pts.copy()
-    for i in range(1, len(pts) - 1):
-        ds = s_cum - s_cum[i]
-        mask = np.abs(ds) <= 2.6 * sig_s
-        w_s = np.exp(-0.5 * (ds[mask] / sig_s) ** 2)
-        cos_t = np.clip(loc_t[mask] @ loc_t[i], -1.0, 1.0)
-        w_b = np.exp(-np.maximum(0.0, 1.0 - cos_t) / 0.14)
-        w = w_s * w_b
-        ws = float(np.sum(w))
-        if ws > 1e-9:
-            # Taper fairing near endpoints so pinned vertices stay accurate
-            end_d = min(s_cum[i], tot - s_cum[i])
-            alpha_f = min(1.0, end_d / max(1.8 * p_scale, 1e-6))
-            sm = np.sum(pts[mask] * w[:, None], axis=0) / ws
-            out[i] = (1.0 - alpha_f) * pts[i] + alpha_f * sm
+    for start in range(1, len(pts) - 1, batch):
+        rows = np.arange(start, min(start + batch, len(pts) - 1))
+        neighbors = lo[rows, None] + np.arange(np.max(hi[rows] - lo[rows]))
+        valid = neighbors < hi[rows, None]
+        neighbors = np.minimum(neighbors, len(pts) - 1)
+        ds = (s_cum[neighbors] - s_cum[rows, None]) / sig_s
+        cos_t = np.einsum("ijk,ik->ij", tangent[neighbors], tangent[rows])
+        weights = valid * np.exp(-.5 * ds**2 - np.maximum(0., 1. - cos_t) / .14)
+        smoothed = np.einsum("ij,ijk->ik", weights, pts[neighbors]) / weights.sum(axis=1, keepdims=True)
+        edge_dist = np.minimum(s_cum[rows], tot - s_cum[rows])
+        blend = np.minimum(1., edge_dist / max(1.8 * p_scale, 1e-6))[:, None]
+        out[rows] = (1. - blend) * pts[rows] + blend * smoothed
     return out
 
 

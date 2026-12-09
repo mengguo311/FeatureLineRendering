@@ -552,12 +552,14 @@ class TestG1BoundaryOptimizer(unittest.TestCase):
         p = bundle.median_pixel_scale
         x, y = np.meshgrid(np.arange(-35, 36, 2), np.arange(-30, 31, 2))
         table = np.column_stack([x.ravel(), y.ravel(), np.zeros(x.size)])
-        # The raised top starts just inside the rounded base. Both sides of the
-        # seam sample coplanar table normals, exercising the albedo/outer-edge path.
+        # The lateral probes straddle the table and the vertical object face.
         x, y = np.meshgrid(np.arange(4, 29), np.arange(-14, 15))
         top = np.column_stack([x.ravel(), y.ravel(), np.full(x.size, 10)])
-        cloud = np.vstack([table, top]) * p
+        y, z = np.meshgrid(np.arange(-14, 15), np.arange(10))
+        wall = np.column_stack([np.full(y.size, 3.2), y.ravel(), z.ravel()])
+        cloud = np.vstack([table, top, wall]) * p
         normals = np.tile([0., 0., -1.], (len(cloud), 1))
+        normals[-len(wall):] = [-1., 0., 0.]
         areas = np.ones(len(cloud))
         origin, normal = _detect_dominant_support_planes(cloud, normals, areas, p)[0]
         self.assertAlmostEqual(origin[2], 0.)

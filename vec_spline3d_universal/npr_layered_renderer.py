@@ -656,14 +656,16 @@ class PersonalizedNPRSceneSession:
             keep_cov = np.isin(gs_cov["primitive_id"], non_groove_ids)
             gs_cov = {k: v[keep_cov] for k, v in gs_cov.items() if len(v) == len(keep_cov)}
         self._cached_cov_gs = gs_cov
-        self._dyn_cache_key: int | None = None
+        self._dyn_cache_geom: RaDeGeometryBuffer | None = None
+        self._dyn_cache_view: MultiModalView | None = None
+        self._cached_coverage: np.ndarray | None = None
+        self._suggestive_cache: list[ParametricCurvePrimitive] | None = None
         self._dyn_cache_prims: list[ParametricCurvePrimitive] = []
 
     def _get_dynamic_horizon_prims(
         self, view: MultiModalView, geom_buf: RaDeGeometryBuffer
     ) -> list[ParametricCurvePrimitive]:
-        key = id(geom_buf)
-        if self._dyn_cache_key == key:
+        if self._dyn_cache_geom is geom_buf and self._dyn_cache_view is view:
             return self._dyn_cache_prims
         if not self.net.curves:
             return []
@@ -677,7 +679,10 @@ class PersonalizedNPRSceneSession:
             color_mode="ink",
             allowed_cole_categories={"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"},
         )
-        self._dyn_cache_key = key
+        self._dyn_cache_geom = geom_buf
+        self._dyn_cache_view = view
+        self._cached_coverage = cov_mask
+        self._suggestive_cache = None
         self._dyn_cache_prims = dyn_prims
         return dyn_prims
 
@@ -721,6 +726,12 @@ class PersonalizedNPRSceneSession:
             rade_sh_model=self.rade_sh_model,
         )
         dyn_prims = self._get_dynamic_horizon_prims(view, geom_buf)
+        if style_spec.level_rules["RIDGE_VALLEY_SUGGESTIVE"].enabled and self.net.curves:
+            if self._suggestive_cache is None:
+                self._suggestive_cache = self.hr.extract_dynamic_suggestive_contours(
+                    view, geom_buf, self._cached_coverage
+                )
+            dyn_prims = list(dyn_prims) + list(self._suggestive_cache)
         plan = evaluate_view_stroke_plan(
             net=self.net,
             chains=self.chains,

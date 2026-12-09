@@ -2848,6 +2848,7 @@ def optimize_canonical_standard_shapes(
         from .fragment_purifier import _install_observation_fitted_guides, purify_fragmented_curve_network
         from .g1_boundary_optimizer import optimize_g1_outer_boundaries
         from .g2_wireframe_optimizer import optimize_g2_structural_wireframe
+        from .g3_sculptural_optimizer import optimize_g3_sculptural_curves
         from .observed_track_refinement import refine_observation_tracks
 
         _validate_training_only_views(bundle, evaluator)
@@ -2892,8 +2893,13 @@ def optimize_canonical_standard_shapes(
         g2_opt_stats = optimize_g2_structural_wireframe(
             purified_net, bundle, evaluator, evaluator.device, detail_evaluator=detail_evaluator
         )
+        g3_opt_stats = optimize_g3_sculptural_curves(
+            purified_net, bundle, evaluator, evaluator.device, detail_evaluator=detail_evaluator
+        )
         purified_net.metadata["g2_wireframe_optimization"] = g2_opt_stats
+        purified_net.metadata["g3_sculptural_optimization"] = g3_opt_stats
         cole_stats["g2_wireframe_optimization"] = g2_opt_stats
+        cole_stats["g3_sculptural_optimization"] = g3_opt_stats
         cole_stats["total_curves"] = len(purified_net.curves)
         cole_stats["g1_boundary_optimization"] = g1_opt_stats
         purified_net.metadata["cole_line_taxonomy"] = cole_stats
@@ -2908,6 +2914,7 @@ def optimize_canonical_standard_shapes(
             "cole_line_taxonomy": cole_stats,
             "g1_boundary_optimization": g1_opt_stats,
             "g2_wireframe_optimization": g2_opt_stats,
+            "g3_sculptural_optimization": g3_opt_stats,
         }
         purified_net.metadata["canonical_shape_optimization"] = stats
         return purified_net, stats

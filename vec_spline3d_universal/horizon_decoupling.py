@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
-from scipy.ndimage import distance_transform_edt, maximum_filter, median_filter, minimum_filter
+from scipy.ndimage import distance_transform_edt, label, maximum_filter, median_filter, minimum_filter
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
@@ -221,6 +221,7 @@ class SurfaceCoupledHorizonRenderer:
         train_views_for_orientation: list[MultiModalView],
         device: torch.device,
     ) -> None:
+        _validate_training_only_views(train_views_for_orientation)
         self.device = device
         self.net = net
         self.p_med = max(
@@ -326,7 +327,7 @@ class SurfaceCoupledHorizonRenderer:
         return is_occ, ndotv
 
     @staticmethod
-    def compute_pure_geometry_boundary_dt(geom: RaDeGeometryBuffer) -> np.ndarray:
+    def compute_pure_geometry_boundary_dt(geom: RaDeGeometryBuffer, *, empty_distance: float = 0.0) -> np.ndarray:
         """Compute 2D pixel distance to any 3D silhouette, depth cliff, or normal crease in `geom` (zero RGB/SH)."""
         alpha_m = geom.alpha
         gx_a = cv2.Sobel(alpha_m, cv2.CV_32F, 1, 0, ksize=3) / 8.0
@@ -342,7 +343,7 @@ class SurfaceCoupledHorizonRenderer:
 
         bmask = sil_b | dj_b | nrm_b
         if not bool(np.any(bmask)):
-            return np.zeros(alpha_m.shape, dtype=np.float32)
+            return np.full(alpha_m.shape, empty_distance, dtype=np.float32)
         return distance_transform_edt(~bmask).astype(np.float32)
 
     def filter_static_bank_for_view(
@@ -404,6 +405,87 @@ class SurfaceCoupledHorizonRenderer:
         if "primitive_id" in gs_bank and len(gs_bank["primitive_id"]) == len(means):
             out_bank["primitive_id"] = gs_bank["primitive_id"][keep]
         return out_bank
+
+    def extract_dynamic_suggestive_contours(
+        self,
+        view: MultiModalView,
+        geom: RaDeGeometryBuffer,
+        static_covered_mask: np.ndarray,
+    ) -> list[ParametricCurvePrimitive]:
+        """Trace positive directional minima of the view-normal field on the visible surface."""
+        if self.core_net_tree is None:
+            return []
+        alpha, depth = geom.alpha, np.asarray(geom.depth, dtype=np.float32)
+        fg = (alpha > .70) & np.isfinite(depth) & (depth > 0)
+        weights = cv2.GaussianBlur(fg.astype(np.float32), (0, 0), 3.2)
+        normals = np.where(fg[..., None], geom.normal_world, 0.).astype(np.float32)
+        normals = cv2.GaussianBlur(normals, (0, 0), 3.2) / np.maximum(weights[..., None], 1e-9)
+        normals /= np.maximum(np.linalg.norm(normals, axis=2, keepdims=True), 1e-9)
+
+        v, u = np.indices(depth.shape, dtype=np.float32)
+        x, y = (u - view.cx) / view.fx, (v - view.cy) / view.fy
+        rays_cam = np.stack((x, y, np.ones_like(x)), axis=-1)
+        # Back-projected point minus camera center. Use camera-relative coordinates
+        # to keep precision when the scene origin is far from the object.
+        offsets = (rays_cam @ view.c2w[:3, :3].astype(np.float32).T) * np.where(fg, depth, 0.)[..., None]
+        ray = -offsets / np.maximum(np.linalg.norm(offsets, axis=2, keepdims=True), 1e-9)
+        ndotv = np.sum(normals * ray, axis=2)
+        tangent = (ray - ndotv[..., None] * normals) @ view.w2c[:3, :3].astype(np.float32).T
+        wu = view.fx * (tangent[..., 0] - x * tangent[..., 2])
+        wv = view.fy * (tangent[..., 1] - y * tangent[..., 2])
+        norm = np.maximum(np.hypot(wu, wv), 1e-9)
+        wu, wv = wu / norm, wv / norm
+
+        def directional_derivative(field):
+            du = cv2.Sobel(field, cv2.CV_32F, 1, 0, scale=.125)
+            dv = cv2.Sobel(field, cv2.CV_32F, 0, 1, scale=.125)
+            return wu * du + wv * dv
+
+        dw1 = directional_derivative(ndotv)
+        dw2 = directional_derivative(dw1)
+        minus = cv2.remap(dw1, u-wu, v-wv, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        plus = cv2.remap(dw1, u+wu, v+wv, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        cross = (minus <= 0) & (plus >= 0)
+        near = (abs(dw1) <= .014) & (abs(dw1) <= np.minimum(abs(minus), abs(plus)))
+        base_mask = (fg & (alpha > .85) & (minimum_filter(alpha, 5) > .75) & (geom.depth_jump < .025)
+                     & (ndotv >= .14) & (ndotv <= .62) & (cross | near))
+        base_mask &= self.compute_pure_geometry_boundary_dt(geom, empty_distance=np.inf) > 5.
+        if np.any(static_covered_mask):
+            base_mask &= distance_transform_edt(~np.asarray(static_covered_mask, dtype=bool)) > 4.5
+        weak = base_mask & (dw2 >= .0026)
+        strong = base_mask & (dw2 >= .0052)
+        if not np.any(strong):
+            return []
+        components, count = label(weak, structure=np.ones((3, 3), dtype=int))
+        strong_counts = np.bincount(components[strong], minlength=count + 1)
+        mask = strong_counts[components] >= 2
+        p = self.p_med
+        max_dist = (95. if len(self.net.curves) < 16 else 22.) * p
+        curves = []
+        for chain in trace_2d_skeleton_chains(skeletonize(mask), min_pixels=16):
+            points = offsets[chain[:, 1], chain[:, 0]].astype(np.float64) + view.cam_center
+            steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
+            for indices in np.split(np.arange(len(points)), np.flatnonzero(steps > 10*p) + 1):
+                pts = points[indices]
+                if len(pts) < 16 or np.linalg.norm(np.diff(pts, axis=0), axis=1).sum() < 9.0*p:
+                    continue
+                if np.median(self.core_net_tree.query(pts)[0]) > max_dist:
+                    continue
+                pixels = chain[indices]
+                local_normals = normals[pixels[:, 1], pixels[:, 0]]
+                ribbon = RibbonGeometry(
+                    edge_class="SURFACE_STRIPE", control_normals=local_normals,
+                    cole_grade="G3_SCULPTURAL_SUGGESTIVE", cole_category="RIDGE_VALLEY_SUGGESTIVE",
+                    cole_salience=.64, view_mode="HORIZON_CONTOUR",
+                )
+                curves.append(fit_parsimonious_macro_primitive(
+                    pts=_bilateral_corner_preserving_fairing(pts, p, 1.6),
+                    curve_id=1900000 + len(curves), p_loc=p, width_px=self.cal.sigma_perp_px,
+                    opacity=self.cal.single_stroke_opacity, role="DYNAMIC_SUGGESTIVE",
+                    supporting_views=[view.view_name], template_ribbon=ribbon, spec=LEVEL_SPECS[2],
+                    surfel_tree=cKDTree(pts), surfel_normals=local_normals, pin_start=True, pin_end=True,
+                ))
+        return curves
 
     def extract_dynamic_horizon_gaussians(
         self,
