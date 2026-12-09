@@ -2831,10 +2831,10 @@ def optimize_canonical_standard_shapes(
     if preserve_supported_fine_details:
         if detail_evaluator is None:
             detail_evaluator = evaluator
-        held = {view.view_name for view in bundle.eval_views}
         for view in detail_evaluator.views:
             original = training.get(view.view_name)
-            if (original is None or view.view_name in held or not np.array_equal(original.w2c, view.w2c)
+            if (original is None or getattr(view, "split", "train") != "train"
+                    or not np.array_equal(original.w2c, view.w2c)
                     or any(getattr(original, key) != getattr(view, key)
                            for key in ("width", "height", "fx", "fy", "cx", "cy"))):
                 raise ValueError("Detail preservation requires the calibrated training cameras.")
@@ -2844,11 +2844,14 @@ def optimize_canonical_standard_shapes(
 
     if purified_shapes:
         from .canonical_detail_evidence import CanonicalDetailEvidence
-        from .cole_line_taxonomy import classify_cole_line_categories
+        from .cole_line_taxonomy import _validate_training_only_views, classify_cole_line_categories
         from .fragment_purifier import _install_observation_fitted_guides, purify_fragmented_curve_network
         from .g1_boundary_optimizer import optimize_g1_outer_boundaries
+        from .g2_wireframe_optimizer import optimize_g2_structural_wireframe
         from .observed_track_refinement import refine_observation_tracks
 
+        _validate_training_only_views(bundle, evaluator)
+        _validate_training_only_views(bundle, detail_evaluator)
         evidence = CanonicalDetailEvidence(detail_evaluator, pixel_scale=p_med)
         guides = copy.deepcopy(net_in)
         rev_stats = _optimize_coaxial_revolution_rings(guides, bundle, evaluator, p_med=p_med)
@@ -2886,7 +2889,11 @@ def optimize_canonical_standard_shapes(
             evaluator,
             evaluator.device,
         )
-        # Refresh category/grade counts after G1 macro-boundary consolidation
+        g2_opt_stats = optimize_g2_structural_wireframe(
+            purified_net, bundle, evaluator, evaluator.device, detail_evaluator=detail_evaluator
+        )
+        purified_net.metadata["g2_wireframe_optimization"] = g2_opt_stats
+        cole_stats["g2_wireframe_optimization"] = g2_opt_stats
         cole_stats["total_curves"] = len(purified_net.curves)
         cole_stats["g1_boundary_optimization"] = g1_opt_stats
         purified_net.metadata["cole_line_taxonomy"] = cole_stats
@@ -2900,6 +2907,7 @@ def optimize_canonical_standard_shapes(
             "purification": purify_stats,
             "cole_line_taxonomy": cole_stats,
             "g1_boundary_optimization": g1_opt_stats,
+            "g2_wireframe_optimization": g2_opt_stats,
         }
         purified_net.metadata["canonical_shape_optimization"] = stats
         return purified_net, stats

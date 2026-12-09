@@ -9,9 +9,10 @@
   2. Saves updated graded 3D curve packages (`curve_network.json` + `curve_controls.npz`)
      and structural layered vector SVGs (`<g id="G1_PRIMARY_CONTOUR">..`).
   3. Evaluates progressive `G1 -> G1..G5` and `L1 -> L5` accuracy on held-out test views.
-  4. Renders two 3x-supersampled 3D-occluded vector diagnostic plates per scene:
+  4. Renders 3x-supersampled 3D-occluded vector diagnostic plates per scene:
      - 8-Panel (`4x2`) Physical Mechanism, `p_draw` Heatmap & Isolated `G1`..`G5` Decomposition
      - 6-Panel (`3x2`) Progressive Cumulative Human-Drawing Abstraction Ladder
+     - 4-Panel (`2x2`) G1 boundary and G2 structural wireframe optimization spotlights
 """
 
 from __future__ import annotations
@@ -53,6 +54,7 @@ from vec_spline3d_universal.g1_boundary_optimizer import (
     compute_view_dependent_g1_promotions,
     optimize_g1_outer_boundaries,
 )
+from vec_spline3d_universal.g2_wireframe_optimizer import optimize_g2_structural_wireframe
 from vec_spline3d_universal.horizon_decoupling import (
     SurfaceCoupledHorizonRenderer,
     decouple_static_vs_horizon_curves,
@@ -596,6 +598,16 @@ def export_cole_2008_layered_svg(
     return dest
 
 
+def _atomic_copy(source: Path, destination: Path) -> None:
+    dest = resolve_safe_path(destination)
+    tmp = resolve_safe_path(dest.with_name(f"{dest.name}.tmp-{os.getpid()}"))
+    try:
+        shutil.copyfile(resolve_safe_path(source), tmp)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _compose_grid_plate(
     out_path: Path,
     panels: list[np.ndarray],
@@ -655,6 +667,8 @@ def main() -> None:
             "/home/u00134/Documents/Codex/2026-11-26/experiments-vec-spline3d-v05-docs-vec/work/personalized_npr_training_rgb_cache"
         ),
     )
+    parser.add_argument("--artifact-dir", type=Path, default=Path(
+        "/home/u00134/.gemini/antigravity/brain/879bd51a-3371-416f-9545-fc0432c7b4ee/cole_2008_grading"))
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
 
@@ -662,9 +676,7 @@ def main() -> None:
     if device.type == "cuda":
         torch.cuda.set_device(device)
 
-    art_dir = resolve_safe_path(
-        Path("/home/u00134/.gemini/antigravity/brain/879bd51a-3371-416f-9545-fc0432c7b4ee/cole_2008_grading")
-    )
+    art_dir = resolve_safe_path(args.artifact_dir)
     art_dir.mkdir(parents=True, exist_ok=True)
     summary_json = resolve_safe_path(PROJECT_ROOT / "outputs" / "COLE_2008_PURIFIED_GRADING_SUMMARY.json")
 
@@ -687,8 +699,8 @@ def main() -> None:
         bundle, _, crop_box = _load_scene_and_base_network(sc, device)
         assert bundle.surface_ply_path is not None
 
-        training_rgb = _load_cached_training_rgb_edges(args.training_edge_cache, sc, bundle)
         train_bundle = replace(bundle, eval_views=[])
+        training_rgb = _load_cached_training_rgb_edges(args.training_edge_cache, sc, train_bundle)
         evaluator = GPUViewFieldEvaluator(train_bundle.train_views, device=device)
         detail_ev = GPUViewFieldEvaluator(training_rgb, device=device)
 
@@ -721,7 +733,18 @@ def main() -> None:
             net=net, bundle=train_bundle, evaluator=evaluator, device=device
         )
 
-        # Recompute post-G1-optimization summary counts
+        net_before_g2 = copy.deepcopy(net)
+        g2_opt_stats = optimize_g2_structural_wireframe(
+            net=net, bundle=train_bundle, evaluator=evaluator, device=device, detail_evaluator=detail_ev
+        )
+        print(
+            f"  [{sc}] G2 Strokes: {g2_opt_stats['before_g2_curves']} -> {g2_opt_stats['after_g2_curves']} "
+            f"(-{g2_opt_stats['reduction_pct']:.1f}% | par={g2_opt_stats['parallel_absorbed']}, "
+            f"bridge={g2_opt_stats['bridged_gaps']}, corners={g2_opt_stats['corners_snapped']}, "
+            f"t_junc={g2_opt_stats['t_junctions_snapped']}, snap_g1={g2_opt_stats['endpoints_snapped_g1']}, "
+            f"trim_g1={g2_opt_stats['g1_overshoots_trimmed']})", flush=True,
+        )
+
         n_tot_opt = len(net.curves)
         cat_counts_opt = {k: 0 for k in COLE_CATEGORIES}
         grd_counts_opt = {g: 0 for g in COLE_GRADES}
@@ -746,6 +769,8 @@ def main() -> None:
             g: round(100.0 * v / max(1, n_tot_opt), 2) for g, v in grd_counts_opt.items()
         }
         cole_stats["g1_boundary_optimization"] = g1_opt_stats
+        cole_stats["g2_wireframe_optimization"] = g2_opt_stats
+        net.metadata["g2_wireframe_optimization"] = g2_opt_stats
         net.metadata["cole_line_taxonomy"] = cole_stats
         net.metadata["horizon_decoupling"] = hor_stats
         net.metadata["g1_boundary_optimization"] = g1_opt_stats
@@ -946,7 +971,7 @@ def main() -> None:
                 pw=pw,
                 ph=ph,
             )
-            shutil.copy2(p8_out, art_dir / p8_out.name)
+            _atomic_copy(p8_out, art_dir / p8_out.name)
 
         # Build 6-panel (3x2) Progressive Cumulative Human-Drawing Ladder (Zoom)
         pw_l, ph_l = 480, 480
@@ -990,7 +1015,7 @@ def main() -> None:
             pw=pw_l,
             ph=ph_l,
         )
-        shutil.copy2(p6_out, art_dir / p6_out.name)
+        _atomic_copy(p6_out, art_dir / p6_out.name)
 
         # Build Dedicated 4-Panel (2x2) Before-vs-After Isolated G1 Minimal-Stroke Boundary Spotlight (Full & Zoom)
         hr_bef = SurfaceCoupledHorizonRenderer(
@@ -1014,6 +1039,17 @@ def main() -> None:
         n_vis_aft_stat = sum(1 for it in polys_g1_aft if not it["is_dynamic"])
         n_vis_aft_dyn = sum(1 for it in polys_g1_aft if it["is_dynamic"])
 
+        g2_grades = frozenset({"G2_STRUCTURAL_CREASE"})
+        before_g2, after_g2 = [
+            _extract_visible_2d_polylines_for_view(
+                snapshot, hr, vw, geom_b, device, allowed_grades=g2_grades,
+                include_dynamic_horizon=False, consolidate_g1_2d=False,
+            ) for snapshot in (net_before_g2, net)
+        ]
+        structural_g1 = _extract_visible_2d_polylines_for_view(
+            net, hr, vw, geom_b, device, allowed_grades=g1_only_set,
+            include_dynamic_horizon=False, consolidate_g1_2d=False,
+        )
         g1_legend = [
             ((220, 32, 42), "Complete G1 Boundary Ink"),
             ((36, 152, 236), "Distinct Color = 1 Continuous Stroke"),
@@ -1059,7 +1095,26 @@ def main() -> None:
                 pw=pw_g,
                 ph=ph_g,
             )
-            shutil.copy2(p_g1_out, art_dir / p_g1_out.name)
+            _atomic_copy(p_g1_out, art_dir / p_g1_out.name)
+            panels = [ref_g]
+            for items, style in ((before_g2, "per_stroke_rainbow"), (after_g2, "per_stroke_rainbow"),
+                                 (after_g2 + structural_g1, "isolated_grade_accent")):
+                panels.append(_render_vector_polylines_panel(
+                    items, pw_g, ph_g, cbox, color_style=style, base_rgb_u8=ref_u8, ghost_opacity=0.14
+                ))
+            g2_plate = _compose_grid_plate(
+                out_dir / f"g2_wireframe_opt_{sc}_{tag}.png", panels,
+                [f"[1] Held-Out Reference RGB ({vw.view_name})",
+                 f"[2] Before G2 | {g2_opt_stats['before_g2_curves']} 3D / {len(before_g2)} visible",
+                 f"[3] After G2 | {g2_opt_stats['after_g2_curves']} 3D / {len(after_g2)} visible",
+                 f"[4] G1..G2 | Held-out precision {grade_ladder_eval['G2_STRUCTURAL_CREASE']['precision_2_5px_pct']:.1f}%"],
+                f"[{sc} | {tag.upper()}] G2 wireframe | {g2_opt_stats['before_g2_curves']} -> "
+                f"{g2_opt_stats['after_g2_curves']} 3D (-{g2_opt_stats['reduction_pct']:.1f}%) | "
+                f"{len(before_g2)} -> {len(after_g2)} visible | med/P90 "
+                f"{g2_opt_stats['median_g2_stroke_len_p']:.1f}/{g2_opt_stats['p90_g2_stroke_len_p']:.1f} p",
+                [((20, 22, 28), "Black Dot = Stroke Start/End")], cols=2, rows=2, pw=pw_g, ph=ph_g,
+            )
+            _atomic_copy(g2_plate, art_dir / g2_plate.name)
 
         elapsed = round(time.time() - t0, 2)
         payload = {
@@ -1067,11 +1122,14 @@ def main() -> None:
             "held_views_in_grading": len(train_bundle.eval_views),
             "wall_seconds": elapsed,
             "g1_boundary_optimization": g1_opt_stats,
+            "g2_wireframe_optimization": g2_opt_stats,
             "cole_taxonomy": cole_stats,
             "grade_ladder_held_eval": grade_ladder_eval,
             "mechanism_ladder_held_eval": mech_ladder_eval,
             "layered_svg": str(svg_path),
             "figures": {
+                "g2_wireframe_full": str(art_dir / f"g2_wireframe_opt_{sc}_full.png"),
+                "g2_wireframe_zoom": str(art_dir / f"g2_wireframe_opt_{sc}_zoom.png"),
                 "g1_minimal_full": str(art_dir / f"g1_minimal_boundary_{sc}_full.png"),
                 "g1_minimal_zoom": str(art_dir / f"g1_minimal_boundary_{sc}_zoom.png"),
                 "decomposition_full": str(art_dir / f"cole_2008_{sc}_decomposition_full.png"),

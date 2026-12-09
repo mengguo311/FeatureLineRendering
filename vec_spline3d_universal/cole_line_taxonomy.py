@@ -350,9 +350,9 @@ def _detect_dominant_support_planes(
 
 
 def _validate_training_only_views(bundle: MultiModalSceneBundle, ev: GPUViewFieldEvaluator) -> None:
-    held_names = {vw.view_name for vw in bundle.eval_views}
+    training_names = {vw.view_name for vw in bundle.train_views if vw.split == "train"}
     for vw in ev.views:
-        if vw.split != "train" or vw.view_name in held_names:
+        if vw.split != "train" or vw.view_name not in training_names:
             raise ValueError(
                 f"Cole-2008 line grading forbids held-out test views during classification: '{vw.view_name}'."
             )
