@@ -1,0 +1,512 @@
+"""Unit tests for G1 Outermost Boundary & Minimal-Stroke Macro-Contour Optimizer."""
+
+from __future__ import annotations
+
+import math
+import unittest
+from dataclasses import replace
+
+import numpy as np
+import torch
+from scipy.ndimage import distance_transform_edt
+
+from tests.test_universal_pipeline import _make_synthetic_bundle
+from vec_spline3d_universal.g1_boundary_optimizer import (
+    compute_view_dependent_g1_promotions,
+    optimize_g1_outer_boundaries,
+)
+from vec_spline3d_universal.schema import (
+    CurveNetwork3D,
+    ParametricCurvePrimitive,
+    RibbonGeometry,
+    clamped_uniform_knots,
+)
+from vec_spline3d_universal.stage1_epipolar_triangulate import GPUViewFieldEvaluator
+
+
+def _stamp_disk_or_rect_silhouette(bundle: object, kind: str, radius_or_half: float = 0.20) -> None:
+    """Populate realistic foreground alpha (`z=0` disk or square) on every training view."""
+    for vw in bundle.train_views:
+        uu, vv = np.meshgrid(np.arange(vw.width, dtype=np.float64), np.arange(vw.height, dtype=np.float64))
+        dc = np.stack([(uu - vw.cx) / vw.fx, (vv - vw.cy) / vw.fy, np.ones_like(uu)], axis=-1)
+        R_c2w = vw.c2w[:3, :3]
+        dw = dc @ R_c2w.T
+        t_hit = np.where(np.abs(dw[:, :, 2]) > 1e-5, -vw.cam_center[2] / dw[:, :, 2], -1.0)
+        xw = vw.cam_center[0] + t_hit * dw[:, :, 0]
+        yw = vw.cam_center[1] + t_hit * dw[:, :, 1]
+        if kind == "disk":
+            fg = (t_hit > 0.1) & ((xw * xw + yw * yw) <= radius_or_half * radius_or_half)
+        else:
+            fg = (t_hit > 0.1) & (np.abs(xw) <= radius_or_half) & (np.abs(yw) <= radius_or_half)
+        vw.alpha = fg.astype(np.float32)
+        vw.outside_hull_dt = distance_transform_edt(~fg).astype(np.float32)
+        vw.depth = np.where(fg, t_hit, 0.0).astype(np.float32)
+
+
+class TestG1BoundaryOptimizer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+    def test_broken_circular_outer_silhouette_closes_into_single_closed_loop_stroke(self) -> None:
+        rad = 0.20
+        th_full = np.linspace(0.0, 2.0 * math.pi, 160)
+        circle_gt = np.column_stack([rad * np.cos(th_full), rad * np.sin(th_full), np.zeros_like(th_full)])
+        bundle = _make_synthetic_bundle([circle_gt], num_views=6, h=180, w=180)
+        _stamp_disk_or_rect_silhouette(bundle, "disk", radius_or_half=rad)
+        p_med = bundle.median_pixel_scale
+
+        # Break the outer circular boundary into 8 disconnected short arcs with gaps + 2 parallel duplicates
+        curves: dict[int, ParametricCurvePrimitive] = {}
+        cid = 0
+        for k in range(8):
+            a0 = 2.0 * math.pi * k / 8.0
+            a1 = a0 + (2.0 * math.pi / 8.0) * 0.72  # 28% missing silhouette gap between consecutive dashes!
+            ts = np.linspace(a0, a1, 8)
+            pts_k = np.column_stack([rad * np.cos(ts), rad * np.sin(ts), np.zeros_like(ts)])
+            curves[cid] = ParametricCurvePrimitive(
+                curve_id=cid,
+                primitive_type="LINE_3D",
+                control_points=np.vstack([pts_k[0], pts_k[-1]]),
+                knots=clamped_uniform_knots(2, 1),
+                degree=1,
+                pixel_scale=p_med,
+                supporting_views=["v0", "v1", "v2"],
+                ribbon=RibbonGeometry(
+                    edge_class="SILHOUETTE_CONTOUR",
+                    control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                    cole_category="EXTERIOR_SILHOUETTE",
+                    cole_grade="G1_PRIMARY_CONTOUR",
+                    cole_salience=0.90,
+                ),
+            )
+            cid += 1
+
+        # Add 2 slightly offset parallel double-shards along sectors 0 and 3
+        for k_dup in (0, 3):
+            a0 = 2.0 * math.pi * k_dup / 8.0
+            a1 = a0 + (2.0 * math.pi / 8.0) * 0.65
+            r_off = rad - 1.4 * p_med
+            p0 = np.array([r_off * math.cos(a0), r_off * math.sin(a0), 0.0])
+            p1 = np.array([r_off * math.cos(a1), r_off * math.sin(a1), 0.0])
+            curves[cid] = ParametricCurvePrimitive(
+                curve_id=cid,
+                primitive_type="LINE_3D",
+                control_points=np.vstack([p0, p1]),
+                knots=clamped_uniform_knots(2, 1),
+                degree=1,
+                pixel_scale=p_med,
+                supporting_views=["v0", "v1"],
+                ribbon=RibbonGeometry(
+                    edge_class="SILHOUETTE_CONTOUR",
+                    control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                    cole_category="EXTERIOR_SILHOUETTE",
+                    cole_grade="G1_PRIMARY_CONTOUR",
+                    cole_salience=0.88,
+                ),
+            )
+            cid += 1
+
+        net = CurveNetwork3D(scene_name="circle_g1_test", curves=curves)
+        ev = GPUViewFieldEvaluator(bundle.train_views, device=self.device)
+        st = optimize_g1_outer_boundaries(net, bundle, ev, self.device)
+
+        self.assertEqual(st["before_g1_curves"], 10)
+        self.assertEqual(st["after_g1_curves"], 1)
+        self.assertGreaterEqual(st["closed_loop_boundaries"], 1)
+        only_c = next(iter(net.curves.values()))
+        self.assertEqual(only_c.ribbon.cole_grade, "G1_PRIMARY_CONTOUR")
+        self.assertEqual(only_c.start_node_id, only_c.end_node_id)
+        self.assertTrue(net.carriers[only_c.carrier_id].is_closed_loop)
+
+    def test_rectangular_outer_perimeter_fuses_to_4_lines_and_demotes_shallow_interior_sills(self) -> None:
+        half = 0.18
+        corners = [
+            np.array([-half, -half, 0.0]),
+            np.array([half, -half, 0.0]),
+            np.array([half, half, 0.0]),
+            np.array([-half, half, 0.0]),
+        ]
+        gt_edges = [np.linspace(corners[i], corners[(i + 1) % 4], 30) for i in range(4)]
+        bundle = _make_synthetic_bundle(gt_edges, num_views=6, h=180, w=180)
+        _stamp_disk_or_rect_silhouette(bundle, "rect", radius_or_half=half)
+        p_med = bundle.median_pixel_scale
+
+        curves: dict[int, ParametricCurvePrimitive] = {}
+        cid = 0
+        # 3 broken segments per side (12 fragments total) with gaps along each side and small corner gaps
+        intervals = [(0.04, 0.31), (0.36, 0.64), (0.69, 0.96)]
+        for side in range(4):
+            ca, cb = corners[side], corners[(side + 1) % 4]
+            for t0, t1 in intervals:
+                p0 = (1.0 - t0) * ca + t0 * cb
+                p1 = (1.0 - t1) * ca + t1 * cb
+                curves[cid] = ParametricCurvePrimitive(
+                    curve_id=cid,
+                    primitive_type="LINE_3D",
+                    control_points=np.vstack([p0, p1]),
+                    knots=clamped_uniform_knots(2, 1),
+                    degree=1,
+                    pixel_scale=p_med,
+                    supporting_views=["v0", "v1", "v2"],
+                    ribbon=RibbonGeometry(
+                        edge_class="SILHOUETTE_CONTOUR",
+                        control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                        cole_category="EXTERIOR_SILHOUETTE",
+                        cole_grade="G1_PRIMARY_CONTOUR",
+                        cole_salience=0.90,
+                    ),
+                )
+                cid += 1
+
+        # Add 2 shallow interior window-sill recesses (`depth_jump_rel = 0.018`, far from outer boundary)
+        for y_in in (-0.06, 0.06):
+            curves[cid] = ParametricCurvePrimitive(
+                curve_id=cid,
+                primitive_type="LINE_3D",
+                control_points=np.array([[-0.08, y_in, 0.0], [0.08, y_in, 0.0]]),
+                knots=clamped_uniform_knots(2, 1),
+                degree=1,
+                pixel_scale=p_med,
+                supporting_views=["v0", "v1"],
+                ribbon=RibbonGeometry(
+                    edge_class="SILHOUETTE_CONTOUR",
+                    control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                    depth_jump_rel=0.018,
+                    dihedral_deg=42.0,
+                    cole_category="OCCLUDING_CONTOUR",
+                    cole_grade="G1_PRIMARY_CONTOUR",
+                    cole_salience=0.78,
+                ),
+            )
+            cid += 1
+
+        net = CurveNetwork3D(scene_name="rect_g1_test", curves=curves)
+        ev = GPUViewFieldEvaluator(bundle.train_views, device=self.device)
+        st = optimize_g1_outer_boundaries(net, bundle, ev, self.device)
+
+        self.assertEqual(st["before_g1_curves"], 14)
+        self.assertEqual(st["demoted_interior_to_g2_g3"], 2)
+        self.assertEqual(st["after_g1_curves"], 4)
+
+        g1_curves = [c for c in net.curves.values() if c.ribbon.cole_grade == "G1_PRIMARY_CONTOUR"]
+        g2_curves = [c for c in net.curves.values() if c.ribbon.cole_grade == "G2_STRUCTURAL_CREASE"]
+        self.assertEqual(len(g1_curves), 4)
+        self.assertEqual(len(g2_curves), 2)
+        self.assertTrue(all(c.primitive_type == "LINE_3D" for c in g1_curves))
+
+    def test_promotes_outer_g2_perimeter_edges_under_partial_mask_views_and_absorbs_parallel_crumbs(self) -> None:
+        half = 0.18
+        corners = [
+            np.array([-half, -half, 0.0]),
+            np.array([half, -half, 0.0]),
+            np.array([half, half, 0.0]),
+            np.array([-half, half, 0.0]),
+        ]
+        gt_edges = [np.linspace(corners[i], corners[(i + 1) % 4], 30) for i in range(4)]
+        bundle = _make_synthetic_bundle(gt_edges, num_views=8, h=180, w=180)
+        _stamp_disk_or_rect_silhouette(bundle, "rect", radius_or_half=half)
+        # Simulate DTU partial-mask training views: half of views have unmasked full-frame alpha == 1.0
+        for vw in bundle.train_views[4:]:
+            vw.alpha = np.ones_like(vw.alpha, dtype=np.float32)
+            vw.outside_hull_dt = np.zeros_like(vw.outside_hull_dt, dtype=np.float32)
+        p_med = bundle.median_pixel_scale
+
+        curves: dict[int, ParametricCurvePrimitive] = {}
+        # 3 sides in G1, 4th outer side (bottom base) initially in G2_STRUCTURAL_CREASE, plus 2 parallel right-wall crumbs
+        for side in range(4):
+            is_g2_base = side == 0
+            curves[side] = ParametricCurvePrimitive(
+                curve_id=side,
+                primitive_type="LINE_3D",
+                control_points=np.vstack([corners[side], corners[(side + 1) % 4]]),
+                knots=clamped_uniform_knots(2, 1),
+                degree=1,
+                pixel_scale=p_med,
+                supporting_views=["v0", "v1", "v2"],
+                ribbon=RibbonGeometry(
+                    edge_class="DIHEDRAL_CREASE" if is_g2_base else "SILHOUETTE_CONTOUR",
+                    control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                    dihedral_deg=85.0,
+                    cole_category="SHARP_CREASE" if is_g2_base else "EXTERIOR_SILHOUETTE",
+                    cole_grade="G2_STRUCTURAL_CREASE" if is_g2_base else "G1_PRIMARY_CONTOUR",
+                    cole_salience=0.82 if is_g2_base else 0.92,
+                ),
+            )
+
+        # Two short parallel double-contour crumbs 5.2 * p_med inside the right wall
+        for idx_c, (y0, y1) in enumerate([(-0.08, -0.02), (0.03, 0.09)]):
+            curves[10 + idx_c] = ParametricCurvePrimitive(
+                curve_id=10 + idx_c,
+                primitive_type="LINE_3D",
+                control_points=np.array([[half - 5.2 * p_med, y0, 0.0], [half - 5.2 * p_med, y1, 0.0]]),
+                knots=clamped_uniform_knots(2, 1),
+                degree=1,
+                pixel_scale=p_med,
+                supporting_views=["v0", "v1"],
+                ribbon=RibbonGeometry(
+                    edge_class="SILHOUETTE_CONTOUR",
+                    control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                    cole_category="EXTERIOR_SILHOUETTE",
+                    cole_grade="G1_PRIMARY_CONTOUR",
+                    cole_salience=0.88,
+                ),
+            )
+
+        net = CurveNetwork3D(scene_name="partial_mask_g2_promote", curves=curves)
+        ev = GPUViewFieldEvaluator(bundle.train_views, device=self.device)
+        st = optimize_g1_outer_boundaries(net, bundle, ev, self.device)
+
+        self.assertEqual(st["promoted_outer_g2_to_g1"], 1)
+        self.assertEqual(st["after_g1_curves"], 4)
+        g1_curves = [c for c in net.curves.values() if c.ribbon.cole_grade == "G1_PRIMARY_CONTOUR"]
+        self.assertEqual(len(g1_curves), 4)
+
+    def test_polyhedral_duality_and_support_contact_promotion_without_window_leakage(self) -> None:
+        edge_pts = np.linspace([0.12, -0.14, 0.0], [0.12, 0.14, 0.0], 24)
+        bundle = _make_synthetic_bundle([edge_pts], num_views=4, h=200, w=200)
+        p_med = bundle.median_pixel_scale
+
+        # 0: 90-deg polyhedral corner at x=0.12 between front face N1=(0,0,1) and right face N2=(1,0,0)
+        c_poly = ParametricCurvePrimitive(
+            curve_id=0,
+            primitive_type="LINE_3D",
+            control_points=np.array([[0.12, -0.14, 0.0], [0.12, 0.14, 0.0]]),
+            knots=clamped_uniform_knots(2, 1),
+            degree=1,
+            pixel_scale=p_med,
+            ribbon=RibbonGeometry(
+                edge_class="DIHEDRAL_CREASE",
+                control_normals=np.array([[0.707, 0.0, 0.707], [0.707, 0.0, 0.707]]),
+                planar_dihedral_deg=90.0,
+                cole_category="SHARP_CREASE",
+                cole_grade="G2_STRUCTURAL_CREASE",
+                cole_salience=0.82,
+                face_normal_pos=(0.0, 0.0, 1.0),
+                face_normal_neg=(1.0, 0.0, 0.0),
+            ),
+        )
+        # 1: Object-support contact seam (z_obj == z_table, no depth jump, is_support_contact=True)
+        c_contact = ParametricCurvePrimitive(
+            curve_id=1,
+            primitive_type="LINE_3D",
+            control_points=np.array([[-0.12, -0.14, 0.0], [0.12, -0.14, 0.0]]),
+            knots=clamped_uniform_knots(2, 1),
+            degree=1,
+            pixel_scale=p_med,
+            ribbon=RibbonGeometry(
+                edge_class="DIHEDRAL_CREASE",
+                control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                planar_dihedral_deg=90.0,
+                cole_category="SHARP_CREASE",
+                cole_grade="G2_STRUCTURAL_CREASE",
+                cole_salience=0.80,
+                is_support_contact=True,
+            ),
+        )
+        # 2: Interior canonical window rectangle jamb (must NEVER promote to G1!)
+        c_win = ParametricCurvePrimitive(
+            curve_id=2,
+            primitive_type="LINE_3D",
+            control_points=np.array([[-0.04, -0.06, 0.0], [-0.04, 0.06, 0.0]]),
+            knots=clamped_uniform_knots(2, 1),
+            degree=1,
+            pixel_scale=p_med,
+            role="CANONICAL_RECTANGLE_EDGE",
+            ribbon=RibbonGeometry(
+                edge_class="DIHEDRAL_CREASE",
+                control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                planar_dihedral_deg=90.0,
+                cole_category="SHARP_CREASE",
+                cole_grade="G2_STRUCTURAL_CREASE",
+                cole_salience=0.79,
+                face_normal_pos=(0.0, 0.0, 1.0),
+                face_normal_neg=(1.0, 0.0, 0.0),
+            ),
+        )
+        net = CurveNetwork3D("poly_duality_test", curves={0: c_poly, 1: c_contact, 2: c_win})
+
+        base_vw = bundle.train_views[0]
+
+        def _make_cam_view(cam_pos: np.ndarray) -> object:
+            fwd = -cam_pos / np.linalg.norm(cam_pos)
+            up_ref = np.array([0.0, 1.0, 0.0])
+            right = np.cross(fwd, up_ref)
+            right /= np.linalg.norm(right)
+            down = np.cross(fwd, right)
+            R = np.vstack([right, down, fwd])
+            t_v = -R @ cam_pos
+            w2c = np.eye(4)
+            w2c[:3, :3], w2c[:3, 3] = R, t_v
+            c2w = np.linalg.inv(w2c)
+            # Depth buffer: foreground box x <= 0.12 at z_cam, background roof/table behind x > 0.12 (+12% further)
+            uu, vv = np.meshgrid(np.arange(base_vw.width, dtype=np.float64), np.arange(base_vw.height, dtype=np.float64))
+            dc = np.stack([(uu - base_vw.cx) / base_vw.fx, (vv - base_vw.cy) / base_vw.fy, np.ones_like(uu)], axis=-1)
+            dw = dc @ c2w[:3, :3].T
+            t_hit = np.where(np.abs(dw[:, :, 2]) > 1e-5, -cam_pos[2] / dw[:, :, 2], 1.5)
+            xw = cam_pos[0] + t_hit * dw[:, :, 0]
+            z_fg = t_hit
+            d_buf = np.where(xw <= 0.125, z_fg, z_fg * 1.15).astype(np.float32)
+            return replace(
+                base_vw,
+                w2c=w2c,
+                c2w=c2w,
+                cam_center=cam_pos.copy(),
+                alpha=np.ones((base_vw.height, base_vw.width), dtype=np.float32),
+                depth=d_buf,
+            )
+
+        # Oblique right view sees BOTH front face (N1) and right face (N2) -> c_poly stays G2!
+        vw_both_faces = _make_cam_view(np.array([0.85, 0.0, 1.10]))
+        prom_both = compute_view_dependent_g1_promotions(net, vw_both_faces)
+        self.assertNotIn(0, prom_both)
+        self.assertIn(1, prom_both)
+        self.assertNotIn(2, prom_both)
+
+        # Oblique left view: front face N1 faces camera, right face N2 turns back-facing -> c_poly promotes to G1!
+        vw_left_rim = _make_cam_view(np.array([-0.65, 0.0, 1.25]))
+        prom_rim = compute_view_dependent_g1_promotions(net, vw_left_rim)
+        self.assertIn(0, prom_rim)
+        self.assertIn(1, prom_rim)
+        self.assertNotIn(2, prom_rim)
+
+        # Poison target RGB & 2D edge maps -> zero test-view leakage guarantee
+        rng = np.random.default_rng(42)
+        vw_poisoned = replace(
+            vw_left_rim,
+            rgb=rng.random((base_vw.height, base_vw.width, 3), dtype=np.float32),
+            edge_mask=np.zeros((base_vw.height, base_vw.width), dtype=bool),
+            edge_dt=np.full((base_vw.height, base_vw.width), 999.0, dtype=np.float32),
+        )
+        self.assertEqual(compute_view_dependent_g1_promotions(net, vw_poisoned), prom_rim)
+
+    def test_unmasked_table_network_outer_footprint_promotes_perimeter_g2_and_keeps_interior_g2(self) -> None:
+        half = 0.20
+        corners = [
+            np.array([-half, -half, 0.0]),
+            np.array([half, -half, 0.0]),
+            np.array([half, half, 0.0]),
+            np.array([-half, half, 0.0]),
+        ]
+        gt_edges = [np.linspace(corners[i], corners[(i + 1) % 4], 30) for i in range(4)]
+        bundle = _make_synthetic_bundle(gt_edges, num_views=6, h=220, w=220)
+        p_med = bundle.median_pixel_scale
+        # Unmasked full-frame table alpha == 1.0 everywhere across ALL views (mimicking DTU table scenes)
+        for vw in bundle.train_views:
+            vw.alpha = np.ones((vw.height, vw.width), dtype=np.float32)
+            vw.outside_hull_dt = np.zeros((vw.height, vw.width), dtype=np.float32)
+            vw.depth = None
+
+        curves: dict[int, ParametricCurvePrimitive] = {}
+        # 4 outer stone-block perimeter edges initially classified as G2_STRUCTURAL_CREASE
+        for side in range(4):
+            curves[side] = ParametricCurvePrimitive(
+                curve_id=side,
+                primitive_type="LINE_3D",
+                control_points=np.vstack([corners[side], corners[(side + 1) % 4]]),
+                knots=clamped_uniform_knots(2, 1),
+                degree=1,
+                pixel_scale=p_med,
+                supporting_views=["v0", "v1", "v2"],
+                ribbon=RibbonGeometry(
+                    edge_class="DIHEDRAL_CREASE",
+                    control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                    dihedral_deg=88.0,
+                    cole_category="SHARP_CREASE",
+                    cole_grade="G2_STRUCTURAL_CREASE",
+                    cole_salience=0.83,
+                ),
+            )
+        # 16 interior grid creases strictly inside the stone block footprint (must remain G2!)
+        cid = 10
+        for k_in in range(8):
+            yv = -0.10 + 0.028 * k_in
+            curves[cid] = ParametricCurvePrimitive(
+                curve_id=cid,
+                primitive_type="LINE_3D",
+                control_points=np.array([[-0.11, yv, 0.0], [0.11, yv, 0.0]]),
+                knots=clamped_uniform_knots(2, 1),
+                degree=1,
+                pixel_scale=p_med,
+                supporting_views=["v0", "v1"],
+                ribbon=RibbonGeometry(
+                    edge_class="DIHEDRAL_CREASE",
+                    control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                    dihedral_deg=65.0,
+                    cole_category="SHARP_CREASE",
+                    cole_grade="G2_STRUCTURAL_CREASE",
+                    cole_salience=0.76,
+                ),
+            )
+            cid += 1
+            curves[cid] = ParametricCurvePrimitive(
+                curve_id=cid,
+                primitive_type="LINE_3D",
+                control_points=np.array([[yv, -0.11, 0.0], [yv, 0.11, 0.0]]),
+                knots=clamped_uniform_knots(2, 1),
+                degree=1,
+                pixel_scale=p_med,
+                supporting_views=["v0", "v1"],
+                ribbon=RibbonGeometry(
+                    edge_class="DIHEDRAL_CREASE",
+                    control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                    dihedral_deg=65.0,
+                    cole_category="SHARP_CREASE",
+                    cole_grade="G2_STRUCTURAL_CREASE",
+                    cole_salience=0.76,
+                ),
+            )
+            cid += 1
+
+        net = CurveNetwork3D("unmasked_table_footprint_test", curves=curves)
+        ev = GPUViewFieldEvaluator(bundle.train_views, device=self.device)
+        st = optimize_g1_outer_boundaries(net, bundle, ev, self.device)
+
+        self.assertEqual(st["promoted_outer_g2_to_g1"], 4)
+        self.assertEqual(st["after_g1_curves"], 4)
+        g1_c = [c for c in net.curves.values() if c.ribbon.cole_grade == "G1_PRIMARY_CONTOUR"]
+        g2_c = [c for c in net.curves.values() if c.ribbon.cole_grade == "G2_STRUCTURAL_CREASE"]
+        self.assertEqual(len(g1_c), 4)
+        self.assertEqual(len(g2_c), 16)
+
+    def test_self_loop_micro_gap_closure_preserves_pts_tang_alignment(self) -> None:
+        # Single nearly-closed circular outer ring with gap <= 2.2 p_med triggers self-loop micro-gap closure
+        rad = 0.22
+        thetas = np.linspace(0.0, 2.0 * np.pi - 0.035, 36)
+        ring_pts = np.stack([rad * np.cos(thetas), rad * np.sin(thetas), np.zeros_like(thetas)], axis=1)
+        bundle = _make_synthetic_bundle([ring_pts], num_views=5, h=220, w=220)
+        _stamp_disk_or_rect_silhouette(bundle, "disk", radius_or_half=rad)
+        p_med = bundle.median_pixel_scale
+        c_almost = ParametricCurvePrimitive(
+            curve_id=0,
+            primitive_type="BSPLINE_3D",
+            control_points=ring_pts[::3],
+            knots=clamped_uniform_knots(len(ring_pts[::3]), 3),
+            degree=3,
+            pixel_scale=p_med,
+            supporting_views=["v0", "v1", "v2"],
+            ribbon=RibbonGeometry(
+                edge_class="SILHOUETTE_CONTOUR",
+                control_normals=np.tile(np.array([[0.0, 0.0, 1.0]]), (len(ring_pts[::3]), 1)),
+                cole_category="EXTERIOR_SILHOUETTE",
+                cole_grade="G1_PRIMARY_CONTOUR",
+                cole_salience=0.95,
+            ),
+        )
+        net = CurveNetwork3D("micro_gap_loop_test", curves={0: c_almost})
+        ev = GPUViewFieldEvaluator(bundle.train_views, device=self.device)
+        st = optimize_g1_outer_boundaries(net, bundle, ev, self.device)
+        self.assertGreaterEqual(st["closed_loop_boundaries"], 1)
+        self.assertEqual(st["after_g1_curves"], 1)
+
+    def test_rejects_held_out_test_views(self) -> None:
+        pts = np.linspace([-0.15, 0.0, 0.0], [0.15, 0.0, 0.0], 16)
+        bundle = _make_synthetic_bundle([pts], num_views=4)
+        held = replace(bundle.train_views[0], view_name="test_0", split="test")
+        b_held = replace(bundle, eval_views=[held])
+        ev_bad = GPUViewFieldEvaluator([held], device=self.device)
+        with self.assertRaises(ValueError):
+            optimize_g1_outer_boundaries(CurveNetwork3D("leak"), b_held, ev_bad, self.device)
+
+
+if __name__ == "__main__":
+    unittest.main()
