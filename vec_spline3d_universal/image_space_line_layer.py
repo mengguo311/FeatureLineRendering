@@ -6,13 +6,14 @@ import math
 import time
 from collections import Counter
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from inspect import getattr_static
 from types import SimpleNamespace
 from typing import Any
 
 import cv2
 import numpy as np
-from scipy.ndimage import distance_transform_edt, label, minimum_filter
+from scipy.ndimage import distance_transform_edt, label, minimum_filter, percentile_filter
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
@@ -76,6 +77,21 @@ class ImageSpaceLineConfig:
     snap_3d_radius_px: float = 5.5
     snap_3d_rel_dz: float = 0.038
     enable_bidirectional_snap: bool = True
+    temporal_blend: float = .45
+    temporal_sticky_ratio: float = .76
+
+
+@dataclass
+class TemporalImageSpaceState:
+    prev_view: SimpleNamespace | None = None
+    prev_depth: np.ndarray | None = None
+    prev_raw_cliff: np.ndarray | None = None
+    prev_raw_fold: np.ndarray | None = None
+    prev_raw_energy: np.ndarray | None = None
+    prev_stroke_prior: np.ndarray | None = None
+    prev_view_g1_weights: dict[int, float] = field(default_factory=dict)
+    prev_3d_alpha: dict[int, float] = field(default_factory=dict)
+    prev_tracked: list[tuple[ImageSpaceStroke2D, int, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -188,7 +204,10 @@ def _core(view, depth, valid, hr, config):
     y, x = np.nonzero(grid)
     world = _lift(view, x * stride, y * stride, depth[y * stride, x * stride])
     near = np.zeros_like(grid)
-    near[y, x] = hr.core_net_tree.query(world, workers=-1)[0] <= config.fg_core_max_dist_p * hr.p_med
+    if getattr_static(hr, "is_in_foreground_core", None) is not None:
+        near[y, x] = hr.is_in_foreground_core(world, max_dist_p=config.fg_core_max_dist_p, hull_margin_p=42.)
+    else:
+        near[y, x] = hr.core_net_tree.query(world, workers=-1)[0] <= config.fg_core_max_dist_p * hr.p_med
     if stride == 2:
         h, w = depth.shape
         near = near.repeat(2, 0).repeat(2, 1)[:h, :w]
@@ -250,21 +269,27 @@ def _geom_response(geom, depth, valid, core, u, v):
     dx, dy = _grad(depth)
     mag = np.maximum(np.hypot(dx, dy), 1e-9)
     dx, dy = dx / mag, dy / mag
-    cliff = _nms(np.where(core, geom.depth_jump, 0.).astype(np.float32), u, v, dx, dy)
+    cliff = np.where(core, geom.depth_jump, 0.).astype(np.float32)
     # Normalizing the blurred vector cancels the scalar valid-weight denominator.
-    normal = _blur(np.where(valid[..., None], geom.normal_world, 0.).astype(np.float32), 1.1)
+    normal = _blur(np.where(valid[..., None], geom.normal_world, 0.).astype(np.float32), 1.2)
     length = np.sqrt(np.einsum("ijk,ijk->ij", normal, normal))
     normal /= np.maximum(length[..., None], 1e-9)
-    angles = []
-    for axis in (1, 0):
-        dot = np.einsum("ijk,ijk->ij", np.roll(normal, 2, axis), np.roll(normal, -2, axis))
-        known = (np.roll(length, 2, axis) > 1e-8) & (np.roll(length, -2, axis) > 1e-8)
-        angles.append(np.where(known, np.rad2deg(np.arccos(np.clip(np.abs(dot), 0., 1.))), 0.))
-    horizontal = angles[0] >= angles[1]
-    fx, fy = horizontal.astype(np.float32), (~horizontal).astype(np.float32)
+    nu, nv = _grad(normal)
+    xx, xy, yy = [_blur(np.einsum("ijk,ijk->ij", a, b), 1.2)
+                  for a, b in ((nu, nu), (nu, nv), (nv, nv))]
+    theta = .5 * np.arctan2(2 * xy, xx - yy)
+    fx, fy = np.cos(theta), np.sin(theta)
+    sides = [(u + d * fx, v + d * fy) for d in (2., -2.)]
+    plus, minus = [_sample(normal, *side) for side in sides]
+    dot = np.einsum("ijk,ijk->ij", plus, minus)
+    norm = np.sqrt(np.einsum("ijk,ijk->ij", plus, plus) * np.einsum("ijk,ijk->ij", minus, minus))
+    angles = np.rad2deg(np.arccos(np.clip(np.abs(dot) / np.maximum(norm, 1e-9), 0., 1.)))
     interior = core & (geom.depth_jump < .035) & minimum_filter(valid, 5, mode="constant")
-    fold = _nms(np.where(interior, np.maximum(*angles), 0.), u, v, fx, fy)
-    return cliff, fold, np.where(fold > 0, fx, dx), np.where(fold > 0, fy, dy)
+    known = (valid & (length > 1e-8)).astype(np.float32)
+    for side in sides:
+        interior &= _sample(known, *side) >= 1.
+    fold = np.where(interior & (norm > 1e-8), angles, 0.)
+    return cliff, fold, dx, dy, fx, fy
 
 
 _BILATERAL_OFFSETS = [(dy, dx, (dx*dx + dy*dy) / (2 * 1.4**2))
@@ -345,7 +370,7 @@ def _appearance_response(rgb, depth, alpha, valid, core, jump, u, v, iterations)
     energy = np.where(same, np.hypot(.85 * dl, 1.45 * dc), 0.)
     bright = np.maximum(plus[..., 0], minus[..., 0])
     dark_l = np.minimum(plus[..., 0], minus[..., 0])
-    return _nms(energy, u, v, gx, gy), gx, gy, dl, dc, bright, dark_l
+    return energy, gx, gy, dl, dc, bright, dark_l
 
 
 def _camera(view, shape):
@@ -449,7 +474,7 @@ def _stroke(view, geom, rgb, paths: list[_StrokePath], p) -> list[ImageSpaceStro
     is_geom = np.repeat([path.layer == "IS_DEPTH_GEOM" for path in paths], lengths)
     moved = np.flatnonzero(is_geom & (np.abs(geom.depth[y, x] - depth) > 1e-7 * depth))
     if len(moved):
-        dy, dx = np.indices((3, 3)).reshape(2, 9) - 1
+        dy, dx = np.indices((7, 7)).reshape(2, 49) - 3
         h, w = geom.depth.shape
         xs = np.clip(x[moved, None] + dx, 0, w - 1)
         ys = np.clip(y[moved, None] + dy, 0, h - 1)
@@ -539,6 +564,96 @@ def fuse_image_space_endpoints_to_3d_backbone(
     return snapped
 
 
+def _track_strokes(state, strokes, view, lifted, eligible, p, cliff, fold, energy, cfg):
+    tracked = []
+    for layer in ("IS_DEPTH_GEOM", "IS_FLOW_APPEARANCE"):
+        previous = [entry for entry in state.prev_tracked if entry[0].layer == layer]
+        current = [st for st in strokes if st.layer == layer]
+        if current and previous:
+            tree = cKDTree(np.concatenate([st.pts_3d for st, _, _ in previous]))
+            ages = np.concatenate([np.full(len(st.pts_3d), age) for st, age, _ in previous])
+        for st in current:
+            age = 1
+            if previous:
+                distance, idx = tree.query(st.pts_3d)
+                matched = distance <= 3.5 * p
+                if matched.mean() >= .40:
+                    age += int(np.median(ages[idx[matched]]))
+            st.salience *= (.48, .80, 1.)[min(age, 3) - 1]
+            tracked.append((st, age, 0))
+
+        coverage = rasterize_image_space_strokes_mask(current, *lifted.shape)
+        if coverage.any():
+            coverage = distance_transform_edt(~coverage) <= 3.2
+        for st, age, missed in previous:
+            if age < 2 or missed >= 3:
+                continue
+            uv, z, visible = _project(st.pts_3d, view)
+            idx = np.flatnonzero(visible)
+            x, y = np.rint(uv[idx]).astype(int).T
+            visible[idx] &= eligible[y, x] & (np.abs(z[idx] - lifted[y, x]) <= .034 * np.maximum(z[idx], .25))
+            run = max(_runs(visible), key=len, default=[])
+            if len(run) < 6:
+                continue
+            x, y = np.rint(uv[run]).astype(int).T
+            if coverage[y, x].mean() >= .55:
+                continue
+            if layer == "IS_DEPTH_GEOM":
+                support = np.maximum(cliff[y, x] / cfg.depth_jump_weak, fold[y, x] / cfg.normal_fold_weak_deg)
+            else:
+                support = energy[y, x] / cfg.lab_grad_weak
+            if np.median(support) < .48:
+                continue
+            missed += 1
+            carried = replace(st, stroke_id=len(strokes), uv=uv[run], depth=z[run],
+                              pts_3d=st.pts_3d[run], normals_3d=st.normals_3d[run],
+                              darker_rgb=st.darker_rgb[run], salience=st.salience * .76 ** missed,
+                              snapped_3d_endpoints=(False, False))
+            strokes.append(carried)
+            if missed < 3:
+                tracked.append((carried, age, missed))
+    state.prev_tracked = tracked
+
+
+def _remember_frame(state, view, depth, cliff, fold, energy, strokes):
+    state.prev_view = deepcopy(view)
+    state.prev_depth = depth
+    state.prev_raw_cliff, state.prev_raw_fold, state.prev_raw_energy = cliff, fold, energy
+    # A ribbon-width footprint retains a usable seed after the 1.3 px blur.
+    mask = rasterize_image_space_strokes_mask(strokes, *depth.shape, line_width=3)
+    state.prev_stroke_prior = _blur(mask.astype(np.float32), 1.3)
+
+
+def _warp_previous(state, view, depth, core, u, v):
+    """Map current camera-space points through world space into the previous camera."""
+    prev = state.prev_view
+    transform = prev.w2c @ view.c2w
+    x = (u - view.cx) * depth / view.fx
+    y = (v - view.cy) * depth / view.fy
+    px, py, z = (row[0] * x + row[1] * y + row[2] * depth + row[3]
+                 for row in transform[:3].astype(np.float32))
+    inv_z = 1. / np.maximum(z, 1e-6)
+    sx, sy = prev.fx * px * inv_z + prev.cx, prev.fy * py * inv_z + prev.cy
+    old_z = _sample(state.prev_depth, sx, sy)
+    valid = (core & (sx >= 0) & (sx <= prev.width - 1) & (sy >= 0) & (sy <= prev.height - 1)
+             & (old_z > .15) & (np.abs(z - old_z) <= .028 * np.maximum(z, .25)))
+    return valid, sx, sy
+
+
+def _salience_weight(value, low, high):
+    t = np.clip((value - low) / (high - low), 0., 1.)
+    return t * t * (3. - 2. * t)
+
+
+def _path_salience(base, response, uv, minimum, prior):
+    # Response is normalized to zero at the weak threshold and one at 1.35 x strong.
+    margin_w = .22 + .78 * _salience_weight(np.percentile(response, 75), 0., 1.)
+    length = np.linalg.norm(np.diff(uv, axis=0), axis=1).sum()
+    len_w = .25 + .75 * _salience_weight(length, minimum - 1.5, minimum + 7.5)
+    birth = .62 if prior is not None and prior.mean() < .20 else 1.
+    return float(np.clip(base, 0., 1.) * margin_w * len_w * birth)
+
+
 def extract_depth_coupled_image_space_lines(
     view: MultiModalView,
     geom_buf: RaDeGeometryBuffer,
@@ -547,6 +662,7 @@ def extract_depth_coupled_image_space_lines(
     hr: SurfaceCoupledHorizonRenderer | None = None,
     *,
     config: ImageSpaceLineConfig | None = None,
+    temporal_state: TemporalImageSpaceState | None = None,
 ) -> ImageSpaceLineLayerResult:
     """Extract surface-coupled strokes using only camera calibration and rendered buffers."""
     cfg = config or ImageSpaceLineConfig()
@@ -556,43 +672,78 @@ def extract_depth_coupled_image_space_lines(
     view = _camera(view, shape)
     valid = (geom.alpha > .70) & np.isfinite(geom.depth) & (geom.depth > .15)
     depth = np.where(valid, geom.depth, 0.).astype(np.float32)
-    core = _core(view, depth, valid, hr, cfg)
+    fg_z = minimum_filter(np.where(valid, depth, np.inf), 7)
+    lifted = np.where((geom.depth_jump >= cfg.depth_jump_weak) & np.isfinite(fg_z), fg_z, depth)
+    core = _core(view, lifted, valid, hr, cfg)
     coverage, backbone_z = _raster_depth(backbone_polylines, shape)
     paths: list[_StrokePath] = []
     stats = {layer.lower() + "_count": 0 for layer in _CATEGORIES}
     stats.update(stroke_count=0, snapped_endpoints_to_3d=0)
     result = ImageSpaceLineLayerResult([], core, coverage, backbone_z, stats)
+    raw_cliff = raw_fold = raw_energy = np.zeros_like(depth) if temporal_state is not None else None
     if not core.any():
+        if temporal_state is not None:
+            _remember_frame(temporal_state, view, depth, raw_cliff, raw_fold, raw_energy, [])
+            temporal_state.prev_tracked.clear()
         stats["extract_ms"] = 1000 * (time.perf_counter() - start)
         return result
     eligible = core.copy()
     if coverage.any():
         distance, (ny, nx) = distance_transform_edt(~coverage, return_indices=True)
-        same_depth = np.abs(backbone_z[ny, nx] - depth) <= cfg.mutual_excl_rel_dz * np.maximum(depth, .25)
+        same_depth = np.abs(backbone_z[ny, nx] - lifted) <= cfg.mutual_excl_rel_dz * np.maximum(lifted, .25)
         eligible &= ~((distance <= cfg.mutual_excl_radius_px) & same_depth)
 
     rgb = None if sh_rgb_buf is None else np.clip(sh_rgb_buf, 0., 1.).astype(np.float32, copy=False)
     v, u = np.indices(shape, dtype=np.float32)
     z_ref = float(np.median(depth[core]))
     p = hr.p_med if hr is not None else z_ref / np.sqrt(view.fx * view.fy)
+    prior = None
+    seed_ratio = 1.
+    relaxation = 0
+    warp = None
+    if temporal_state is not None and temporal_state.prev_view is not None:
+        valid_warp, sx, sy = _warp_previous(temporal_state, view, lifted, core, u, v)
+        warp = (sx, sy)
+        prior = np.where(valid_warp, _sample(temporal_state.prev_stroke_prior, *warp), 0.)
+        sticky = prior >= .40
+        seed_ratio = np.where(sticky, cfg.temporal_sticky_ratio, 1.)
+        relaxation = 2
+
+    def blend(current, previous):
+        warped = _sample(previous, *warp)
+        return np.where(valid_warp, current + cfg.temporal_blend * (warped - current), current)
+
     if cfg.enable_depth_geom:
-        cliff, fold, gx, gy = _geom_response(geom, depth, valid, core, u, v)
+        raw_cliff, raw_fold, dx, dy, fx, fy = _geom_response(geom, depth, valid, core, u, v)
+        if warp is not None:
+            raw_cliff = blend(raw_cliff, temporal_state.prev_raw_cliff)
+            raw_fold = blend(raw_fold, temporal_state.prev_raw_fold)
+        cliff = _nms(raw_cliff, u, v, dx, dy)
+        fold = _nms(raw_fold, u, v, fx, fy)
+        gx, gy = np.where(fold > 0, fx, dx), np.where(fold > 0, fy, dy)
         weak = eligible & ((cliff >= cfg.depth_jump_weak) | (fold >= cfg.normal_fold_weak_deg))
-        strong = eligible & ((cliff >= cfg.depth_jump_strong) | (fold >= cfg.normal_fold_strong_deg))
+        strong = eligible & ((cliff >= seed_ratio * cfg.depth_jump_strong) | (fold >= seed_ratio * cfg.normal_fold_strong_deg))
         minimum = max(6, cfg.min_chain_pixels - 2)
-        foreground_z = minimum_filter(np.where(valid, depth, np.inf), 3)
-        lifted = np.where(geom.depth_jump >= cfg.depth_jump_weak, foreground_z, depth)
-        for chain in _chains(weak, strong, minimum):
+        for chain in _chains(weak, strong, minimum - relaxation):
             x, y = chain.T
             z = lifted[y, x]
+            cliff_px = geom.depth_jump[y, x] >= cfg.depth_jump_weak
+            for span in _runs(cliff_px):
+                z[span] = percentile_filter(z[span], percentile=20, size=min(7, len(span)))
             for i in _split_chain(chain, z, cfg.depth_split_rel_dz):
-                if len(i) < minimum:
-                    continue
                 pixels = (y[i], x[i])
+                if len(i) < minimum - (2 if prior is not None and sticky[pixels].any() else 0):
+                    continue
                 strength = np.maximum(cliff[pixels] / cfg.depth_jump_strong,
                                       fold[pixels] / cfg.normal_fold_strong_deg)
+                margin = np.maximum(
+                    (cliff[pixels] - cfg.depth_jump_weak) / (1.35 * cfg.depth_jump_strong - cfg.depth_jump_weak),
+                    (fold[pixels] - cfg.normal_fold_weak_deg) /
+                    (1.35 * cfg.normal_fold_strong_deg - cfg.normal_fold_weak_deg))
+                salience = _path_salience(.65 * np.median(strength), margin, chain[i], minimum,
+                                          prior[pixels] if prior is not None else None)
                 paths.append(_StrokePath(_fair_uv(chain[i]), z[i], np.column_stack((gx[pixels], gy[pixels])),
-                                         "IS_DEPTH_GEOM", .65 * np.median(strength)))
+                                         "IS_DEPTH_GEOM", salience))
         if hr is not None and hr.core_net_tree is not None:
             covered = rasterize_image_space_strokes_mask(paths, *shape)
             curves = hr.extract_dynamic_suggestive_contours(view, geom, coverage | covered)
@@ -610,35 +761,54 @@ def extract_depth_coupled_image_space_lines(
                         tangent = np.gradient(uv[i], axis=0)
                         direction = tangent[:, ::-1] * [-1, 1]
                         direction /= np.maximum(np.linalg.norm(direction, axis=1, keepdims=True), 1e-9)
-                        paths.append(_StrokePath(uv[i], z[i], direction, "IS_DEPTH_GEOM", curve.ribbon.cole_salience))
+                        x, y = np.rint(uv[i]).astype(int).T
+                        salience = _path_salience(curve.ribbon.cole_salience, curve.confidence, uv[i], minimum,
+                                                  prior[y, x] if prior is not None else None)
+                        paths.append(_StrokePath(uv[i], z[i], direction, "IS_DEPTH_GEOM", salience))
+    backbone_eligible = eligible
     if cfg.enable_flow_appearance and rgb is not None:
         geom_mask = rasterize_image_space_strokes_mask(paths, *shape)
         if geom_mask.any():
-            eligible &= distance_transform_edt(~geom_mask) > 2.2
-        energy, gx, gy, dl, dc, bright, dark_l = _appearance_response(
+            eligible = eligible & (distance_transform_edt(~geom_mask) > 2.2)
+        raw_energy, gx, gy, dl, dc, bright, dark_l = _appearance_response(
             rgb, depth, geom.alpha.astype(np.float32, copy=False), valid, core,
             geom.depth_jump, u, v, cfg.etf_iterations)
+        if warp is not None:
+            raw_energy = blend(raw_energy, temporal_state.prev_raw_energy)
+        energy = _nms(raw_energy, u, v, gx, gy)
         weak = eligible & (energy >= cfg.lab_grad_weak)
-        strong = eligible & (energy >= cfg.lab_grad_strong)
-        for chain in _chains(weak, strong, 6):
+        strong = eligible & (energy >= seed_ratio * cfg.lab_grad_strong)
+        for chain in _chains(weak, strong, 6 - relaxation):
             x, y = chain.T
             z = depth[y, x]
             for i in _split_chain(chain, z, cfg.depth_split_rel_dz):
                 scale = np.clip(z_ref / np.median(z[i]), .75, 1.30)
-                if len(i) < max(6, round(cfg.min_chain_pixels * scale)):
-                    continue
                 pixels = (y[i], x[i])
+                minimum = max(6, round(cfg.min_chain_pixels * scale))
+                if len(i) < minimum - (2 if prior is not None and sticky[pixels].any() else 0):
+                    continue
                 luminance = np.median(dl[pixels])
                 accent = (cfg.enable_specular_accent and np.median(dark_l[pixels]) >= .50 and
                           np.median(bright[pixels]) >= .80 and
                           np.median(dc[pixels]) < .30 * luminance and luminance >= .10)
+                salience = np.median(energy[pixels])
+                if not accent:
+                    margin = (energy[pixels] - cfg.lab_grad_weak) / (1.35 * cfg.lab_grad_strong - cfg.lab_grad_weak)
+                    salience = _path_salience(salience, margin, chain[i], minimum,
+                                              prior[pixels] if prior is not None else None)
+                elif prior is not None and prior[pixels].mean() < .20:
+                    salience *= .62
                 layer = "IS_SPECULAR_ACCENT" if accent else "IS_FLOW_APPEARANCE"
                 paths.append(_StrokePath(_fair_uv(chain[i]), z[i], np.column_stack((gx[pixels], gy[pixels])),
-                                         layer, np.median(energy[pixels])))
+                                         layer, salience))
     strokes = result.strokes = _stroke(view, geom, rgb, paths, p)
     if cfg.enable_bidirectional_snap and backbone_polylines and strokes:
         stats["snapped_endpoints_to_3d"] = fuse_image_space_endpoints_to_3d_backbone(
             strokes, backbone_polylines, view, geom, cfg)
+    if temporal_state is not None:
+        _track_strokes(temporal_state, strokes, view, lifted, backbone_eligible, p,
+                       raw_cliff, raw_fold, raw_energy, cfg)
+        _remember_frame(temporal_state, view, np.where(valid, lifted, 0.), raw_cliff, raw_fold, raw_energy, strokes)
     for st in strokes:
         stats[st.layer.lower() + "_count"] += 1
     stats["stroke_count"] = len(strokes)

@@ -837,7 +837,7 @@ def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewp
         n = len(st.uv)
         width = np.full(n, rule.width_px * viewport_scale)
         rgb = np.tile(rule.ink_rgb, (n, 1))
-        alpha = np.full(n, rule.opacity * (.70 + .30 * st.salience))
+        alpha = np.full(n, rule.opacity * (.25 + .75 * st.salience))
         if not glint:
             points = st.pts_3d
             if np.shape(points) != (n, 3) or not np.isfinite(points).all():
@@ -1044,7 +1044,13 @@ def evaluate_view_stroke_plan(
 
     pts_batch = np.concatenate(pts_batch_list, axis=0)
     nrm_batch = np.concatenate(nrm_batch_list, axis=0)
-    occ_batch, ndotv_batch = hr.compute_point_occlusion_and_ndotv(pts_batch, view, geom_buf, normals=nrm_batch)
+    margin = None
+    occlusion_args = {}
+    if isinstance(hr, SurfaceCoupledHorizonRenderer):
+        margin = np.full(len(pts_batch), -np.inf)
+        occlusion_args["depth_margin_p"] = margin
+    occ_batch, ndotv_batch = hr.compute_point_occlusion_and_ndotv(
+        pts_batch, view, geom_buf, normals=nrm_batch, **occlusion_args)
 
     promotion_weights = []
     for ch, rule, is_canonical, pts, tan, binrm, nrm, arc_s, ao, dark_rgb, blum, (s0_b, s1_b) in prepared_items:
@@ -1097,8 +1103,13 @@ def evaluate_view_stroke_plan(
             continue
 
         # 1D carrier-wise hysteresis visibility
+        vis_raw = in_frustum & ~is_occ_raw
+        depth_fade = 1.
+        if margin is not None and ch.cole_category != "EXTERIOR_SILHOUETTE":
+            depth_fade = 1. - _smoothstep(-1.4, 2.2, margin[s0_b:s1_b])
+            vis_raw |= in_frustum & (depth_fade > 0.)
         vis_hyst = compute_hysteresis_visibility(
-            raw_vis=in_frustum & (~is_occ_raw),
+            raw_vis=vis_raw,
             dz_p=dz_p,
             ndotv=ndotv,
             arc_s=arc_s,
@@ -1106,6 +1117,7 @@ def evaluate_view_stroke_plan(
             max_gap_p=style_spec.hysteresis_gap_p,
             is_closed_loop=ch.is_closed_loop,
         )
+        vis_hyst *= depth_fade
         if np.max(vis_hyst) <= 0.05:
             continue
 
@@ -1168,6 +1180,9 @@ def evaluate_view_stroke_plan(
 
         width = rule.width_px * level_geom_scale
         opacity = rule.opacity
+        if ch.role == "DYNAMIC_HORIZON":
+            full_salience = .95 if ch.cole_category == "EXTERIOR_SILHOUETTE" else .89
+            opacity *= min(1., ch.cole_salience / full_salience)
         halo = rule.halo_width_px
         w_sil = 0.0
         if view_g1_weights and ch.cole_category != "EXTERIOR_SILHOUETTE" and ch.role not in ("DYNAMIC_HORIZON", "DYNAMIC_SUGGESTIVE"):

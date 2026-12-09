@@ -15,10 +15,13 @@ from plyfile import PlyData, PlyElement
 from test_image_space_line_layer import line, scene
 from vec_spline3d_universal import npr_layered_renderer as renderer
 from vec_spline3d_universal.image_space_line_layer import (
-    ImageSpaceLineConfig, ImageSpaceStroke2D, extract_depth_coupled_image_space_lines,
+    ImageSpaceLineConfig, ImageSpaceStroke2D, TemporalImageSpaceState, _geom_response, _nms, extract_depth_coupled_image_space_lines,
     fuse_image_space_endpoints_to_3d_backbone, project_3d_backbone_polylines,
 )
-from vec_spline3d_universal.npr_stroke_physics import evaluate_view_stroke_plan, precompute_network_surface_cues
+from vec_spline3d_universal.horizon_decoupling import SurfaceCoupledHorizonRenderer
+from vec_spline3d_universal.npr_stroke_physics import (
+    assemble_stroke_chains, evaluate_view_stroke_plan, precompute_network_surface_cues,
+)
 from vec_spline3d_universal.npr_style_spec import get_npr_style_preset
 from vec_spline3d_universal.schema import COLE_GRADES, CurveNetwork3D
 
@@ -43,6 +46,265 @@ def write_surface(path):
 
 
 class HybridPipelineTests(unittest.TestCase):
+    def test_smooth_dome_inside_convex_hull_recovered_while_distant_table_rejected(self):
+        view, geom, _ = scene(80, 120)
+        view.w2c = view.c2w = np.eye(4)
+        view.cam_center = np.zeros(3)
+        p = .002
+        # Four vertical box edges leave the middle of the front face unsupported.
+        net = CurveNetwork3D("fixture")
+        for i in range(16):
+            curve = line(i, COLE_GRADES[0])
+            curve.pixel_scale = p
+            curve.control_points[:, 0] = (-1 if i % 2 else 1) * 63 * p
+            curve.control_points[:, 1] = [-.7, .7]
+            curve.control_points[:, 2] = 2. + (15 if i % 4 < 2 else 75) * p
+            net.curves[i] = curve
+        hr = SurfaceCoupledHorizonRenderer.__new__(SurfaceCoupledHorizonRenderer)
+        hr.bind_network(net)
+        dome = np.array([0., 0., 2.])
+        table = dome - [0., 0., 285 * p]
+        self.assertAlmostEqual(hr.core_net_tree.query(dome)[0] / p, 65., delta=1.)
+        eq = hr.core_hull_eq
+        self.assertAlmostEqual(np.max(eq[:, :3] @ dome + eq[:, 3]) / p, 15.)
+        np.testing.assert_equal(hr.is_in_foreground_core([dome, table]), [True, False])
+
+        for z, expected in ((dome[2], True), (table[2], False)):
+            geom.depth[:, :60], geom.depth[:, 60:] = z, z + .9
+            geom.depth_jump.fill(0.)
+            geom.depth_jump[:, 60] = .16  # response on the far side of the cliff
+            result = extract_depth_coupled_image_space_lines(view, geom, None, [], hr)
+            self.assertEqual(bool(result.strokes), expected)
+            for st in result.strokes:
+                np.testing.assert_allclose(st.depth, z)
+                self.assertGreater(np.ptp(st.uv[:, 1]), 50.)
+
+    def test_isotropic_normal_fold_rotation_invariance(self):
+        _, geom, _ = scene(96, 96)
+        geom.depth.fill(2.)
+        geom.depth_jump.fill(0.)
+        valid = np.ones_like(geom.depth, dtype=bool)
+        y, x = np.indices(valid.shape, dtype=np.float32)
+        peaks = []
+        for coordinate in (y - 48., (x + y - 96.) / np.sqrt(2.)):
+            theta = .65 * (1. + np.tanh(coordinate / 1.6))
+            geom.normal_world[:] = np.stack((np.sin(theta), np.zeros_like(theta), -np.cos(theta)), axis=-1)
+            _, raw_fold, _, _, fx, fy = _geom_response(geom, geom.depth, valid, valid, x, y)
+            fold = _nms(raw_fold, x, y, fx, fy)
+            center = fold[12:-12, 12:-12]
+            peaks.append(np.median(center[center > 15.]))
+        self.assertGreater(peaks[0], 30.)
+        self.assertAlmostEqual(peaks[0], peaks[1], delta=.15 * peaks[0])
+
+    def assert_strokes_equal(self, lhs, rhs):
+        self.assertEqual(len(lhs), len(rhs))
+        for a, b in zip(lhs, rhs):
+            for key in vars(a):
+                np.testing.assert_array_equal(getattr(a, key), getattr(b, key))
+
+    def test_temporal_stabilization_boosts_persistence_and_preserves_zero_leakage(self):
+        rng = np.random.default_rng(122)
+        frames = []
+        for shift, response in ((0, .023), (4, .018)):
+            view, geom, rgb = scene()
+            view.c2w = np.eye(4)
+            view.c2w[0, 3] = shift * 2. / view.fx
+            view.w2c = np.linalg.inv(view.c2w)
+            view.cam_center = view.c2w[:3, 3]
+            geom.depth[:] = 2. + rng.normal(0., .00005, geom.depth.shape)
+            geom.depth[:, 61-shift:] += .08
+            geom.depth_jump.fill(0.)
+            geom.depth_jump[:, 60-shift] = response
+            rgb[:] = .4 + rng.normal(0., .0002, rgb.shape)
+            rgb[:, 30-shift:] += .155 if shift == 0 else .132
+            frames.append((view, geom, rgb))
+
+        self.assertFalse(extract_depth_coupled_image_space_lines(*frames[1], []).strokes)
+        outputs = []
+        for poison in (False, True):
+            state = TemporalImageSpaceState()
+            sequence = []
+            for view, geom, rgb in frames:
+                if poison:
+                    view = replace(view, rgb=np.full_like(rgb, np.nan), edge_mask=np.ones_like(geom.depth),
+                                   edge_strength=None, edge_dt=None)
+                result = extract_depth_coupled_image_space_lines(view, geom, rgb, [], temporal_state=state)
+                self.assertFalse(hasattr(state.prev_view, "rgb"))
+                sequence.append(result.strokes)
+            first, second = sequence
+            layers = ["IS_DEPTH_GEOM", "IS_FLOW_APPEARANCE"]
+            self.assertEqual([s.layer for s in first], layers)
+            self.assertEqual([s.layer for s in second], layers)
+            for old, new in zip(first, second):
+                distances = cKDTree(old.pts_3d).query(new.pts_3d)[0]
+                self.assertGreater(np.mean(distances < 1.1 * 2. / view.fx), .95)
+            # The same weak evidence on a newly exposed sheet cannot borrow old seeds.
+            displaced = replace(geom, depth=geom.depth + .5)
+            self.assertFalse(extract_depth_coupled_image_space_lines(
+                view, displaced, rgb, [], temporal_state=state).strokes)
+            outputs.append(sequence)
+        for a, b in zip(*outputs):
+            self.assert_strokes_equal(a, b)
+
+    def test_half_pixel_warp_blends_dense_ridge_before_nms(self):
+        view, geom, _ = scene()
+        geom.depth.fill(2.)
+        geom.depth_jump.fill(0.)
+        y, x = np.indices(geom.depth.shape, dtype=np.float32)
+        direction, zero = np.ones_like(x), np.zeros_like(y)
+        state = TemporalImageSpaceState()
+        view.c2w = np.eye(4)
+        for shift in (0., .5):
+            view.c2w[0, 3] = shift * 2. / view.fx
+            view.w2c = np.linalg.inv(view.c2w)
+            view.cam_center = view.c2w[:3, 3]
+            ridge = np.exp(-.5 * ((x + shift - 55.) / 5.) ** 2)
+            with patch("vec_spline3d_universal.image_space_line_layer._geom_response",
+                       return_value=(ridge, zero, direction, zero, direction, zero)), patch(
+                           "vec_spline3d_universal.image_space_line_layer._nms", wraps=_nms) as nms:
+                result = extract_depth_coupled_image_space_lines(view, geom, None, [], temporal_state=state)
+            self.assertTrue(result.strokes)
+            np.testing.assert_array_equal(nms.call_args_list[0].args[0], state.prev_raw_cliff)
+            if shift == 0:
+                old_peak = _nms(ridge, x, y, direction, zero)
+        # A half-pixel warp of the thinned field would contribute only 0.5.
+        self.assertEqual(old_peak[30, 54:56].mean(), .5)
+        peak = _nms(state.prev_raw_cliff, x, y, direction, zero)[30].max()
+        self.assertGreater(peak, .99)
+
+    def test_weakly_supported_stroke_carries_exact_vertices_and_retires(self):
+        view, geom, _ = scene()
+        geom.depth.fill(2.)
+        geom.depth_jump.fill(0.)
+        state = TemporalImageSpaceState()
+        cfg = ImageSpaceLineConfig(temporal_blend=0.)
+        geom.depth_jump[5:-5, 55] = .05
+        for age in (1, 2, 3):
+            st, = extract_depth_coupled_image_space_lines(view, geom, None, [], config=cfg,
+                                                         temporal_state=state).strokes
+            self.assertEqual(state.prev_tracked[0][1:], (age, 0))
+            self.assertAlmostEqual(st.salience, (.48, .80, 1.)[age - 1])
+        geom.depth_jump[5:-5, 55] = .6 * cfg.depth_jump_weak
+        for missed in (1, 2, 3):
+            carried, = extract_depth_coupled_image_space_lines(view, geom, None, [], config=cfg,
+                                                               temporal_state=state).strokes
+            self.assertAlmostEqual(carried.salience, st.salience * .76 ** missed)
+            np.testing.assert_allclose(carried.pts_3d, st.pts_3d, atol=1e-12)
+            st = carried
+        self.assertFalse(state.prev_tracked)
+        self.assertFalse(extract_depth_coupled_image_space_lines(view, geom, None, [], config=cfg,
+                                                                temporal_state=state).strokes)
+
+    def test_horizon_border_guard_and_foreground_cliff_span(self):
+        view, geom, _ = scene(80, 120)
+        view.c2w = view.w2c = np.eye(4)
+        view.cam_center = np.zeros(3)
+        geom.depth.fill(3.2)
+        geom.depth_jump.fill(0.)
+        # Both the interior and the frustum edge have grazing surfel support.
+        x = np.arange(10, 111)
+        surfels = []
+        for y in (3, 35):
+            geom.depth_jump[y, x] = .16
+            geom.depth[y, x] = 2.
+            surfels.extend(np.column_stack(((x-view.cx)*2/view.fx, np.full(len(x), (y-view.cy)*2/view.fy),
+                                            np.full(len(x), 2.))))
+        # Two far-sheet pixels survive the 7x7 minimum in each eight-pixel gap.
+        for start in (28, 54, 80):
+            geom.depth[35, start:start + 8] = 3.2
+        hr = SurfaceCoupledHorizonRenderer.__new__(SurfaceCoupledHorizonRenderer)
+        hr.bind_network(CurveNetwork3D("fixture", {i: line(i, COLE_GRADES[0]) for i in range(16)}))
+        hr.p_med = 2. / view.fx
+        hr.surfel_tree = hr.core_net_tree = cKDTree(surfels)
+        hr.surfel_normals = np.tile([0., 1., 0.], (len(surfels), 1))
+        covered = np.zeros_like(geom.depth, bool)
+        covered[-10, 60] = True
+        _, curves = hr.extract_dynamic_horizon_gaussians(view, geom, covered)
+        curve, = curves
+        xyz = curve.evaluate(100)[1]
+        uv = xyz[:, :2] / xyz[:, 2:] * [view.fx, view.fy] + [view.cx, view.cy]
+        np.testing.assert_allclose(xyz[:, 2], 2., atol=1e-5)
+        np.testing.assert_allclose(uv[:, 1], 35., atol=.1)
+        self.assertGreater(np.ptp(uv[:, 0]), 98.)
+
+    def test_offset_foreground_ray_supports_cliff_beside_parallel_static_curve(self):
+        view, geom, _ = scene(80, 120)
+        view.c2w = view.w2c = np.eye(4)
+        view.cam_center = np.zeros(3)
+        geom.depth.fill(3.2)
+        geom.depth_jump.fill(0.)
+        x = np.arange(10, 111)
+        geom.depth[32, x] = 2.
+        geom.depth_jump[35, x] = .16
+        surfels = np.column_stack(((x - view.cx) * 2. / view.fx,
+                                   np.full(len(x), (32. - view.cy) * 2. / view.fy),
+                                   np.full(len(x), 2.)))
+        hr = SurfaceCoupledHorizonRenderer.__new__(SurfaceCoupledHorizonRenderer)
+        hr.bind_network(CurveNetwork3D("fixture", {i: line(i, COLE_GRADES[0]) for i in range(16)}))
+        hr.p_med = .005
+        hr.surfel_tree = hr.core_net_tree = cKDTree(surfels)
+        hr.surfel_normals = np.tile([0., 1., 0.], (len(x), 1))
+        covered = np.zeros_like(geom.depth, bool)
+        covered[45, x] = True
+        _, curves = hr.extract_dynamic_horizon_gaussians(view, geom, covered)
+        curve, = curves
+        xyz = curve.evaluate(100)[1]
+        np.testing.assert_allclose(xyz[:, 2], 2., atol=1e-5)
+        np.testing.assert_allclose(view.cy + view.fy * xyz[:, 1] / xyz[:, 2], 35., atol=.1)
+        self.assertGreater(np.ptp(view.fx * xyz[:, 0] / xyz[:, 2]), 98.)
+        # The real source ray still has to pass the original surfel distance gate.
+        hr.surfel_tree = cKDTree(surfels + [0., 0., .20])
+        _, unsupported = hr.extract_dynamic_horizon_gaussians(view, geom, covered)
+        self.assertFalse(unsupported)
+
+    def test_stateless_default_unchanged(self):
+        view, geom, rgb = scene()
+        args = (view, geom, rgb, [])
+        original = extract_depth_coupled_image_space_lines(*args)
+        extract_depth_coupled_image_space_lines(*args, temporal_state=TemporalImageSpaceState())
+        repeated = extract_depth_coupled_image_space_lines(*args, temporal_state=None)
+        self.assertTrue(original.strokes)
+        self.assert_strokes_equal(original.strokes, repeated.strokes)
+        np.testing.assert_array_equal(original.fg_core_mask, repeated.fg_core_mask)
+
+    def test_interior_ribbon_alpha_fades_across_depth_cutoff(self):
+        view, geom, _ = scene()
+        view.w2c = view.c2w = np.eye(4)
+        view.cam_center = np.zeros(3)
+        net = CurveNetwork3D("fixture", {0: line(0, COLE_GRADES[1])})
+        hr = SurfaceCoupledHorizonRenderer.__new__(SurfaceCoupledHorizonRenderer)
+        hr.bind_network(net)
+        chains = assemble_stroke_chains(net)
+        cues = precompute_network_surface_cues(net, chains)
+        style = get_npr_style_preset("ligne_claire_cel")
+        peak = []
+        for margin in (-1.5, -.5, .5, 1., 2.5):
+            geom.depth.fill(2. - (22. + margin) * hr.p_med)
+            plan = evaluate_view_stroke_plan(net, chains, cues, view, hr, geom, style)
+            ribbons = plan.ribbons_by_category["SHARP_CREASE"]
+            peak.append(max((np.max(r.alpha) for r in ribbons), default=0.))
+        self.assertTrue(np.all(np.diff(peak) < 0.), peak)
+        self.assertEqual(peak[-1], 0.)
+
+    def test_temporal_g1_weights_advance_once_per_frame_and_reset(self):
+        view, geom, _ = scene()
+        second = replace(view, view_name="next")
+        session = renderer.PersonalizedNPRSceneSession.__new__(renderer.PersonalizedNPRSceneSession)
+        session.net = CurveNetwork3D("fixture")
+        session.hr = session._temporal_state = None
+        with patch.object(renderer, "compute_view_dependent_g1_weights",
+                          side_effect=[{1: 1.}, {2: 1.}, {}, {2: 1.}]) as weights:
+            session.enable_temporal_stabilization()
+            self.assertEqual(session._view_weights(view, geom), {1: 1.})
+            for _ in range(2):
+                self.assertEqual(session._view_weights(second, geom), {1: .38, 2: .62})
+            self.assertEqual(weights.call_count, 2)
+            session.reset_temporal_state()
+            self.assertEqual(session._view_weights(second, geom), {})
+            session.enable_temporal_stabilization(False)
+            self.assertIsNone(session._temporal_state)
+            self.assertEqual(session._view_weights(second, geom), {2: 1.})
+
     def test_white_on_dark_stays_flow_appearance_not_specular(self):
         view, geom, rgb = scene()
         geom.depth.fill(2.)

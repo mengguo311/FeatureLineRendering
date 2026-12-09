@@ -24,7 +24,7 @@ import torch
 from .g1_boundary_optimizer import compute_view_dependent_g1_weights
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
 from .image_space_line_layer import (
-    ImageSpaceLineConfig, ImageSpaceLineLayerResult, drawable_backbone, extract_depth_coupled_image_space_lines,
+    ImageSpaceLineConfig, ImageSpaceLineLayerResult, TemporalImageSpaceState, drawable_backbone, extract_depth_coupled_image_space_lines,
     project_3d_backbone_polylines, prune_network_to_g1_g2_backbone,
 )
 from .multimodal_data import MultiModalView
@@ -618,6 +618,8 @@ class PersonalizedNPRSceneSession:
         hybrid_image_space: bool = False,
         image_space_config: ImageSpaceLineConfig | None = None,
     ) -> None:
+        self._temporal_state: TemporalImageSpaceState | None = None
+        self._weight_frame = None
         self.hybrid_image_space = hybrid_image_space
         self.image_space_config = image_space_config or ImageSpaceLineConfig()
         self.backbone_prune_stats = None
@@ -688,6 +690,31 @@ class PersonalizedNPRSceneSession:
         self._suggestive_cache: list[ParametricCurvePrimitive] | None = None
         self._dyn_cache_prims: list[ParametricCurvePrimitive] = []
 
+    def enable_temporal_stabilization(self, enabled: bool = True) -> None:
+        if enabled != (self._temporal_state is not None):
+            self._temporal_state = TemporalImageSpaceState() if enabled else None
+            self._weight_frame = self._is_cache_key = None
+
+    def reset_temporal_state(self) -> None:
+        if self._temporal_state is not None:
+            self._temporal_state = TemporalImageSpaceState()
+        self._weight_frame = self._is_cache_key = None
+
+    def _view_weights(self, view, geom):
+        state = self._temporal_state
+        if state is not None and self._weight_frame is not None:
+            if self._weight_frame[0] is view and self._weight_frame[1] is geom:
+                return state.prev_view_g1_weights
+        weights = compute_view_dependent_g1_weights(self.net, view, geom_b=geom, hr=self.hr)
+        if state is not None:
+            if self._weight_frame is not None:
+                prev = state.prev_view_g1_weights
+                weights = {cid: .62 * weight + .38 * prev.get(cid, 0.) for cid, weight in weights.items()}
+                weights.update({cid: .38 * w for cid, w in prev.items() if cid not in weights and .38 * w > .02})
+            state.prev_view_g1_weights = weights
+            self._weight_frame = (view, geom)
+        return weights
+
     def _get_dynamic_horizon_prims(
         self, view: MultiModalView, geom_buf: RaDeGeometryBuffer
     ) -> list[ParametricCurvePrimitive]:
@@ -728,7 +755,8 @@ class PersonalizedNPRSceneSession:
         else:
             lines, horizons = self._is_backbone_lines, self._is_horizons
         result = extract_depth_coupled_image_space_lines(
-            view, geom_buf, sh_rgb_buf, lines, self.hr, config=self.image_space_config)
+            view, geom_buf, sh_rgb_buf, lines, self.hr, config=self.image_space_config,
+            temporal_state=self._temporal_state)
         self._is_backbone_lines, self._is_horizons = lines, horizons
         self._is_cache_key, self._is_cache_result = (geom_buf, view, sh_rgb_buf), result
         return result
@@ -800,7 +828,7 @@ class PersonalizedNPRSceneSession:
             device=self.device,
             cached_dyn_prims=dyn_prims,
             image_space_strokes=is_result.strokes if is_result is not None else None,
-            view_g1_weights=compute_view_dependent_g1_weights(self.net, view, geom_b=geom_buf, hr=self.hr),
+            view_g1_weights=self._view_weights(view, geom_buf),
         )
         img_f32 = render_personalized_npr_from_plan(
             underpaint_f32=underpaint,

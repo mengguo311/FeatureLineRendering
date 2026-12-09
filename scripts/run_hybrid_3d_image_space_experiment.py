@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 from PIL import Image
+from scipy.spatial import cKDTree
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -117,27 +118,75 @@ def _primary_plates(sc, out_dir, art_dir, crop, cam, geom, sh_rgb, res, sess, re
     return figures, svg_info
 
 
+def _point_persistence(a, b, radius):
+    """Symmetric fraction of 3D samples with a same-layer neighbor in the adjacent frame."""
+    if not len(a) or not len(b):
+        return float(not len(a) and not len(b))
+    matched = sum(np.count_nonzero(cKDTree(dst).query(src)[0] <= radius)
+                  for src, dst in ((a, b), (b, a)))
+    return matched / (len(a) + len(b))
+
+
 def _turntable(sc, art_dir, sess, camera, train_views):
-    views = _build_orbital_turntable_views(camera, train_views, sess.net, num_frames=20, orbit_sweep_deg=44.)
+    views = _build_orbital_turntable_views(camera, train_views, sess.net, num_frames=36, orbit_sweep_deg=36.)
     spec = get_npr_style_preset("arch_pen_wash")
-    frames = []
-    for pose in views:
-        geom, sh_rgb = sess.prepare_view_buffers(pose, bg_val=.97)
-        image, _ = sess.render_view(pose, spec, geom_buf=geom, sh_rgb_buf=sh_rgb, supersample=2)
-        frames.append(Image.fromarray(_crop_and_resize_u8(_u8(image), None, 520, 520)))
+    frames, points, chains = [], [], []
+    static_ids = {chain.chain_id for chain in sess.chains}
+    layers = ("IS_DEPTH_GEOM", "IS_FLOW_APPEARANCE")
+    sess.enable_temporal_stabilization(True)
+    try:
+        for pose in views:
+            geom, sh_rgb = sess.prepare_view_buffers(pose, bg_val=.97)
+            image, plan = sess.render_view(pose, spec, geom_buf=geom, sh_rgb_buf=sh_rgb, supersample=2)
+            strokes = sess.get_image_space_layer(pose, geom, sh_rgb).strokes
+            frame_points = {}
+            for layer in layers:
+                parts = [st.pts_3d for st in strokes if st.layer == layer]
+                frame_points[layer] = np.concatenate(parts) if parts else np.empty((0, 3))
+            points.append(frame_points)
+            chains.append({r.chain_id for ribbons in plan.ribbons_by_category.values() for r in ribbons
+                           if r.chain_id in static_ids and not r.role.startswith("IMAGE_SPACE_")})
+            frames.append(Image.fromarray(_crop_and_resize_u8(_u8(image), None, 520, 520)))
+    finally:
+        sess.enable_temporal_stabilization(False)
+
+    mosaic = Image.new("RGB", (1040, 1040))
+    for i, index in enumerate((0, 9, 18, 27)):
+        mosaic.paste(frames[index], (520 * (i % 2), 520 * (i // 2)))
+    palette = mosaic.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
+    frames = [frame.quantize(palette=palette, dither=Image.Dither.NONE) for frame in frames]
     dest = resolve_safe_path(art_dir / f"hybrid_turntable_{sc}.gif")
     with _atomic_output(dest) as tmp:
-        frames[0].save(tmp, format="GIF", save_all=True, append_images=frames[1:], loop=0, duration=95)
-    return str(dest)
+        frames[0].save(tmp, format="GIF", save_all=True, append_images=frames[1:], loop=0,
+                       # GIF stores centiseconds. Alternate delays to average 65 ms.
+                       duration=[60, 70] * (len(frames) // 2), palette=palette.getpalette(), optimize=False)
+
+    # Include the last-to-first transition of the encoded loop.
+    metrics = defaultdict(list)
+    previous = np.asarray(frames[-1].convert("RGB"), dtype=np.int16)
+    for i, frame in enumerate(frames):
+        current = np.asarray(frame.convert("RGB"), dtype=np.int16)
+        metrics["mean_frame_rgb_diff"].append(np.abs(current - previous).mean() / 255.)
+        previous = current
+        union = chains[i] | chains[i-1]
+        metrics["mean_3d_chain_jaccard"].append(len(chains[i] & chains[i-1]) / len(union) if union else 1.)
+        for layer, key in zip(layers, ("mean_is_geom_3d_persistence", "mean_is_flow_3d_persistence")):
+            metrics[key].append(_point_persistence(points[i][layer], points[i-1][layer], 2.5 * sess.hr.p_med))
+    return str(dest), {key: float(np.mean(values)) for key, values in metrics.items()}
 
 
-def _run_scene(sc, device, art_dir, turntable):
+def _run_scene(sc, device, art_dir, turntable, turntable_only=False):
     bundle, _, crop = _load_scene_and_base_network(sc, device)
     if not bundle.eval_views:
         raise ValueError(f"{sc} has no held-out views")
     net = CurveNetwork3D.load_package(OUTPUTS / f"cole_2008_graded_{sc}" / "graded_network")
     sess = PersonalizedNPRSceneSession(net, bundle.surface_ply_path, bundle.train_views, device,
                                        hybrid_image_space=True)
+    if turntable_only:
+        path, stability = _turntable(sc, art_dir, sess, _render_camera(bundle.eval_views[0]), bundle.train_views)
+        _atomic_merge_summary_json(art_dir / "turntable_stability.json", sc,
+                                   {"turntable": path, "turntable_stability": stability})
+        return
     out_dir = resolve_safe_path(OUTPUTS / f"hybrid_3d_is_{sc}")
     out_dir.mkdir(parents=True, exist_ok=True)
     scores = defaultdict(list)
@@ -168,8 +217,8 @@ def _run_scene(sc, device, art_dir, turntable):
         archived = json.loads(baseline.read_text(encoding="utf-8"))["scenes"].get(sc, {})
         record["full_3d_baseline"] = archived.get("grade_ladder_held_eval", {}).get(COLE_GRADES[-1])
     if turntable:
-        record["figures"]["turntable"] = _turntable(sc, art_dir, sess, _render_camera(bundle.eval_views[0]),
-                                                     bundle.train_views)
+        record["figures"]["turntable"], record["turntable_stability"] = _turntable(
+            sc, art_dir, sess, _render_camera(bundle.eval_views[0]), bundle.train_views)
     _atomic_merge_summary_json(OUTPUTS / "HYBRID_3D_IMAGE_SPACE_SUMMARY.json", sc, record)
 
 
@@ -179,7 +228,10 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--artifact-dir", type=Path, default=ARTIFACT_DIR)
     parser.add_argument("--turntable-scenes", nargs="*", choices=SCENES, default=[])
+    parser.add_argument("--turntable-only", action="store_true", help="Skip held-out scores and reference plates")
     args = parser.parse_args()
+    if args.turntable_only and set(args.scenes) - set(args.turntable_scenes):
+        parser.error("--turntable-only requires all selected scenes in --turntable-scenes")
     device = torch.device(args.device)
     if device.type == "cuda":
         torch.cuda.set_device(device)
@@ -187,7 +239,7 @@ def main():
     art_dir.mkdir(parents=True, exist_ok=True)
     for sc in args.scenes:
         print(f"Running {sc} on {device}", flush=True)
-        _run_scene(sc, device, art_dir, sc in args.turntable_scenes)
+        _run_scene(sc, device, art_dir, sc in args.turntable_scenes, args.turntable_only)
         print(f"Saved {sc} results", flush=True)
 
 

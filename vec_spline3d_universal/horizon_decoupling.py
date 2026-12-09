@@ -11,8 +11,8 @@ import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
-from scipy.ndimage import distance_transform_edt, label, maximum_filter, median_filter, minimum_filter
-from scipy.spatial import cKDTree
+from scipy.ndimage import distance_transform_edt, label, maximum_filter, median_filter, minimum_filter, percentile_filter
+from scipy.spatial import ConvexHull, QhullError, cKDTree
 from skimage.morphology import skeletonize
 
 from .cole_line_taxonomy import _validate_training_only_views
@@ -252,6 +252,32 @@ class SurfaceCoupledHorizonRenderer:
         _, core_pts, _ = identify_foreground_object_core(net, self.p_med)
         self.core_net_tree = cKDTree(core_pts) if len(core_pts) else None
 
+        self.core_hull_eq: np.ndarray | None = None
+        if len(core_pts) >= 8:
+            try:
+                self.core_hull_eq = ConvexHull(core_pts).equations
+            except QhullError:
+                pass  # Coplanar support still defines a valid nearest-curve core.
+
+    def is_in_foreground_core(
+        self, pts_3d: np.ndarray, *, max_dist_p: float = 38.0, hull_margin_p: float = 42.0
+    ) -> np.ndarray:
+        if self.core_net_tree is None:
+            return np.zeros(len(pts_3d), dtype=bool)
+        pts_3d = np.asarray(pts_3d, dtype=np.float64)
+        inside = self.core_net_tree.query(pts_3d, workers=-1)[0] <= max_dist_p * self.p_med
+        eq = self.core_hull_eq
+        if len(self.net.curves) >= 16 and eq is not None:
+            # Bound the point-by-facet temporary for full-resolution frames.
+            remaining = np.flatnonzero(~inside)
+            chunk = max(1, 524288 // len(eq))
+            for start in range(0, len(remaining), chunk):
+                idx = remaining[start:start + chunk]
+                distances = np.einsum("ij,kj->ik", pts_3d[idx], eq[:, :3])
+                distances += eq[:, 3]
+                inside[idx] = distances.max(axis=1) <= hull_margin_p * self.p_med
+        return inside
+
     @property
     def net_tree(self) -> cKDTree | None:
         return self.core_net_tree
@@ -259,6 +285,7 @@ class SurfaceCoupledHorizonRenderer:
     @net_tree.setter
     def net_tree(self, tree: cKDTree | None) -> None:
         self.core_net_tree = tree
+        self.core_hull_eq = None
 
     @torch.no_grad()
     def render_geometry_buffer(self, view: MultiModalView) -> RaDeGeometryBuffer:
@@ -279,6 +306,7 @@ class SurfaceCoupledHorizonRenderer:
         view: MultiModalView,
         geom: RaDeGeometryBuffer,
         normals: np.ndarray | None = None,
+        *, depth_margin_p: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return `(is_occluded, ndotv)` for 3D points `means` using RaDe-GS median depth & two-tier culling."""
         n_pts = len(means)
@@ -319,15 +347,16 @@ class SurfaceCoupledHorizonRenderer:
             dz_center_p = (zz - depth_map[vv, uu]) / p
             fg_here = (alpha_map[vv, uu] > 0.58) & (depth_map[vv, uu] > 0.18)
             nv_f = ndotv[idx_f]
-            # 1) Standard smooth solid-matter occlusion (allowing 1/cos(theta) ray depth on front-facing grazing grooves)
-            occ_smooth = smooth_solid[vv, uu] & (
-                (dz_p > 22.0) | ((dz_p > 12.5) & (nv_f <= 0.06)) | ((dz_p > 6.5) & (nv_f < -0.14))
-            )
-            # 2) Thin foreground occluders (e.g. wooden stems far in front of back pot rim: >24p behind opaque pixel)
-            occ_thin_fg = fg_here & (alpha_map[vv, uu] > 0.78) & (dz_center_p > 24.0)
-            # 3) Back-facing surface curves: never self-occlude grazing rims (`nv_f >= -0.22`) or points touching silhouette fringe
-            occ_backface = (nv_f < -0.22) & ((fg_here & (dz_p > 5.5)) | (max_a_5[vv, uu] < 0.35))
-            is_occ[idx_f[occ_smooth | occ_thin_fg | occ_backface]] = True
+            # Signed distance (in pixel scales) past the first applicable depth cutoff.
+            smooth_limit = np.where(nv_f < -.14, 6.5, np.where(nv_f <= .06, 12.5, 22.))
+            margin = np.where(smooth_solid[vv, uu], dz_p - smooth_limit, -np.inf)
+            margin = np.maximum(margin, np.where(fg_here & (alpha_map[vv, uu] > .78),
+                                                 dz_center_p - 24., -np.inf))
+            margin = np.maximum(margin, np.where((nv_f < -.22) & fg_here, dz_p - 5.5, -np.inf))
+            margin = np.where((nv_f < -.22) & (max_a_5[vv, uu] < .35), np.inf, margin)
+            is_occ[idx_f] = margin > 0
+            if depth_margin_p is not None:
+                depth_margin_p[idx_f] = margin
         return is_occ, ndotv
 
     @staticmethod
@@ -458,15 +487,15 @@ class SurfaceCoupledHorizonRenderer:
         base_mask &= self.compute_pure_geometry_boundary_dt(geom, empty_distance=np.inf) > 5.
         if np.any(static_covered_mask):
             base_mask &= distance_transform_edt(~np.asarray(static_covered_mask, dtype=bool)) > 4.5
-        weak = base_mask & (dw2 >= .0026)
-        strong = base_mask & (dw2 >= .0052)
+        weak_dw2, strong_dw2 = .0026, .0052
+        weak = base_mask & (dw2 >= weak_dw2)
+        strong = base_mask & (dw2 >= strong_dw2)
         if not np.any(strong):
             return []
         components, count = label(weak, structure=np.ones((3, 3), dtype=int))
         strong_counts = np.bincount(components[strong], minlength=count + 1)
         mask = strong_counts[components] >= 2
         p = self.p_med
-        max_dist = (95. if len(self.net.curves) < 16 else 22.) * p
         curves = []
         for chain in trace_2d_skeleton_chains(skeletonize(mask), min_pixels=16):
             points = offsets[chain[:, 1], chain[:, 0]].astype(np.float64) + view.cam_center
@@ -475,7 +504,10 @@ class SurfaceCoupledHorizonRenderer:
                 pts = points[indices]
                 if len(pts) < 16 or np.linalg.norm(np.diff(pts, axis=0), axis=1).sum() < 9.0*p:
                     continue
-                if np.median(self.core_net_tree.query(pts)[0]) > max_dist:
+                if len(self.net.curves) < 16:
+                    if np.median(self.core_net_tree.query(pts)[0]) > 95. * p:
+                        continue
+                elif self.is_in_foreground_core(pts, max_dist_p=22., hull_margin_p=26.).mean() < .65:
                     continue
                 pixels = chain[indices]
                 local_normals = normals[pixels[:, 1], pixels[:, 0]]
@@ -484,13 +516,16 @@ class SurfaceCoupledHorizonRenderer:
                     cole_grade="G3_SCULPTURAL_SUGGESTIVE", cole_category="RIDGE_VALLEY_SUGGESTIVE",
                     cole_salience=.64, view_mode="HORIZON_CONTOUR",
                 )
-                curves.append(fit_parsimonious_macro_primitive(
+                curve = fit_parsimonious_macro_primitive(
                     pts=_bilateral_corner_preserving_fairing(pts, p, 1.6),
                     curve_id=1900000 + len(curves), p_loc=p, width_px=self.cal.sigma_perp_px,
                     opacity=self.cal.single_stroke_opacity, role="DYNAMIC_SUGGESTIVE",
                     supporting_views=[view.view_name], template_ribbon=ribbon, spec=LEVEL_SPECS[2],
                     surfel_tree=cKDTree(pts), surfel_normals=local_normals, pin_start=True, pin_end=True,
-                ))
+                )
+                response = np.percentile(dw2[pixels[:, 1], pixels[:, 0]], 75)
+                curve.confidence = float(np.clip((response - weak_dw2) / (1.35 * strong_dw2 - weak_dw2), 0., 1.))
+                curves.append(curve)
         return curves
 
     def extract_dynamic_horizon_gaussians(
@@ -544,6 +579,7 @@ class SurfaceCoupledHorizonRenderer:
 
         # 1) Topology-guaranteed branch-free Jordan outer & macro-hole contours (`alpha >= 0.50`)
         h_im, w_im = alpha_map.shape
+        guard_border = has_stat and min(h_im, w_im) >= 64 and len(self.net.curves) >= 16
         fg_u8 = (alpha_map >= 0.50).astype(np.uint8) * 255
         contours, hierarchy = cv2.findContours(fg_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
         min_hole_area = max(180.0, 0.00038 * float(h_im * w_im))
@@ -565,11 +601,25 @@ class SurfaceCoupledHorizonRenderer:
                     if area < min_hole_area or perim < min_hole_perim:
                         continue
                 pts_loop = cnt[:, 0, :].astype(np.int32)
+                if guard_border:
+                    x, y = pts_loop.T
+                    interior = (x >= 5) & (x < w_im - 5) & (y >= 5) & (y < h_im - 5)
+                    if not interior.all():
+                        # Cut the closed loop at a border pixel before bridging static crossings.
+                        offset = -int(np.flatnonzero(~interior)[0])
+                        loop = np.roll(pts_loop, offset, axis=0)
+                        idx = np.flatnonzero(np.roll(interior, offset))
+                        for run in np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1):
+                            if len(run) >= 20:
+                                raw_candidate_chains.append((loop[run], False))
+                        continue
                 raw_candidate_chains.append((pts_loop, True))
 
         # 2) Crisp unblurred RaDe-GS median depth step discontinuities for smooth foreground-to-table / self-occlusion horizons
         jump_thresh = 0.036 if has_stat else 0.048
         jump_band = (alpha_map > 0.85) & (minimum_filter(alpha_map, size=3) > 0.80) & (geom.depth_jump > jump_thresh)
+        if guard_border:
+            jump_band[:5, :] = jump_band[-5:, :] = jump_band[:, :5] = jump_band[:, -5:] = False
         if np.any(jump_band):
             for j_ch in trace_2d_skeleton_chains(skeletonize(jump_band), min_pixels=7):
                 if len(j_ch) >= (18 if has_stat else 14) or float(np.median(geom.depth_jump[j_ch[:, 1], j_ch[:, 0]])) >= 0.075:
@@ -588,8 +638,14 @@ class SurfaceCoupledHorizonRenderer:
             ys_c = np.clip(f_ch[:, 1], 0, h_im - 1)
             d_px = stat_dt[ys_c, xs_c]
             uncov = d_px > uncov_px_thresh
+            if guard_border:
+                uncov &= (xs_c >= 5) & (xs_c < w_im - 5) & (ys_c >= 5) & (ys_c < h_im - 5)
+            # Strong open depth cliffs localize the physical silhouette. A parallel
+            # interior curve can cover it only within the direct coverage radius.
+            strong_cliff = not is_loop_ch and np.median(geom.depth_jump[ys_c, xs_c]) >= .075
             if (
                 has_stat
+                and not strong_cliff
                 and stat_idx is not None
                 and stat_tx is not None
                 and stat_ty is not None
@@ -647,11 +703,11 @@ class SurfaceCoupledHorizonRenderer:
         if not chains_2d:
             return empty_gs, []
 
-        # RaDe-GS middepth is unblurred for alpha >= 0.55; tight 5x5 foreground lookup with 7x7 outer fringe fallback
         fg_src = np.where((alpha_map > 0.58) & (depth_map > 0.15), depth_map, 1e6).astype(np.float32)
-        fg_z_5 = minimum_filter(fg_src, size=5)
-        fg_z_7 = minimum_filter(fg_src, size=7)
-        fg_z = np.where(fg_z_5 < 9e5, fg_z_5, fg_z_7)
+        fg_z = minimum_filter(fg_src, size=7)
+        fringe = fg_z >= 9e5
+        if fringe.any():
+            fg_z[fringe] = minimum_filter(fg_src, size=9)[fringe]
 
         R_c2w = view.c2w[:3, :3]
         p = self.p_med
@@ -671,6 +727,8 @@ class SurfaceCoupledHorizonRenderer:
             if int(ok_z.sum()) < 6:
                 continue
             uv_f, zs, is_ext_px, is_void_px = uv_f[ok_z], zs[ok_z], is_ext_px[ok_z], is_void_px[ok_z]
+            if len(zs) >= 9 and (not is_closed_2d or is_ext_px.mean() >= .40):
+                zs = percentile_filter(zs, percentile=20, size=9)
             if len(zs) >= 5:
                 zs = median_filter(zs, size=min(5, len(zs))).astype(np.float64)
                 k_blur = min(15, len(zs) if len(zs) % 2 == 1 else len(zs) - 1)
@@ -689,19 +747,44 @@ class SurfaceCoupledHorizonRenderer:
             ext_runs = np.split(is_ext_px, splits) if len(splits) > 0 else [is_ext_px]
             void_runs = np.split(is_void_px, splits) if len(splits) > 0 else [is_void_px]
 
-            for sub_pts, sub_ext, sub_void in zip(sub_runs, ext_runs, void_runs):
+            uv_runs = np.split(uv_f, splits)
+            for sub_pts, sub_ext, sub_void, sub_uv in zip(sub_runs, ext_runs, void_runs, uv_runs):
                 if len(sub_pts) < 5:
                     continue
                 arc_l = float(np.linalg.norm(np.diff(sub_pts, axis=0), axis=1).sum())
                 if arc_l < (8.5 * p if has_stat else 3.4 * p):
                     continue
-                d_net, _ = self.core_net_tree.query(sub_pts, k=1)
-                if float(np.median(d_net)) > (95.0 if len(self.net.curves) < 16 else 38.0) * p:
+                if len(self.net.curves) < 16:
+                    if np.median(self.core_net_tree.query(sub_pts)[0]) > 95. * p:
+                        continue
+                elif self.is_in_foreground_core(sub_pts).mean() < .65:
                     continue
                 d_sf, idx_sf = self.surfel_tree.query(sub_pts, k=1)
                 void_frac = float(np.mean(sub_void))
-                if float(np.median(d_sf)) > (9.5 * p if void_frac >= 0.60 else 5.2 * p):
-                    continue
+                support_radius = (9.5 if void_frac >= .60 else 5.2) * p
+                if np.median(d_sf) > support_radius:
+                    if sub_ext.mean() < .40:
+                        continue
+                    # A minimum-filter depth belongs to a neighboring foreground ray.
+                    # Check surfel support there while retaining the traced contour UV.
+                    y0, x0 = np.rint(sub_uv[:, ::-1]).astype(int).T
+                    oy, ox = np.indices((7, 7)).reshape(2, -1) - 3
+                    x = np.clip(x0[:, None] + ox, 0, w_im - 1)
+                    y = np.clip(y0[:, None] + oy, 0, h_im - 1)
+                    window = fg_src[y, x]
+                    src = np.argmin(window, axis=1)
+                    row = np.arange(len(src))
+                    z_src = window[row, src]
+                    ray = np.column_stack(((x[row, src] - view.cx) / view.fx,
+                                           (y[row, src] - view.cy) / view.fy, np.ones(len(src))))
+                    src_pts = view.cam_center + z_src[:, None] * (ray @ R_c2w.T)
+                    src_dist, src_idx = self.surfel_tree.query(src_pts)
+                    z_chain = (sub_pts - view.cam_center) @ R_c2w[:, 2]
+                    supported = (src_dist < d_sf) & (np.abs(z_src - z_chain) <= support_radius)
+                    d_sf = np.where(supported, src_dist, d_sf)
+                    idx_sf = np.where(supported, src_idx, idx_sf)
+                    if np.median(d_sf) > support_radius:
+                        continue
                 n_sf = self.surfel_normals[idx_sf]
                 v_ray = view.cam_center[None, :] - sub_pts
                 v_ray /= np.maximum(np.linalg.norm(v_ray, axis=1, keepdims=True), 1e-9)
@@ -717,12 +800,13 @@ class SurfaceCoupledHorizonRenderer:
                 p_loc = float(
                     np.median(np.linalg.norm(sub_pts - view.cam_center[None, :], axis=1)) / math.sqrt(view.fx * view.fy)
                 )
+                fade = np.clip((arc_l / p - 6.) / 14., .35, 1.) if has_stat else 1.
                 rib_dyn = RibbonGeometry(
                     edge_class="SILHOUETTE_CONTOUR",
                     control_normals=np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float64), (2, 1)),
                     cole_category=dyn_cat,
                     cole_grade="G1_PRIMARY_CONTOUR",
-                    cole_salience=0.95 if dyn_cat == "EXTERIOR_SILHOUETTE" else 0.89,
+                    cole_salience=fade * (.95 if dyn_cat == "EXTERIOR_SILHOUETTE" else .89),
                 )
                 faired = _bilateral_corner_preserving_fairing(sub_pts, p_scale=p_loc, sigma_p=2.0)
                 if is_closed_2d and len(splits) == 0:
