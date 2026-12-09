@@ -876,7 +876,7 @@ def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewp
         plan.image_space_ribbon_count += 1
 
 
-def _indicate_secondary_ribbons(plan, image_space_strokes):
+def _indicate_secondary_ribbons(plan, image_space_strokes, fading_ids):
     g1 = {"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"}
     total = sum(map(len, plan.ribbons_by_category.values())) + len(plan.glint_ribbons)
     dense = total >= 350
@@ -891,6 +891,8 @@ def _indicate_secondary_ribbons(plan, image_space_strokes):
             crease = category == "SHARP_CREASE"
             if dense and (category in g1 or (crease and length >= 20.)):
                 primary.append(np.rint(ribbon.uv).astype(np.int32))
+            if ribbon.chain_id in fading_ids and not ribbon.role.startswith("IMAGE_SPACE_"):
+                continue
             if ribbon.role.startswith("CANONICAL_") or ribbon.role == "CLOSED_CIRCLE_ARC" or ribbon.view_silhouette:
                 continue
             if crease and length < 18.:
@@ -898,7 +900,7 @@ def _indicate_secondary_ribbons(plan, image_space_strokes):
                 ribbon.width_px *= .68 + .32 * t
                 ribbon.alpha *= .46 + .54 * t
             weak_is = (ribbon.layer_tag in {"IS_DEPTH_GEOM", "IS_FLOW_APPEARANCE"}
-                       and salience[ribbon.chain_id] < .65)
+                       and salience.get(ribbon.chain_id, 1.0) < .65)
             if dense and length < 15. and (crease or weak_is):
                 secondary.append(ribbon)
     if not primary or not secondary:
@@ -928,6 +930,7 @@ def evaluate_view_stroke_plan(
     cached_dyn_prims: list[ParametricCurvePrimitive] | None = None,
     view_g1_weights: dict[int, float] | None = None,
     image_space_strokes: list[ImageSpaceStroke2D] | None = None,
+    temporal_state: Any | None = None,
 ) -> ViewStrokePlan:
     """Evaluate 8-D view-coupled physical stroke attributes, occlusion halos, stipples,
     specular glints, and optional X-ray canonical dashed overlays for `view`.
@@ -1080,7 +1083,14 @@ def evaluate_view_stroke_plan(
         )
         b_off += m_len
 
+    has_prev = bool(getattr(temporal_state, "prev_3d_initialized", False))
+    prev_alpha_map = getattr(temporal_state, "prev_3d_alpha", {})
+    next_alpha_map: dict[int, float] = {}
+    fading_ids = set()
     if not prepared_items:
+        if temporal_state is not None:
+            temporal_state.prev_3d_alpha = next_alpha_map
+            temporal_state.prev_3d_initialized = True
         return plan
 
     pts_batch = np.concatenate(pts_batch_list, axis=0)
@@ -1159,7 +1169,11 @@ def evaluate_view_stroke_plan(
             is_closed_loop=ch.is_closed_loop,
         )
         vis_hyst *= depth_fade
-        if np.max(vis_hyst) <= 0.05:
+        static_temporal = temporal_state is not None and ch.role not in ("DYNAMIC_HORIZON", "DYNAMIC_SUGGESTIVE")
+        prev_op = prev_alpha_map.get(ch.chain_id, 0.)
+        can_fade = static_temporal and has_prev and prev_op >= .06
+        disappeared = np.max(vis_hyst) <= .05
+        if disappeared and not can_fade:
             continue
 
         # Continuous grazing envelope G_k(N . v)
@@ -1344,6 +1358,20 @@ def evaluate_view_stroke_plan(
             target_list = plan.ribbons_by_category[ch.cole_category]
             layer_tag = ch.cole_category
 
+        fade_op = None
+        # A surviving isolated vertex cannot emit a ribbon either.
+        if can_fade and (disappeared or not np.any(active_mask[:-1] & active_mask[1:])):
+            fade_op = max(0., prev_op - .20)
+            if fade_op < .04 or in_frustum.sum() < 2:
+                continue
+            active_mask = in_frustum
+            if margin is not None:
+                local_margin = margin[s0_b:s1_b]
+                near_mask = in_frustum & (local_margin <= 12.)
+                if np.percentile(local_margin[in_frustum], 25) <= 10. and np.any(near_mask[:-1] & near_mask[1:]):
+                    active_mask = near_mask
+                elif prev_op < .26:
+                    continue
         idx_vis = np.flatnonzero(active_mask)
         if len(idx_vis) < 2:
             continue
@@ -1354,6 +1382,10 @@ def evaluate_view_stroke_plan(
 
         if w_sil > 0.01 and any(len(run) >= 2 for run in runs):
             promotion_weights.append(w_sil)
+        ribbon_alpha = alpha_s * ch.ink_weight
+        if fade_op is not None:
+            ribbon_alpha = np.full(len(pts), fade_op)
+            fading_ids.add(ch.chain_id)
         for run in runs:
             if len(run) < 2:
                 continue
@@ -1373,7 +1405,7 @@ def evaluate_view_stroke_plan(
                 uv=uv_shifted[run],
                 width_px=w_run,
                 rgb=col_rgb[run],
-                alpha=alpha_s[run] * ch.ink_weight,
+                alpha=ribbon_alpha[run],
                 depth=zc[run],
                 halo_width_px=halo * viewport_scale * ch.ink_weight,
                 is_closed=full_closed,
@@ -1383,7 +1415,27 @@ def evaluate_view_stroke_plan(
             if halo > 0.0 and (w_sil > 0.01 or layer_tag in {"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"}):
                 plan.halo_ribbons.append(rib)
 
-    _indicate_secondary_ribbons(plan, image_space_strokes)
+    _indicate_secondary_ribbons(plan, image_space_strokes, fading_ids)
+    if temporal_state is not None:
+        by_chain = {}
+        for ribbons in plan.ribbons_by_category.values():
+            for ribbon in ribbons:
+                if ribbon.role.startswith("IMAGE_SPACE_") or ribbon.role in ("DYNAMIC_HORIZON", "DYNAMIC_SUGGESTIVE"):
+                    continue
+                by_chain.setdefault(ribbon.chain_id, []).append(ribbon)
+        for cid, ribs in by_chain.items():
+            curr_op = float(np.mean(np.concatenate([r.alpha for r in ribs])))
+            if has_prev and cid not in fading_ids:
+                prev_op = float(prev_alpha_map.get(cid, 0.))
+                ema_op = .35 * curr_op + .65 * prev_op
+                target_op = float(np.clip(ema_op, max(0., prev_op - .20), min(1., prev_op + .20)))
+                gain = target_op / max(curr_op, 1e-6)
+                for ribbon in ribs:
+                    ribbon.alpha = np.clip(ribbon.alpha * gain, 0., 1.)
+                curr_op = float(np.mean(np.concatenate([r.alpha for r in ribs])))
+            next_alpha_map[cid] = curr_op
+        temporal_state.prev_3d_alpha = next_alpha_map
+        temporal_state.prev_3d_initialized = True
     plan.view_promoted_chain_count = sum(w >= 0.50 for w in promotion_weights)
     plan.mean_view_promotion_weight = float(np.mean(promotion_weights)) if promotion_weights else 0.0
     return plan

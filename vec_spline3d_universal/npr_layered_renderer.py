@@ -12,7 +12,8 @@ from __future__ import annotations
 import math
 import os
 import xml.etree.ElementTree as ET
-from copy import copy
+from copy import copy, deepcopy
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -20,12 +21,14 @@ from typing import Any
 import cv2
 import numpy as np
 import torch
+from scipy.ndimage import maximum_filter
+from scipy.spatial import cKDTree
 
 from .g1_boundary_optimizer import compute_view_dependent_g1_weights
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
 from .image_space_line_layer import (
     ImageSpaceLineConfig, ImageSpaceLineLayerResult, TemporalImageSpaceState, drawable_backbone, extract_depth_coupled_image_space_lines,
-    project_3d_backbone_polylines, prune_network_to_g1_g2_backbone,
+    _project, _runs, project_3d_backbone_polylines, prune_network_to_g1_g2_backbone,
 )
 from .multimodal_data import MultiModalView
 from .npr_stroke_physics import (
@@ -43,6 +46,54 @@ from .npr_style_spec import PersonalizedNPRStyleSpec
 from .radegs_backend import RaDeGSSurfaceModel, RaDeGeometryBuffer
 from .render_eval import render_gaussian_bank
 from .schema import COLE_CATEGORIES, CurveNetwork3D, ParametricCurvePrimitive, resolve_safe_path
+
+
+def _stabilize_dynamic_horizons(state, prims, view, geom_buf, hr, coverage):
+    """Match world-space arcs and briefly retain dropped arcs with projected edge support."""
+    previous = state.prev_dyn_horizons
+    tracked = []
+    if previous:
+        tree = cKDTree(np.concatenate([pts for _, pts, _, _ in previous]))
+        ages = np.concatenate([np.full(len(pts), age) for _, pts, age, _ in previous])
+    mask = np.zeros_like(coverage if coverage is not None else geom_buf.depth_jump, dtype=np.uint8)
+    for prim in prims:
+        pts = prim.evaluate(num_samples=24)[1]
+        age = 1
+        if previous:
+            distance, idx = tree.query(pts)
+            matched = distance <= 4.5 * hr.p_med
+            if matched.mean() >= .35:
+                age += int(np.median(ages[idx[matched]]))
+        outer = prim.ribbon.cole_category == "EXTERIOR_SILHOUETTE" and prim.arc_length() >= 38. * hr.p_med
+        ramp = (.82, .94, 1.) if outer else (.42, .78, 1.)
+        current = deepcopy(prim)
+        current.ribbon.cole_salience *= ramp[min(age, 3) - 1]
+        tracked.append((current, pts, age, 0))
+        uv, _, inside = _project(pts, view)
+        for run in _runs(inside):
+            cv2.polylines(mask, [np.rint(uv[run]).astype(np.int32)], False, 1, 9)
+
+    if any(age >= 2 and missed < 2 for _, _, age, missed in previous):
+        h, w = mask.shape
+        guard_border = min(h, w) >= 64 and len(hr.net.curves) >= 16
+        silhouette = (geom_buf.alpha > .12) & (geom_buf.alpha < .94)
+        support = (maximum_filter(geom_buf.depth_jump, size=7) >= .022) | maximum_filter(silhouette, size=5)
+        for prim, pts, age, missed in previous:
+            if age < 2 or missed >= 2:
+                continue
+            uv, _, inside = _project(pts, view)
+            if guard_border:
+                inside &= ((uv >= 5) & (uv <= [w - 6, h - 6])).all(axis=1)
+            if inside.mean() < .50:
+                continue
+            x, y = np.rint(uv[inside]).astype(int).T
+            if mask[y, x].mean() >= .55 or support[y, x].mean() < .40:
+                continue
+            carried = deepcopy(prim)
+            carried.ribbon.cole_salience *= .72
+            tracked.append((carried, pts, age, missed + 1))
+    state.prev_dyn_horizons = tracked
+    return [prim for prim, _, _, _ in tracked]
 
 
 def _synthesize_paper_canvas(
@@ -619,6 +670,7 @@ class PersonalizedNPRSceneSession:
         image_space_config: ImageSpaceLineConfig | None = None,
     ) -> None:
         self._temporal_state: TemporalImageSpaceState | None = None
+        self._alpha_input_frame = None
         self._weight_frame = None
         self.hybrid_image_space = hybrid_image_space
         self.image_space_config = image_space_config or ImageSpaceLineConfig()
@@ -694,12 +746,12 @@ class PersonalizedNPRSceneSession:
     def enable_temporal_stabilization(self, enabled: bool = True) -> None:
         if enabled != (self._temporal_state is not None):
             self._temporal_state = TemporalImageSpaceState() if enabled else None
-            self._weight_frame = self._is_cache_key = None
+            self._alpha_input_frame = self._dyn_cache_geom = self._weight_frame = self._is_cache_key = None
 
     def reset_temporal_state(self) -> None:
         if self._temporal_state is not None:
             self._temporal_state = TemporalImageSpaceState()
-        self._weight_frame = self._is_cache_key = None
+        self._alpha_input_frame = self._dyn_cache_geom = self._weight_frame = self._is_cache_key = None
 
     def _view_weights(self, view, geom):
         state = self._temporal_state
@@ -737,6 +789,9 @@ class PersonalizedNPRSceneSession:
         self._dyn_cache_view = view
         self._cached_coverage = cov_mask
         self._suggestive_cache = None
+        if self._temporal_state is not None:
+            dyn_prims = _stabilize_dynamic_horizons(self._temporal_state, dyn_prims, view, geom_buf,
+                                                   self.hr, self._cached_coverage)
         self._dyn_cache_prims = dyn_prims
         return dyn_prims
 
@@ -750,9 +805,12 @@ class PersonalizedNPRSceneSession:
             return self._is_cache_result
         if not same_geometry:
             horizons = []
+            stabilize = None
+            if self._temporal_state is not None:
+                stabilize = partial(_stabilize_dynamic_horizons, self._temporal_state, geom_buf=geom_buf, hr=self.hr)
             lines = project_3d_backbone_polylines(
                 self.net, self.hr, view, geom_buf, self.device, self.image_space_config,
-                horizon_prims=horizons)
+                horizon_prims=horizons, stabilize_horizons=stabilize)
         else:
             lines, horizons = self._is_backbone_lines, self._is_horizons
         result = extract_depth_coupled_image_space_lines(
@@ -818,6 +876,14 @@ class PersonalizedNPRSceneSession:
                     view, geom_buf, self._cached_coverage
                 )
             dyn_prims = list(dyn_prims) + list(self._suggestive_cache)
+        # Multiple styles or supersampling passes at one pose share the previous frame's EMA input.
+        state = self._temporal_state
+        if state is not None:
+            cached = self._alpha_input_frame
+            if cached is not None and cached[0] is view and cached[1] is geom_buf:
+                state.prev_3d_initialized, state.prev_3d_alpha = cached[2:]
+            else:
+                self._alpha_input_frame = (view, geom_buf, state.prev_3d_initialized, state.prev_3d_alpha)
         plan = evaluate_view_stroke_plan(
             net=self.net,
             chains=self.chains,
@@ -829,6 +895,7 @@ class PersonalizedNPRSceneSession:
             device=self.device,
             cached_dyn_prims=dyn_prims,
             image_space_strokes=is_result.strokes if is_result is not None else None,
+            temporal_state=self._temporal_state,
             view_g1_weights=self._view_weights(view, geom_buf),
         )
         img_f32 = render_personalized_npr_from_plan(

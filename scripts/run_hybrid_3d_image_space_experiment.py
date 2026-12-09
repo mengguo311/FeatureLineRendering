@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import warnings
+from tempfile import NamedTemporaryFile
 import shutil
 import sys
 import xml.etree.ElementTree as ET
@@ -11,6 +14,7 @@ from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import torch
 from PIL import Image
@@ -127,14 +131,39 @@ def _point_persistence(a, b, radius):
     return matched / (len(a) + len(b))
 
 
+def _write_mp4(dest, frames):
+    dest = resolve_safe_path(dest)
+    with NamedTemporaryFile(dir=dest.parent, suffix=".mp4", delete=False) as tmp:
+        path = Path(tmp.name)
+    try:
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 16., frames[0].size)
+        try:
+            if not writer.isOpened():
+                warnings.warn(f"MP4 encoder unavailable for {dest.name}")
+                return
+            for frame in frames:
+                writer.write(cv2.cvtColor(np.asarray(frame), cv2.COLOR_RGB2BGR))
+        finally:
+            writer.release()
+        if path.stat().st_size:
+            os.replace(path, dest)
+        else:
+            warnings.warn(f"MP4 encoder produced an empty file for {dest.name}")
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def _turntable(sc, art_dir, sess, camera, train_views):
     views = _build_orbital_turntable_views(camera, train_views, sess.net, num_frames=36, orbit_sweep_deg=36.)
     spec = get_npr_style_preset("arch_pen_wash")
-    frames, points, chains = [], [], []
+    frames, points, chains, alphas = [], [], [], []
     static_ids = {chain.chain_id for chain in sess.chains}
-    layers = ("IS_DEPTH_GEOM", "IS_FLOW_APPEARANCE")
+    layers = ("IS_DEPTH_GEOM", "IS_FLOW_APPEARANCE", "IS_SPECULAR_ACCENT")
     sess.enable_temporal_stabilization(True)
     try:
+        for pose in views[-4:]:
+            geom, sh_rgb = sess.prepare_view_buffers(pose, bg_val=.97)
+            sess.render_view(pose, spec, geom_buf=geom, sh_rgb_buf=sh_rgb, supersample=1)
         for pose in views:
             geom, sh_rgb = sess.prepare_view_buffers(pose, bg_val=.97)
             image, plan = sess.render_view(pose, spec, geom_buf=geom, sh_rgb_buf=sh_rgb, supersample=2)
@@ -143,13 +172,21 @@ def _turntable(sc, art_dir, sess, camera, train_views):
             for layer in layers:
                 parts = [st.pts_3d for st in strokes if st.layer == layer]
                 frame_points[layer] = np.concatenate(parts) if parts else np.empty((0, 3))
+            arcs = [prim.evaluate(num_samples=24)[1] for prim in sess._is_horizons]
+            frame_points["horizons"] = np.concatenate(arcs) if arcs else np.empty((0, 3))
             points.append(frame_points)
-            chains.append({r.chain_id for ribbons in plan.ribbons_by_category.values() for r in ribbons
-                           if r.chain_id in static_ids and not r.role.startswith("IMAGE_SPACE_")})
+            samples = defaultdict(list)
+            for ribbons in plan.ribbons_by_category.values():
+                for ribbon in ribbons:
+                    if ribbon.chain_id in static_ids and not ribbon.role.startswith("IMAGE_SPACE_"):
+                        samples[ribbon.chain_id].append(ribbon.alpha)
+            chains.append(set(samples))
+            alphas.append({cid: float(np.concatenate(parts).mean()) for cid, parts in samples.items()})
             frames.append(Image.fromarray(_crop_and_resize_u8(_u8(image), None, 520, 520)))
     finally:
         sess.enable_temporal_stabilization(False)
 
+    _write_mp4(art_dir / f"hybrid_turntable_{sc}.mp4", frames)
     mosaic = Image.new("RGB", (1040, 1040))
     for i, index in enumerate((0, 9, 18, 27)):
         mosaic.paste(frames[index], (520 * (i % 2), 520 * (i // 2)))
@@ -170,9 +207,17 @@ def _turntable(sc, art_dir, sess, camera, train_views):
         previous = current
         union = chains[i] | chains[i-1]
         metrics["mean_3d_chain_jaccard"].append(len(chains[i] & chains[i-1]) / len(union) if union else 1.)
-        for layer, key in zip(layers, ("mean_is_geom_3d_persistence", "mean_is_flow_3d_persistence")):
+        metrics["mean_3d_static_pops_per_frame"].append(sum(
+            abs(alphas[i].get(cid, 0.) - alphas[i-1].get(cid, 0.)) > .25 for cid in union))
+        metrics["mean_dyn_horizon_3d_persistence"].append(
+            _point_persistence(points[i]["horizons"], points[i-1]["horizons"], 3.5 * sess.hr.p_med))
+        for layer, key in zip(layers, ("mean_is_geom_3d_persistence", "mean_is_flow_3d_persistence",
+                                       "mean_is_specular_3d_persistence")):
             metrics[key].append(_point_persistence(points[i][layer], points[i-1][layer], 2.5 * sess.hr.p_med))
-    return str(dest), {key: float(np.mean(values)) for key, values in metrics.items()}
+    summary = {key: float(np.mean(values)) for key, values in metrics.items()}
+    summary["loop_seam_rgb_diff"] = metrics["mean_frame_rgb_diff"][0]
+    summary["interior_median_rgb_diff"] = float(np.median(metrics["mean_frame_rgb_diff"][1:]))
+    return str(dest), summary
 
 
 def _run_scene(sc, device, art_dir, turntable, turntable_only=False):

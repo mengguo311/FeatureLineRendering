@@ -103,6 +103,8 @@ class TemporalImageSpaceState:
     prev_view_g1_weights: dict[int, float] = field(default_factory=dict)
     prev_3d_alpha: dict[int, float] = field(default_factory=dict)
     prev_tracked: list[tuple[ImageSpaceStroke2D, int, int]] = field(default_factory=list)
+    prev_dyn_horizons: list[tuple[Any, np.ndarray, int, int]] = field(default_factory=list)
+    prev_3d_initialized: bool = False
 
 
 @dataclass
@@ -463,7 +465,7 @@ def drawable_backbone(net, hr, cfg):
     return replace(net, curves=kept)
 
 
-def project_3d_backbone_polylines(net, hr, view, geom_buf, device, config=None, *, horizon_prims=None):
+def project_3d_backbone_polylines(net, hr, view, geom_buf, device, config=None, *, horizon_prims=None, stabilize_horizons=None):
     """Project ordered samples on CPU, breaking paths at each culled sample."""
     view = _camera(view, geom_buf.depth.shape)
     cfg = config or ImageSpaceLineConfig()
@@ -480,6 +482,8 @@ def project_3d_backbone_polylines(net, hr, view, geom_buf, device, config=None, 
     coverage, _ = _raster_depth(lines, geom_buf.depth.shape)
     _, horizons = hr.extract_dynamic_horizon_gaussians(
         view, geom_buf, coverage, allowed_cole_categories=G1_G2_BACKBONE_CATEGORIES)
+    if stabilize_horizons is not None:
+        horizons = stabilize_horizons(horizons, view, coverage=coverage)
     if horizon_prims is not None:
         horizon_prims.extend(horizons)
     for curve in horizons:
@@ -636,9 +640,13 @@ def fuse_image_space_endpoints_to_3d_backbone(
     return snapped
 
 
-def _track_strokes(state, strokes, view, lifted, eligible, p, cliff, fold, energy, cfg):
+def _track_strokes(state, strokes, view, lifted, eligible, p, cliff, fold, energy, cfg, geom_eligible=None):
     tracked = []
-    for layer in ("IS_DEPTH_GEOM", "IS_FLOW_APPEARANCE"):
+    for layer in ("IS_DEPTH_GEOM", "IS_FLOW_APPEARANCE", "IS_SPECULAR_ACCENT"):
+        accent = layer == "IS_SPECULAR_ACCENT"
+        birth = (.38, .78, 1.) if accent else (.48, .80, 1.)
+        max_missed = 1 if accent else 3
+        allowed = geom_eligible if layer == "IS_DEPTH_GEOM" and geom_eligible is not None else eligible
         previous = [entry for entry in state.prev_tracked if entry[0].layer == layer]
         current = [st for st in strokes if st.layer == layer]
         if current and previous:
@@ -651,19 +659,19 @@ def _track_strokes(state, strokes, view, lifted, eligible, p, cliff, fold, energ
                 matched = distance <= 3.5 * p
                 if matched.mean() >= .40:
                     age += int(np.median(ages[idx[matched]]))
-            st.salience *= (.48, .80, 1.)[min(age, 3) - 1]
+            st.salience *= birth[min(age, 3) - 1]
             tracked.append((st, age, 0))
 
         coverage = rasterize_image_space_strokes_mask(current, *lifted.shape)
         if coverage.any():
             coverage = distance_transform_edt(~coverage) <= 3.2
         for st, age, missed in previous:
-            if age < 2 or missed >= 3:
+            if age < 2 or missed >= max_missed:
                 continue
             uv, z, visible = _project(st.pts_3d, view)
             idx = np.flatnonzero(visible)
             x, y = np.rint(uv[idx]).astype(int).T
-            visible[idx] &= eligible[y, x] & (np.abs(z[idx] - lifted[y, x]) <= .034 * np.maximum(z[idx], .25))
+            visible[idx] &= allowed[y, x] & (np.abs(z[idx] - lifted[y, x]) <= .034 * np.maximum(z[idx], .25))
             run = max(_runs(visible), key=len, default=[])
             if len(run) < 6:
                 continue
@@ -674,15 +682,15 @@ def _track_strokes(state, strokes, view, lifted, eligible, p, cliff, fold, energ
                 support = np.maximum(cliff[y, x] / cfg.depth_jump_weak, fold[y, x] / cfg.normal_fold_weak_deg)
             else:
                 support = energy[y, x] / cfg.lab_grad_weak
-            if np.median(support) < .48:
+            if np.median(support) < (.45 if accent else .48):
                 continue
             missed += 1
             carried = replace(st, stroke_id=len(strokes), uv=uv[run], depth=z[run],
                               pts_3d=st.pts_3d[run], normals_3d=st.normals_3d[run],
-                              darker_rgb=st.darker_rgb[run], salience=st.salience * .76 ** missed,
+                              darker_rgb=st.darker_rgb[run], salience=st.salience * (.70 if accent else .76),
                               snapped_3d_endpoints=(False, False))
             strokes.append(carried)
-            if missed < 3:
+            if missed < max_missed:
                 tracked.append((carried, age, missed))
     state.prev_tracked = tracked
 
@@ -760,10 +768,15 @@ def extract_depth_coupled_image_space_lines(
         stats["extract_ms"] = 1000 * (time.perf_counter() - start)
         return result
     eligible = core.copy()
+    geom_eligible = eligible
     if coverage.any():
         distance, (ny, nx) = distance_transform_edt(~coverage, return_indices=True)
         same_depth = np.abs(backbone_z[ny, nx] - lifted) <= cfg.mutual_excl_rel_dz * np.maximum(lifted, .25)
         eligible &= ~((distance <= cfg.mutual_excl_radius_px) & same_depth)
+        near_z = backbone_z[ny, nx]
+        skirt = ((distance <= 4.) & (geom.depth_jump >= cfg.depth_jump_weak)
+                 & (lifted > near_z + .045 * np.maximum(near_z, .25)))
+        geom_eligible = eligible & ~skirt
 
     rgb = None if sh_rgb_buf is None else np.clip(sh_rgb_buf, 0., 1.).astype(np.float32, copy=False)
     v, u = np.indices(shape, dtype=np.float32)
@@ -803,8 +816,8 @@ def extract_depth_coupled_image_space_lines(
         cliff = _nms(raw_cliff, u, v, dx, dy)
         fold = _nms(raw_fold, u, v, fx, fy)
         gx, gy = np.where(fold > 0, fx, dx), np.where(fold > 0, fy, dy)
-        weak = eligible & ((cliff >= cfg.depth_jump_weak) | (fold >= cfg.normal_fold_weak_deg))
-        strong = eligible & ((cliff >= seed_ratio * cfg.depth_jump_strong) | (fold >= seed_ratio * cfg.normal_fold_strong_deg))
+        weak = geom_eligible & ((cliff >= cfg.depth_jump_weak) | (fold >= cfg.normal_fold_weak_deg))
+        strong = geom_eligible & ((cliff >= seed_ratio * cfg.depth_jump_strong) | (fold >= seed_ratio * cfg.normal_fold_strong_deg))
         minimum = max(6, cfg.min_chain_pixels - 2)
         for chain in _chains(weak, strong, minimum - relaxation):
             x, y = chain.T
@@ -845,7 +858,7 @@ def extract_depth_coupled_image_space_lines(
                 uv, z, inside = _project_curve(curve, view, p)
                 idx = np.flatnonzero(inside)
                 x, y = np.rint(uv[idx]).astype(int).T
-                inside[idx] &= eligible[y, x] & (np.abs(z[idx] - depth[y, x]) <=
+                inside[idx] &= geom_eligible[y, x] & (np.abs(z[idx] - depth[y, x]) <=
                                                   cfg.depth_split_rel_dz * depth[y, x])
                 for run in _runs(inside):
                     for part in _split_chain(uv[run], z[run], cfg.depth_split_rel_dz):
@@ -908,12 +921,25 @@ def extract_depth_coupled_image_space_lines(
             indicated.append(path)
         paths = indicated
     strokes = result.strokes = _stroke(view, geom, rgb, paths, p)
+    if (hr is not None and getattr_static(hr, "is_in_foreground_core", None) is not None
+            and len(hr.net.curves) >= 16):
+        geom_strokes = [st for st in strokes if st.layer == "IS_DEPTH_GEOM"]
+        if geom_strokes:
+            vertices = np.concatenate([st.pts_3d for st in geom_strokes])
+            inside_core = hr.is_in_foreground_core(vertices, max_dist_p=cfg.fg_core_max_dist_p + 14.,
+                                                    hull_margin_p=55.)
+            ends = np.cumsum([len(st.pts_3d) for st in geom_strokes])
+            rejected = {st.stroke_id for st, mask in zip(geom_strokes, np.split(inside_core, ends[:-1]))
+                        if mask.mean() < .50}
+            strokes[:] = [st for st in strokes if st.stroke_id not in rejected]
+            for index, st in enumerate(strokes):
+                st.stroke_id = index
     if cfg.enable_bidirectional_snap and backbone_polylines and strokes:
         stats["snapped_endpoints_to_3d"] = fuse_image_space_endpoints_to_3d_backbone(
             strokes, backbone_polylines, view, geom, cfg)
     if temporal_state is not None:
         _track_strokes(temporal_state, strokes, view, lifted, backbone_eligible, p,
-                       raw_cliff, raw_fold, raw_energy, cfg)
+                       raw_cliff, raw_fold, raw_energy, cfg, geom_eligible)
         _remember_frame(temporal_state, view, np.where(valid, lifted, 0.), raw_cliff, raw_fold, raw_energy, strokes)
     for st in strokes:
         stats[st.layer.lower() + "_count"] += 1

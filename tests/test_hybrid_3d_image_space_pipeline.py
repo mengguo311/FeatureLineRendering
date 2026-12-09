@@ -361,7 +361,6 @@ class HybridPipelineTests(unittest.TestCase):
                                                                temporal_state=state).strokes
             self.assertAlmostEqual(carried.salience, st.salience * .76 ** missed)
             np.testing.assert_allclose(carried.pts_3d, st.pts_3d, atol=1e-12)
-            st = carried
         self.assertFalse(state.prev_tracked)
         self.assertFalse(extract_depth_coupled_image_space_lines(view, geom, None, [], config=cfg,
                                                                 temporal_state=state).strokes)
@@ -456,6 +455,110 @@ class HybridPipelineTests(unittest.TestCase):
             peak.append(max((np.max(r.alpha) for r in ribbons), default=0.))
         self.assertTrue(np.all(np.diff(peak) < 0.), peak)
         self.assertEqual(peak[-1], 0.)
+
+    def test_static_chain_temporal_birth_and_occlusion_fade(self):
+        view, geom, _ = scene()
+        view.w2c = view.c2w = np.eye(4)
+        view.cam_center = np.zeros(3)
+        net = CurveNetwork3D("fixture", {0: line(0, COLE_GRADES[1])})
+        hr = SurfaceCoupledHorizonRenderer.__new__(SurfaceCoupledHorizonRenderer)
+        hr.bind_network(net)
+        chains = assemble_stroke_chains(net)
+        cues = precompute_network_surface_cues(net, chains)
+        style = get_npr_style_preset("ligne_claire_cel")
+        state = TemporalImageSpaceState()
+
+        def opacity(margin):
+            geom.depth.fill(2. - (22. + margin) * hr.p_med)
+            plan = evaluate_view_stroke_plan(net, chains, cues, view, hr, geom, style, temporal_state=state)
+            ribbons = plan.ribbons_by_category["SHARP_CREASE"]
+            emitted = float(np.mean(np.concatenate([r.alpha for r in ribbons]))) if ribbons else 0.
+            self.assertAlmostEqual(state.prev_3d_alpha.get(chains[0].chain_id, 0.), emitted)
+            return emitted
+
+        sequence = [opacity(m) for m in (10., -2., -2., -2.)]
+        self.assertEqual(sequence[0], 0.)
+        self.assertTrue(np.all((np.diff(sequence) > 0.) & (np.diff(sequence) <= .22)), sequence)
+        fade = [sequence[-1]] + [opacity(m) for m in (9., 15., 15., 15.)]
+        self.assertGreater(fade[1], 0.)
+        self.assertTrue(np.all((np.diff(fade) <= 0.) & (np.diff(fade) >= -.22)), fade)
+        self.assertEqual(fade[-1], 0.)
+        self.assertFalse(state.prev_3d_alpha)
+
+        # One visible sample is insufficient to emit a raw ribbon.
+        for _ in range(5):
+            visible = opacity(-2.)
+        single = np.zeros(len(chains[0].pts_3d))
+        single[len(single) // 2] = 1.
+        with patch("vec_spline3d_universal.npr_stroke_physics.compute_hysteresis_visibility",
+                   return_value=single):
+            self.assertAlmostEqual(opacity(-2.), visible - .20)
+
+    def test_dynamic_horizon_birth_carry_and_support(self):
+        view, geom, _ = scene()
+        view.w2c = view.c2w = np.eye(4)
+        prim = line(0, COLE_GRADES[0], "DYNAMIC_HORIZON")
+        prim.ribbon.cole_salience = 1.
+        hr = Mock(p_med=.03)
+        hr.net.curves = {}
+        state = TemporalImageSpaceState()
+        geom.depth_jump.fill(0.)
+        geom.depth_jump[int(view.cy)] = .03
+
+        def advance(prims):
+            return renderer._stabilize_dynamic_horizons(state, prims, view, geom, hr, None)
+
+        for multiplier in (.42, .78):
+            current, = advance([prim])
+            self.assertAlmostEqual(current.ribbon.cole_salience, multiplier)
+        self.assertEqual(prim.ribbon.cole_salience, 1.)
+        carried, = advance([])
+        self.assertAlmostEqual(carried.ribbon.cole_salience, .78 * .72)
+        self.assertEqual(state.prev_dyn_horizons[0][2:], (2, 1))
+        geom.depth_jump.fill(0.)
+        self.assertFalse(advance([]))
+
+    def test_skirt_and_post_lift_core_preserve_interior_edge(self):
+        view, geom, _ = scene()
+        view.w2c = view.c2w = np.eye(4)
+        view.cam_center = np.zeros(3)
+        geom.depth[:, :40] = 2.
+        geom.depth[:, 40:] = 3.5
+        geom.depth_jump.fill(0.)
+        geom.depth_jump[5:-5, [20, 45, 80]] = .06
+        y = np.arange(view.height)
+        backbone = [(np.column_stack((np.full_like(y, 42), y)), np.full(len(y), 2.))]
+        cfg = ImageSpaceLineConfig(enable_bidirectional_snap=False)
+        hr = Mock(p_med=.02, core_net_tree=None)
+        hr.net.curves = dict.fromkeys(range(16))
+
+        def columns(strokes):
+            return {int(np.median(st.uv[:, 0])) for st in strokes}
+
+        extract = extract_depth_coupled_image_space_lines
+        self.assertEqual(columns(extract(view, geom, None, [], config=cfg).strokes), {20, 45, 80})
+        self.assertEqual(columns(extract(view, geom, None, backbone, config=cfg).strokes), {20, 80})
+        hr.is_in_foreground_core = lambda pts, **kwargs: pts[:, 2] < 2.5
+        self.assertEqual(columns(extract(view, geom, None, backbone, hr, config=cfg).strokes), {20})
+
+    def test_specular_tracking_birth_and_single_frame_carry(self):
+        view, geom, _ = scene()
+        geom.depth.fill(2.)
+        cfg = ImageSpaceLineConfig()
+        eligible = np.ones_like(geom.depth, dtype=bool)
+        energy = np.full_like(geom.depth, .46 * cfg.lab_grad_weak)
+        state = TemporalImageSpaceState()
+        for multiplier in (.38, .78, 1.):
+            current = [stroke(view, "IS_SPECULAR_ACCENT")]
+            image_lines._track_strokes(state, current, view, geom.depth, eligible, .02,
+                                       energy, energy, energy, cfg)
+            self.assertAlmostEqual(current[0].salience, .8 * multiplier)
+        carried = []
+        image_lines._track_strokes(state, carried, view, geom.depth, eligible, .02,
+                                   energy, energy, energy, cfg)
+        self.assertEqual(len(carried), 1)
+        self.assertAlmostEqual(carried[0].salience, .8 * .70)
+        self.assertFalse(state.prev_tracked)
 
     def test_temporal_g1_weights_advance_once_per_frame_and_reset(self):
         view, geom, _ = scene()
