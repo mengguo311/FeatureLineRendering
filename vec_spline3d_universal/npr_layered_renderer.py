@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 import torch
 
+from .g1_boundary_optimizer import compute_view_dependent_g1_weights
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
 from .multimodal_data import MultiModalView
 from .npr_stroke_physics import (
@@ -237,7 +238,7 @@ def _rasterize_ribbon_onto_canvas(
     med_z = float(np.median(rib.depth))
 
     # 1) Optional depth-gated C2/C1 Occlusion Halo Knockout (restores local underpainting over deeper strokes!)
-    if apply_halo_knockout and halo_extra_ss > 0.5:
+    if halo_extra_ss > 0.0:
         z_roi = stroke_z_ss[y0:y1, x0:x1]
         deeper_mask = (z_roi < 1e8) & (z_roi > (med_z + 4.5 * p_med))
         if np.any(deeper_mask):
@@ -248,7 +249,9 @@ def _rasterize_ribbon_onto_canvas(
             poly_h = np.concatenate([left_h, right_h[::-1]], axis=0)
             cv2.fillPoly(halo_mask_u8, [np.rint(poly_h).astype(np.int32)], 255, lineType=cv2.LINE_AA)
             halo_f = cv2.GaussianBlur(halo_mask_u8.astype(np.float32) / 255.0, (0, 0), sigmaX=0.85 * ss)
-            knock_w = (0.92 * np.clip(halo_f, 0.0, 1.0) * deeper_mask.astype(np.float32))[:, :, None]
+            # Fade subpixel halos in as the blended width leaves zero.
+            strength = 0.92 * min(1.0, halo_extra_ss)
+            knock_w = (strength * np.clip(halo_f, 0.0, 1.0) * deeper_mask)[:, :, None]
             comp_roi = comp_ss[y0:y1, x0:x1]
             under_roi = underpaint_ss[y0:y1, x0:x1]
             comp_ss[y0:y1, x0:x1] = (1.0 - knock_w) * comp_roi + knock_w * under_roi
@@ -372,16 +375,17 @@ def render_personalized_npr_from_plan(
     for rib in stroke_plan.xray_ribbons:
         _rasterize_ribbon_onto_canvas(comp_ss, under_ss, stroke_z_ss, rib, ss, p_med, apply_halo_knockout=False)
 
+    halo_ids = {id(rib) for rib in stroke_plan.halo_ribbons}
     # Tier 2: C6 3D-locked stipples + C5 subordinate self-colored material/muntin lines
     _rasterize_stipples_onto_canvas(comp_ss, stroke_z_ss, stroke_plan.stipple_dots, ss)
     for cat in ("SHADING_DETAIL_LINE", "MATERIAL_ALBEDO_EDGE"):
         for rib in sorted(stroke_plan.ribbons_by_category.get(cat, []), key=lambda r: -float(np.median(r.depth))):
-            _rasterize_ribbon_onto_canvas(comp_ss, under_ss, stroke_z_ss, rib, ss, p_med, apply_halo_knockout=False)
+            _rasterize_ribbon_onto_canvas(comp_ss, under_ss, stroke_z_ss, rib, ss, p_med, apply_halo_knockout=id(rib) in halo_ids)
 
     # Tier 3: C4 grazing/coaxial sculptural arcs + C3 sharp creases & window frames
     for cat in ("RIDGE_VALLEY_SUGGESTIVE", "SHARP_CREASE"):
         for rib in sorted(stroke_plan.ribbons_by_category.get(cat, []), key=lambda r: -float(np.median(r.depth))):
-            _rasterize_ribbon_onto_canvas(comp_ss, under_ss, stroke_z_ss, rib, ss, p_med, apply_halo_knockout=False)
+            _rasterize_ribbon_onto_canvas(comp_ss, under_ss, stroke_z_ss, rib, ss, p_med, apply_halo_knockout=id(rib) in halo_ids)
 
     # Tier 4: Depth-sorted (back-to-front) C2 occluding contours & C1 exterior silhouettes WITH Occlusion Halo Knockout!
     fg_contours = list(stroke_plan.ribbons_by_category.get("OCCLUDING_CONTOUR", [])) + list(
@@ -402,7 +406,7 @@ def render_personalized_npr_from_plan(
             rib,
             ss,
             p_med,
-            apply_halo_knockout=(rib.halo_width_px > 0.05),
+            apply_halo_knockout=(rib.halo_width_px > 0.0),
         )
 
     # Tier 5: Top specular white glints (e.g. Ligne Claire glossy glaze / metal highlights)
@@ -483,6 +487,8 @@ def export_layered_npr_svg(
         attrib={"id": "PAPER_BACKGROUND", "x": "0", "y": "0", "width": w_str, "height": h_str, "fill": paper_hex},
     )
 
+    halo_ids = {id(rib) for rib in stroke_plan.halo_ribbons}
+
     def _emit_ribbon_group(group_id: str, ribbons: list[VisibleStrokeRibbon], emit_halo: bool = False) -> None:
         g_el = ET.SubElement(svg_el, "g", attrib={"id": group_id})
         for idx, rib in enumerate(ribbons):
@@ -492,7 +498,7 @@ def export_layered_npr_svg(
             mean_hex = _rgb_to_hex(np.mean(rib.rgb, axis=0))
             half_w = np.maximum(0.18, 0.5 * rib.width_px)
 
-            if emit_halo and rib.halo_width_px > 0.1:
+            if (emit_halo or id(rib) in halo_ids) and rib.halo_width_px > 0.0:
                 d_halo = _smooth_outline_svg_path_d(rib.uv, half_w + rib.halo_width_px)
                 if d_halo:
                     ET.SubElement(
@@ -502,7 +508,7 @@ def export_layered_npr_svg(
                             "id": f"{group_id}_halo_{idx}",
                             "d": d_halo,
                             "fill": paper_hex,
-                            "fill-opacity": "0.88",
+                            "fill-opacity": f"{0.88 * min(1.0, 3.0 * rib.halo_width_px):.3f}",
                         },
                     )
 
@@ -725,6 +731,7 @@ class PersonalizedNPRSceneSession:
             style_spec=style_spec,
             device=self.device,
             cached_dyn_prims=dyn_prims,
+            view_g1_weights=compute_view_dependent_g1_weights(self.net, view, geom_b=geom_buf, hr=self.hr),
         )
         img_f32 = render_personalized_npr_from_plan(
             underpaint_f32=underpaint,

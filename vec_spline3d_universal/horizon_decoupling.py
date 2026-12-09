@@ -15,6 +15,8 @@ from scipy.ndimage import distance_transform_edt, maximum_filter, median_filter,
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
+from .cole_line_taxonomy import _validate_training_only_views
+from .g1_boundary_optimizer import identify_foreground_object_core
 from .multimodal_data import MultiModalSceneBundle, MultiModalView, trace_2d_skeleton_chains
 from .progressive_level_consolidator import (
     LEVEL_SPECS,
@@ -60,6 +62,7 @@ def decouple_static_vs_horizon_curves(
     device: torch.device,
 ) -> dict[str, Any]:
     """Classify 3D curves into view-invariant STATIC_FEATURE vs. grazing-only HORIZON_CONTOUR using RaDe-GS train fields."""
+    _validate_training_only_views(bundle, evaluator)
     if not net.curves:
         return {"total_curves": 0, "static_feature_curves": 0, "decoupled_horizon_curves": 0}
 
@@ -241,11 +244,16 @@ class SurfaceCoupledHorizonRenderer:
         self.surfel_tree = self.rade_model.surfel_tree
         self.surfel_normals = self.rade_model.surfel_normals
 
-        if net.curves:
-            net_pts = np.concatenate([c.evaluate(num_samples=8)[1] for c in net.curves.values()], axis=0)
-            self.net_tree: cKDTree | None = cKDTree(net_pts)
-        else:
-            self.net_tree = None
+        _, core_pts, _ = identify_foreground_object_core(net, self.p_med)
+        self.core_net_tree = cKDTree(core_pts) if len(core_pts) else None
+
+    @property
+    def net_tree(self) -> cKDTree | None:
+        return self.core_net_tree
+
+    @net_tree.setter
+    def net_tree(self, tree: cKDTree | None) -> None:
+        self.core_net_tree = tree
 
     @torch.no_grad()
     def render_geometry_buffer(self, view: MultiModalView) -> RaDeGeometryBuffer:
@@ -412,7 +420,7 @@ class SurfaceCoupledHorizonRenderer:
             "opacity": np.zeros((0,), dtype=np.float64),
             "colors": np.zeros((0, 3), dtype=np.float64),
         }
-        if self.net_tree is None:
+        if self.core_net_tree is None:
             return empty_gs, []
         if allowed_cole_categories is not None and not (
             {"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"} & set(allowed_cole_categories)
@@ -599,8 +607,8 @@ class SurfaceCoupledHorizonRenderer:
                 arc_l = float(np.linalg.norm(np.diff(sub_pts, axis=0), axis=1).sum())
                 if arc_l < (8.5 * p if has_stat else 3.4 * p):
                     continue
-                d_net, _ = self.net_tree.query(sub_pts, k=1)
-                if float(np.median(d_net)) > 95.0 * p:
+                d_net, _ = self.core_net_tree.query(sub_pts, k=1)
+                if float(np.median(d_net)) > (95.0 if len(self.net.curves) < 16 else 38.0) * p:
                     continue
                 d_sf, idx_sf = self.surfel_tree.query(sub_pts, k=1)
                 void_frac = float(np.mean(sub_void))

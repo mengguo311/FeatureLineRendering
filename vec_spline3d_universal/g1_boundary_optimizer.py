@@ -72,6 +72,78 @@ class _BoundaryTrack:
     is_closed: bool = False
 
 
+def identify_foreground_object_core(
+    net: CurveNetwork3D, p_med: float,
+) -> tuple[set[int], np.ndarray, np.ndarray]:
+    """Return core curve IDs, core samples (N, 3), and detached table-edge curve IDs."""
+    cids = []
+    samples = []
+    lengths = []
+    for cid, curve in sorted(net.curves.items()):
+        if curve.ribbon is None or not curve.ribbon.cole_grade.startswith(("G1_", "G2_", "G3_", "G4_")):
+            continue
+        length = curve.arc_length()
+        if length < 3.5 * p_med:
+            continue
+        cids.append(cid)
+        lengths.append(length)
+        samples.append(curve.evaluate(num_samples=max(5, math.ceil(length / (3 * p_med)) + 1))[1])
+    if not samples:
+        return set(), np.empty((0, 3)), np.empty(0, dtype=int)
+
+    # Bounding spheres prune curve pairs before exact nearest-sample tests.
+    centers = np.array([pts.mean(axis=0) for pts in samples])
+    radii = np.array([np.linalg.norm(pts - ctr, axis=1).max() for pts, ctr in zip(samples, centers)])
+    center_tree = cKDTree(centers)
+    trees = [cKDTree(pts) for pts in samples]
+    parent = list(range(len(cids)))
+
+    def root(i: int) -> int:
+        while i != parent[i]:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    reach = 22.0 * p_med
+    max_radius = radii.max()
+    for i, center in enumerate(centers):
+        for j in center_tree.query_ball_point(center, radii[i] + max_radius + reach):
+            if j <= i or root(i) == root(j):
+                continue
+            if np.linalg.norm(center - centers[j]) <= radii[i] + radii[j] + reach:
+                if trees[j].query(samples[i])[0].min() <= reach:
+                    parent[root(j)] = root(i)
+
+    groups: dict[int, list[int]] = {}
+    for i in range(len(cids)):
+        groups.setdefault(root(i), []).append(i)
+    masses = {r: sum(lengths[i] for i in members) for r, members in groups.items()}
+    dominant = max(masses, key=masses.get)
+    clouds = {r: np.concatenate([samples[i] for i in members]) for r, members in groups.items()}
+    dominant_tree = cKDTree(clouds[dominant])
+    kept = {r for r in groups if masses[r] >= 0.12 * masses[dominant]
+            or dominant_tree.query(clouds[r])[0].min() <= 28.0 * p_med}
+    core_pts = np.concatenate([clouds[r] for r in groups if r in kept])
+    core_tree = cKDTree(core_pts)
+    retired = []
+    for r, pts in clouds.items():
+        if r in kept or core_tree.query(pts)[0].min() <= 26.0 * p_med:
+            continue
+        centered = pts - pts.mean(axis=0)
+        axis = np.linalg.svd(centered, full_matrices=False)[2][0]
+        residual = np.linalg.norm(np.cross(centered, axis), axis=1)
+        # A gently bowed table rim can have appreciable offset from its best
+        # line while its local directions stay nearly parallel throughout.
+        segments = np.concatenate([np.diff(samples[i], axis=0) for i in groups[r]])
+        lengths_seg = np.linalg.norm(segments, axis=1)
+        usable = lengths_seg > 1e-9 * p_med
+        alignment = np.abs(segments[usable] @ axis) / lengths_seg[usable]
+        gently_bowed = len(alignment) > 0 and np.percentile(alignment, 10) >= math.cos(math.radians(12))
+        if np.percentile(residual, 90) <= 2.0 * p_med or gently_bowed:
+            retired.extend(cids[i] for i in groups[r])
+    return {cids[i] for r in kept for i in groups[r]}, core_pts, np.array(retired, dtype=int)
+
+
 def _path_exists_safe(p: Any) -> bool:
     try:
         return resolve_safe_path(Path(p)).is_file()
@@ -83,6 +155,7 @@ def _stamp_network_outer_footprint_contour(
     net: CurveNetwork3D,
     vw: MultiModalView,
     p_med: float,
+    d_map: np.ndarray | None,
     border_pad: int = 4,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
     """Extract non-border 2D outer envelope contour of visible structural 3D curves (`G1..G4`) in `vw`.
@@ -97,7 +170,6 @@ def _stamp_network_outer_footprint_contour(
         return empty_m, empty_f, empty_f, False
 
     R, t = vw.w2c[:3, :3], vw.w2c[:3, 3]
-    d_map = np.asarray(vw.depth, dtype=np.float32) if vw.depth is not None else None
     canvas = np.zeros((h, w), dtype=np.uint8)
     drawn = 0
 
@@ -251,7 +323,7 @@ def _build_training_macro_boundary_fields(
 
         if not is_isolated_void_object and net is not None:
             env_m, env_tx, env_ty, ok_env = _stamp_network_outer_footprint_contour(
-                net, vw, max(float(bundle.median_pixel_scale), 1e-6), border_pad=border_pad + 1
+                net, vw, max(float(bundle.median_pixel_scale), 1e-6), vw.depth, border_pad=border_pad + 1
             )
             if ok_env:
                 new_px = env_m & (~sil_mask)
@@ -1330,9 +1402,15 @@ def optimize_g1_outer_boundaries(
     """Optimize `G1_PRIMARY_CONTOUR` into a complete outer/major-occluding boundary with minimal strokes."""
     _validate_training_only_views(bundle, evaluator)
     if not net.curves:
-        return {"before_g1_curves": 0, "after_g1_curves": 0, "reduction_pct": 0.0}
+        return {"before_g1_curves": 0, "after_g1_curves": 0, "reduction_pct": 0.0, "retired_bg_table_edges": 0}
 
     p_med = max(float(bundle.median_pixel_scale), 1e-6)
+    _, _, background_ids = identify_foreground_object_core(net, p_med)
+    retired_g1 = sum(net.curves[cid].ribbon.cole_grade == "G1_PRIMARY_CONTOUR" for cid in background_ids)
+    if len(background_ids):
+        for cid in background_ids:
+            del net.curves[cid]
+        net.rebuild_node_incidence()
     sil_maps, occ_maps, has_sil_view, median_void_frac = _build_training_macro_boundary_fields(
         bundle, device, net=net
     )
@@ -1353,7 +1431,7 @@ def optimize_g1_outer_boundaries(
         and (
             (
                 net.curves[cid].ribbon.cole_grade == "G2_STRUCTURAL_CREASE"
-                and (net.curves[cid].arc_length() / p_med) >= 6.5
+                and (net.curves[cid].arc_length() / p_med) >= (6.0 if net.curves[cid].ribbon.is_support_contact else 6.5)
             )
             or (
                 not is_isolated_void_object
@@ -1366,7 +1444,8 @@ def optimize_g1_outer_boundaries(
     before_g1 = len(g1_cids)
     probe_cids = g1_cids + g2_cand_cids
     if not probe_cids:
-        return {"before_g1_curves": 0, "after_g1_curves": 0, "reduction_pct": 0.0}
+        return {"before_g1_curves": retired_g1, "after_g1_curves": 0,
+                "reduction_pct": 100.0 if retired_g1 else 0.0, "retired_bg_table_edges": len(background_ids)}
 
     # Step 1: Bidirectional Macroscopic Outer-Silhouette, Support-Contact & Polyhedral Rim Qualification
     S_q = 9
@@ -1411,7 +1490,7 @@ def optimize_g1_outer_boundaries(
             poly_rf = float(poly_rim_fracs[g2_sub_idx])
             is_g4_cand = rib.cole_grade == "G4_MATERIAL_ALBEDO"
             promote_sil = n_sil_views >= 3 and sil_h >= (0.48 if is_g4_cand else 0.30) and hull_ok
-            promote_contact = (not is_g4_cand) and bool(rib.is_support_contact) and len_p >= 7.0 and hull_ok
+            promote_contact = (not is_g4_cand) and bool(rib.is_support_contact) and len_p >= 6.0 and hull_ok
             promote_poly_rim = (not is_g4_cand) and poly_rf >= 0.22 and len_p >= 7.5 and hull_ok
             if promote_sil or promote_contact or promote_poly_rim:
                 cp_g1 = copy.deepcopy(c)
@@ -1426,7 +1505,7 @@ def optimize_g1_outer_boundaries(
 
         # On isolated void-background objects (e.g. smooth rounded ceramic pot), retire smooth low-dihedral
         # grazing chords along the outer vessel wall so the exact alpha=0.50 contour draws 1 unbroken stroke!
-        if has_ply and dih < 21.0 and rib.albedo_contrast < 0.14 and sil_h >= 0.20:
+        if not rib.is_support_contact and has_ply and dih < 21.0 and rib.albedo_contrast < 0.14 and sil_h >= 0.20:
             if is_isolated_void_object or len_p < 26.0 or rib.view_mode == "HORIZON_CONTOUR":
                 del net.curves[cid]
                 retired_grazing_crumbs += 1
@@ -1442,7 +1521,7 @@ def optimize_g1_outer_boundaries(
             )
         is_macro_corner = rib.cole_category == "SHARP_CREASE" and (sil_h >= 0.18 or occ_h >= 0.24) and len_p >= 7.0
 
-        if is_true_outer or is_major_occ or is_macro_corner:
+        if rib.is_support_contact or is_true_outer or is_major_occ or is_macro_corner:
             qualified_g1.append(copy.deepcopy(c))
             del net.curves[cid]
         else:
@@ -1452,7 +1531,8 @@ def optimize_g1_outer_boundaries(
     if not qualified_g1:
         net.rebuild_node_incidence()
         return {
-            "before_g1_curves": before_g1,
+            "before_g1_curves": before_g1 + retired_g1,
+            "retired_bg_table_edges": len(background_ids),
             "after_g1_curves": 0,
             "reduction_pct": 100.0,
             "promoted_outer_g2_to_g1": promoted_outer_g2,
@@ -1578,7 +1658,9 @@ def optimize_g1_outer_boundaries(
             min_comp_p = 18.0 if is_isolated_void_object else 10.5
         else:
             min_comp_p = 48.0 if is_isolated_void_object else 26.0
-        if not trk.is_closed and (tot_comp_p < min_comp_p or (not has_corner_neighbor and len_p_trk < 7.0)):
+        is_contact = any(m.ribbon is not None and m.ribbon.is_support_contact for m in trk.members)
+        too_short = tot_comp_p < min_comp_p or (not has_corner_neighbor and len_p_trk < 7.0)
+        if not is_contact and not trk.is_closed and too_short:
             for m_orig in trk.members:
                 mc = copy.deepcopy(m_orig)
                 _demote_curve_from_g1(mc)
@@ -1736,9 +1818,10 @@ def optimize_g1_outer_boundaries(
     closed_g1_prims = sum(1 for c in new_g1_prims if c.start_node_id >= 0 and c.start_node_id == c.end_node_id)
 
     return {
-        "before_g1_curves": before_g1,
+        "before_g1_curves": before_g1 + retired_g1,
+        "retired_bg_table_edges": len(background_ids),
         "after_g1_curves": after_g1,
-        "reduction_pct": round(100.0 * (1.0 - after_g1 / max(1, before_g1)), 2),
+        "reduction_pct": round(100.0 * (1.0 - after_g1 / max(1, before_g1 + retired_g1)), 2),
         "promoted_outer_g2_to_g1": promoted_outer_g2,
         "demoted_interior_to_g2_g3": demoted_interior + demoted_isolated_short,
         "retired_grazing_crumbs": retired_grazing_crumbs,
@@ -1752,20 +1835,20 @@ def optimize_g1_outer_boundaries(
     }
 
 
-def compute_view_dependent_g1_promotions(
+def _smoothstep(edge0: float, edge1: float, x: float) -> float:
+    t = min(1.0, max(0.0, (x - edge0) / (edge1 - edge0)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def compute_view_dependent_g1_weights(
     net: CurveNetwork3D,
     view: MultiModalView,
     geom_b: Any | None = None,
     hr: Any | None = None,
-) -> set[int]:
-    """Identify `G2` polyhedral creases & outer-footprint boundaries that dynamically act as
-    `G1_PRIMARY_CONTOUR` from camera `view` (`(N_1 . v)(N_2 . v) <= 0.04` or 2D object outer envelope).
-
-    Strictly pure-3D geometry: uses ONLY `net`, camera pose `view.w2c/fx/fy/cx/cy/cam_center`,
-    and pure-3D `RaDeGeometryBuffer` `geom_b` (`depth`, `alpha`). NEVER reads `view.rgb` or `view.edge_mask`.
-    """
+) -> dict[int, float]:
+    """Weight visible creases and material boundaries using camera pose, projected geometry, depth and alpha."""
     if not net.curves:
-        return set()
+        return {}
 
     p_med = max(float(np.median([c.pixel_scale for c in net.curves.values()])), 1e-6)
     excluded_roles = ("CANONICAL_WINDOW_MUNTIN", "CANONICAL_RECTANGLE_EDGE", "CANONICAL_COAXIAL_ARC")
@@ -1783,7 +1866,7 @@ def compute_view_dependent_g1_promotions(
         if rib is None or c.role in excluded_roles:
             continue
         len_p = c.arc_length() / p_med
-        if rib.cole_grade == "G2_STRUCTURAL_CREASE" and len_p >= 6.5:
+        if rib.cole_grade == "G2_STRUCTURAL_CREASE" and len_p >= (6.0 if rib.is_support_contact else 6.5):
             pass
         elif rib.cole_grade == "G4_MATERIAL_ALBEDO" and rib.photometric_stationarity >= 0.34 and len_p >= 8.0:
             pass
@@ -1797,7 +1880,7 @@ def compute_view_dependent_g1_promotions(
         off += len(pts_c)
 
     if not cand_curves:
-        return set()
+        return {}
 
     pts_all = np.concatenate(pts_chunks, axis=0)
     h, w = int(view.height), int(view.width)
@@ -1817,11 +1900,7 @@ def compute_view_dependent_g1_promotions(
             d_at = np.asarray(depth_map, dtype=np.float32)[v_a, u_a]
             is_occ_all = is_occ_all | ((d_at > 0.15) & (z_all > d_at + 6.0 * p_med))
 
-    # Build pure-3D view outer footprint distance & tangent field (using geom_b.depth, never view.rgb/edge_mask)
-    fake_geom_view = copy.copy(view)
-    fake_geom_view.rgb = None
-    fake_geom_view.depth = np.asarray(depth_map, dtype=np.float32) if depth_map is not None else None
-    env_m, env_tx, env_ty, has_env = _stamp_network_outer_footprint_contour(net, fake_geom_view, p_med, border_pad=4)
+    env_m, env_tx, env_ty, has_env = _stamp_network_outer_footprint_contour(net, view, p_med, depth_map)
     if has_env:
         dt_env, near_env = distance_transform_edt(~env_m, return_indices=True)
         tx_env = env_tx[near_env[0], near_env[1]]
@@ -1829,8 +1908,9 @@ def compute_view_dependent_g1_promotions(
     else:
         dt_env = tx_env = ty_env = None
 
-    cos_28 = math.cos(math.radians(28.0))
-    promoted_ids: set[int] = set()
+    cos_32 = math.cos(math.radians(32.0))
+    cos_18 = math.cos(math.radians(18.0))
+    weights: dict[int, float] = {}
     d_arr = np.asarray(depth_map, dtype=np.float32) if depth_map is not None else None
     a_arr = np.asarray(alpha_map, dtype=np.float32) if alpha_map is not None else None
 
@@ -1863,26 +1943,21 @@ def compute_view_dependent_g1_promotions(
         tu_y = np.where(tn2 > 1e-6, dv / np.maximum(tn2, 1e-6), 0.0)
 
         # Criterion A: Lies directly on the 2D outer object footprint perimeter in `view`
+        w_env = 0.0
         if dt_env is not None and tx_env is not None and ty_env is not None:
             ui = np.clip(np.rint(uv_x).astype(np.int32), 0, w - 1)
             vi = np.clip(np.rint(uv_y).astype(np.int32), 0, h - 1)
-            d_e = dt_env[vi, ui]
+            d_e = cv2.remap(dt_env, uv_x.astype(np.float32)[:, None], uv_y.astype(np.float32)[:, None],
+                             cv2.INTER_LINEAR).ravel()
             dot_e = np.abs(tu_x * tx_env[vi, ui] + tu_y * ty_env[vi, ui])
             tol_px = 3.8 if rib.cole_grade == "G4_MATERIAL_ALBEDO" else 4.8
-            if float(np.percentile(d_e, 65.0)) <= tol_px and float(np.median(dot_e)) >= cos_28:
-                promoted_ids.add(int(c.curve_id))
-                continue
+            w_env = _smoothstep(tol_px + 2.2, max(0.5, tol_px - 1.2), float(np.percentile(d_e, 65)))
+            w_env *= _smoothstep(cos_32, cos_18, float(np.median(dot_e)))
 
-        if rib.cole_grade != "G2_STRUCTURAL_CREASE":
-            continue
-
-        # Criterion B1: 3D Object-Support Contact Seam
-        if rib.is_support_contact:
-            promoted_ids.add(int(c.curve_id))
-            continue
-
-        # Criterion B2: Polyhedral Silhouette-Crease Duality `(N_1 . v)(N_2 . v) <= 0.04`
-        if (
+        is_g2 = rib.cole_grade == "G2_STRUCTURAL_CREASE"
+        w_sup = float(is_g2 and rib.is_support_contact)
+        w_poly = 0.0
+        if is_g2 and (
             rib.face_normal_pos is not None
             and rib.face_normal_neg is not None
             and max(float(rib.planar_dihedral_deg), float(rib.dihedral_deg)) >= 30.0
@@ -1893,27 +1968,43 @@ def compute_view_dependent_g1_promotions(
             v_ray /= np.maximum(np.linalg.norm(v_ray, axis=1, keepdims=True), 1e-9)
             d1 = float(np.median(v_ray @ n1))
             d2 = float(np.median(v_ray @ n2))
-            if max(d1, d2) >= 0.14 and min(d1, d2) <= 0.06:
-                nu_x, nu_y = -tu_y, tu_x
-                up_i = np.clip(np.rint(uv_x + 5.2 * nu_x).astype(np.int32), 0, w - 1)
-                vp_i = np.clip(np.rint(uv_y + 5.2 * nu_y).astype(np.int32), 0, h - 1)
-                um_i = np.clip(np.rint(uv_x - 5.2 * nu_x).astype(np.int32), 0, w - 1)
-                vm_i = np.clip(np.rint(uv_y - 5.2 * nu_y).astype(np.int32), 0, h - 1)
+            w_norm = _smoothstep(0.06, 0.22, max(d1, d2)) * _smoothstep(0.16, -0.02, min(d1, d2))
+            if w_norm > 0:
+                # Bilinear probes avoid pixel-boundary jumps as the camera orbits.
+                dx, dy = -5.2 * tu_y, 5.2 * tu_x
 
-                has_step = d_arr is None and a_arr is None
-                if a_arr is not None and float(np.median(np.minimum(a_arr[vp_i, up_i], a_arr[vm_i, um_i]))) < 0.35:
-                    has_step = True
-                if not has_step and d_arr is not None:
-                    zp = d_arr[vp_i, up_i]
-                    zm = d_arr[vm_i, um_i]
-                    z_near = np.minimum(zp, zm)
-                    z_far = np.maximum(zp, zm)
-                    if float(np.median(z_near)) <= 0.15 or (
-                        float(np.median(z_near - zv)) <= 4.0 * p_med
-                        and float(np.median((z_far - zv) / np.maximum(zv, 0.2))) >= 0.015
-                    ):
-                        has_step = True
-                if has_step:
-                    promoted_ids.add(int(c.curve_id))
+                def sides(field: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                    xy = np.stack([uv_x + dx, uv_x - dx]).astype(np.float32)
+                    yy = np.stack([uv_y + dy, uv_y - dy]).astype(np.float32)
+                    values = cv2.remap(field, xy, yy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    return np.minimum(*values), np.maximum(*values)
 
-    return promoted_ids
+                w_step = float(d_arr is None and a_arr is None)
+                if a_arr is not None:
+                    low, high = sides(a_arr)
+                    w_step = _smoothstep(0.16, 0.65, float(np.median(high - low)))
+                if d_arr is not None:
+                    near, far = sides(d_arr)
+                    near_fit = _smoothstep(7.0, 2.0, float(np.median((near - zv) / p_med)))
+                    depth_step = _smoothstep(1.0, 4.0, float(np.median((far - zv) / p_med)))
+                    # Zero-depth void may be the near sample. Confirm that its
+                    # opposite side actually agrees with the curve's depth.
+                    void = _smoothstep(2.0, 0.0, float(np.median(near / p_med)))
+                    far_fit = _smoothstep(7.0, 2.0, float(np.median(np.abs(far - zv) / p_med)))
+                    gap = _smoothstep(1.0, 4.0, float(np.median((far - near) / p_med)))
+                    w_step = max(w_step, near_fit * depth_step * gap, void * far_fit)
+                w_poly = w_norm * w_step
+        weight = max(w_env, w_sup, w_poly)
+        if weight > 0.01:
+            weights[int(c.curve_id)] = round(weight, 4)
+    return weights
+
+
+def compute_view_dependent_g1_promotions(
+    net: CurveNetwork3D,
+    view: MultiModalView,
+    geom_b: Any | None = None,
+    hr: Any | None = None,
+) -> set[int]:
+    weights = compute_view_dependent_g1_weights(net, view, geom_b, hr)
+    return {cid for cid, weight in weights.items() if weight >= 0.50}

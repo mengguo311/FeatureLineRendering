@@ -37,7 +37,7 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 from scipy.special import expit
 
-from .multimodal_data import MultiModalSceneBundle
+from .multimodal_data import MultiModalSceneBundle, MultiModalView
 from .schema import (
     COLE_CATEGORIES,
     COLE_CATEGORY_COLORS,
@@ -302,56 +302,107 @@ def _detect_dominant_support_planes(
     n_pts = len(xyz_d)
     if n_pts < 120:
         return []
-    stride = max(1, n_pts // 6000)
-    pts_sub = xyz_d[::stride]
-    nrm_sub = nrm_d[::stride]
-    w_sub = area_w[::stride]
-    tot_w = max(float(np.sum(w_sub)), 1e-12)
     rng = np.random.default_rng(2008)
-    cos_16 = math.cos(math.radians(16.0))
-    planes: list[tuple[np.ndarray, np.ndarray]] = []
-    avail = np.ones(len(pts_sub), dtype=bool)
-
-    for _p_idx in range(2):
-        cand_ids = np.flatnonzero(avail)
-        if len(cand_ids) < 60:
+    tot_w = float(area_w.sum())
+    if tot_w <= 0:
+        return []
+    # Sample area (not PLY record order) for inexpensive hypothesis scoring.
+    # The final inlier and elevated fractions use the entire surfel field.
+    if n_pts > 12000:
+        ix = rng.choice(n_pts, size=12000, p=area_w / tot_w)
+        w_sub = np.ones(len(ix))
+    else:
+        ix = np.arange(n_pts)
+        w_sub = area_w
+    pts_sub, nrm_sub = xyz_d[ix], nrm_d[ix]
+    sample_mass = w_sub.sum()
+    cos_22 = math.cos(math.radians(22.0))
+    planes = []
+    available = area_w > 0
+    for _ in range(2):
+        candidates = np.flatnonzero(available[ix] & (w_sub > 0))
+        if len(candidates) < 3:
             break
-        probs = w_sub[cand_ids] / max(float(np.sum(w_sub[cand_ids])), 1e-12)
-        picks = rng.choice(cand_ids, size=min(96, len(cand_ids)), replace=False, p=probs)
-        best_score = 0.0
-        best_plane: tuple[np.ndarray, np.ndarray] | None = None
-        best_inliers: np.ndarray | None = None
-
+        prob = w_sub[candidates]
+        picks = rng.choice(candidates, min(384, len(candidates)), replace=False, p=prob / prob.sum())
+        best_mass = 0.0
+        best = None
         for pid in picks:
-            n0 = nrm_sub[pid]
-            p0 = pts_sub[pid]
-            signed_h = (pts_sub - p0[None, :]) @ n0
-            in_m = avail & (np.abs(signed_h) <= 3.0 * p_med) & ((nrm_sub @ n0) >= cos_16)
-            in_w = float(np.sum(w_sub[in_m]))
-            if in_w / tot_w < 0.13:
+            normal = nrm_sub[pid]
+            origin = pts_sub[pid]
+            heights = (pts_sub - origin) @ normal
+            inliers = available[ix] & (np.abs(heights) <= 4.5 * p_med) & (np.abs(nrm_sub @ normal) >= cos_22)
+            mass = w_sub[inliers].sum()
+            if mass <= best_mass:
                 continue
-            above_w = float(np.sum(w_sub[signed_h > 8.0 * p_med]))
-            if above_w / tot_w < 0.10:
-                continue
-            if in_w > best_score:
-                best_score = in_w
-                w_in = w_sub[in_m]
-                o_ref = np.average(pts_sub[in_m], axis=0, weights=w_in)
-                n_ref = np.average(nrm_sub[in_m], axis=0, weights=w_in)
-                n_ref /= max(float(np.linalg.norm(n_ref)), 1e-9)
-                best_plane = (o_ref, n_ref)
-                best_inliers = in_m
-
-        if best_plane is None or best_inliers is None:
+            above = w_sub[heights > 6.5 * p_med].sum()
+            below = w_sub[heights < -6.5 * p_med].sum()
+            if max(above, below) >= 0.10 * sample_mass:
+                best = (origin, normal)
+                best_mass = mass
+        if best is None:
             break
-        planes.append(best_plane)
-        avail[best_inliers] = False
+        origin, normal = best
+        # Re-estimate both normal and slab membership as a noisy seed settles.
+        spans_plane = False
+        for _refine in range(3):
+            heights = (xyz_d - origin) @ normal
+            inliers = available & (np.abs(heights) <= 4.5 * p_med) & (np.abs(nrm_d @ normal) >= cos_22)
+            if inliers.sum() < 3:
+                break
+            weights = area_w[inliers]
+            origin = np.average(xyz_d[inliers], axis=0, weights=weights)
+            centered = xyz_d[inliers] - origin
+            variances, axes = np.linalg.eigh(centered.T @ (weights[:, None] * centered))
+            spans_plane = variances[1] > 1e-10 * max(variances[-1], 0.0)
+            if not spans_plane:
+                break
+            normal = axes[:, 0]
+        heights = (xyz_d - origin) @ normal
+        inliers = available & (np.abs(heights) <= 4.5 * p_med) & (np.abs(nrm_d @ normal) >= cos_22)
+        if inliers.sum() < 3 or area_w[inliers].sum() < 0.065 * tot_w:
+            break
+        above = area_w[heights > 6.5 * p_med].sum()
+        below = area_w[heights < -6.5 * p_med].sum()
+        if spans_plane and above != below and max(above, below) >= 0.10 * tot_w:
+            planes.append((origin, normal if above >= below else -normal))
+        available[inliers] = False
     return planes
+
+
+def _find_object_support_planes(
+    xyz: np.ndarray, normals: np.ndarray, area: np.ndarray, curve_samples: np.ndarray,
+    views: list[MultiModalView], p_med: float,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Fit within the asset bounds, then its basal region on cropped desktop views."""
+    pad = 28.0 * p_med
+    lo, hi = curve_samples.min(axis=0) - pad, curve_samples.max(axis=0) + pad
+    local = np.all((xyz >= lo) & (xyz <= hi), axis=1)
+    planes = _detect_dominant_support_planes(xyz[local], normals[local], area[local], p_med)
+    if planes or len(views) < 3:
+        return planes
+
+    # Level cameras with different azimuths share a vertical direction
+    # perpendicular to their image-right axes. Use it only to locate the
+    # object's base. Surfel evidence determines both plane tilt and sign.
+    axes = np.stack([v.w2c[0, :3] for v in views])
+    _, singular, directions = np.linalg.svd(axes, full_matrices=False)
+    if singular[1] <= 1e-6 or singular[-1] > 0.35 * singular[1]:
+        return []
+    up = directions[-1]
+    if np.mean([v.w2c[1, :3] @ up for v in views]) > 0:
+        up = -up
+    lo, hi = np.percentile(curve_samples, [2, 98], axis=0)
+    low_h, high_h = np.percentile(curve_samples @ up, [2, 25])
+    height = xyz @ up
+    basal = (height >= low_h - pad) & (height <= high_h + 7.0 * p_med)
+    basal &= np.all((xyz >= lo - pad) & (xyz <= hi + pad), axis=1)
+    return _detect_dominant_support_planes(xyz[basal], normals[basal], area[basal], p_med)
 
 
 def _validate_training_only_views(bundle: MultiModalSceneBundle, ev: GPUViewFieldEvaluator) -> None:
     training_names = {vw.view_name for vw in bundle.train_views if vw.split == "train"}
-    for vw in ev.views:
+    for vw in [*bundle.train_views, *ev.views]:
         if vw.split != "train" or vw.view_name not in training_names:
             raise ValueError(
                 f"Cole-2008 line grading forbids held-out test views during classification: '{vw.view_name}'."
@@ -483,6 +534,7 @@ def classify_cole_line_categories(
 
     pts_l: list[np.ndarray] = []
     tng_l: list[np.ndarray] = []
+    curve_normals: list[np.ndarray] = []
     darboux_b_l: list[np.ndarray] = []
     len_p_arr = np.zeros(n_curves, dtype=np.float64)
     eff_len_p_arr = np.zeros(n_curves, dtype=np.float64)
@@ -497,7 +549,8 @@ def classify_cole_line_categories(
                 edge_class="SURFACE_STRIPE",
                 control_normals=np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float64), (m_c, 1)),
             )
-        _, pts, T_u, B_u, _ = c.evaluate_darboux_frame(num_samples=S)
+        _, pts, T_u, B_u, N_u = c.evaluate_darboux_frame(num_samples=S)
+        curve_normals.append(N_u)
         pts_l.append(pts)
         tng_l.append(T_u)
         darboux_b_l.append(B_u)
@@ -531,9 +584,15 @@ def classify_cole_line_categories(
     pos_vf = [vf for vf in void_fracs_tr if vf >= 0.012]
     is_isolated_void_scene = (float(np.median(pos_vf)) if pos_vf else 0.0) >= 0.45
 
+    excluded_roles = ("CANONICAL_WINDOW_MUNTIN", "CANONICAL_RECTANGLE_EDGE", "CANONICAL_COAXIAL_ARC")
+    eligible_contact = (len_p_arr >= 6.0) & np.array([net.curves[cid].role not in excluded_roles for cid in cids])
     if tree is not None and xyz_d is not None and nrm_d is not None and area_w is not None:
         nrm_d = _orient_disk_normals_by_visible_rays(xyz_d, nrm_d, evaluator, p_med)
-        support_planes = [] if is_isolated_void_scene else _detect_dominant_support_planes(xyz_d, nrm_d, area_w, p_med)
+        support_planes = []
+        if not is_isolated_void_scene:
+            support_planes = _find_object_support_planes(
+                xyz_d, nrm_d, area_w, pts_cat, bundle.train_views, p_med
+            )
 
         d_c, idx_c = tree.query(pts_cat, k=8, distance_upper_bound=6.0 * p_med, workers=-1)
         ok_c = np.isfinite(d_c) & (idx_c < len(xyz_d))
@@ -569,12 +628,10 @@ def classify_cole_line_categories(
         both_mat = both_s.reshape(n_curves, S)
         np_mat = np_u.reshape(n_curves, S, 3)
         nm_mat = nm_u.reshape(n_curves, S, 3)
-        cos_22_pl = math.cos(math.radians(22.0))
-        cos_32_pl = math.cos(math.radians(32.0))
 
         for idx_c_f, cid_f in enumerate(cids):
             ok_f = both_mat[idx_c_f]
-            if int(ok_f.sum()) >= 2 and planar_dih_arr[idx_c_f] >= 24.0:
+            if int(ok_f.sum()) >= 2:
                 fp = np.median(np_mat[idx_c_f, ok_f], axis=0)
                 fn = np.median(nm_mat[idx_c_f, ok_f], axis=0)
                 lfp, lfn = float(np.linalg.norm(fp)), float(np.linalg.norm(fn))
@@ -584,25 +641,34 @@ def classify_cole_line_categories(
                     face_pos_out[idx_c_f] = (float(fp_u[0]), float(fp_u[1]), float(fp_u[2]))
                     face_neg_out[idx_c_f] = (float(fn_u[0]), float(fn_u[1]), float(fn_u[2]))
 
-                    c_obj = net.curves[cid_f]
-                    if (
-                        support_planes
-                        and len_p_arr[idx_c_f] >= 6.0
-                        and c_obj.role
-                        not in ("CANONICAL_WINDOW_MUNTIN", "CANONICAL_RECTANGLE_EDGE", "CANONICAL_COAXIAL_ARC")
-                    ):
-                        pts_ci = pts_l[idx_c_f]
-                        for o_pl, n_pl in support_planes:
-                            h_pl = np.abs((pts_ci - o_pl[None, :]) @ n_pl)
-                            if float(np.median(h_pl)) > 4.0 * p_med:
-                                continue
-                            d_pos = abs(float(np.dot(fp_u, n_pl)))
-                            d_neg = abs(float(np.dot(fn_u, n_pl)))
-                            if max(d_pos, d_neg) >= cos_22_pl and min(d_pos, d_neg) <= cos_32_pl:
-                                d_up, _ = tree.query(pts_ci + 7.5 * p_med * n_pl[None, :], k=1, distance_upper_bound=8.0 * p_med)
-                                if float(np.mean(np.isfinite(d_up))) >= 0.40:
-                                    support_contact_arr[idx_c_f] = True
-                                    break
+        cos_28 = math.cos(math.radians(28))
+        cos_38 = math.cos(math.radians(38))
+        for origin, normal in support_planes:
+            elevated = xyz_d[(xyz_d - origin) @ normal > 6.5 * p_med]
+            if not len(elevated):
+                continue
+            elevated_tree = cKDTree(elevated)
+            probes = pts_cat + 7.5 * p_med * normal
+
+            def elevated_fraction(points: np.ndarray, radius_p: float) -> np.ndarray:
+                dist = elevated_tree.query(points, k=1, distance_upper_bound=radius_p * p_med)[0]
+                return np.isfinite(dist).reshape(n_curves, S).mean(axis=1)
+
+            heights = np.median(((pts_cat - origin) @ normal).reshape(n_curves, S), axis=1)
+            at_base = (heights >= -4.5 * p_med) & (heights <= 5.5 * p_med) & eligible_contact
+            at_base &= elevated_fraction(probes, 9.0) >= 0.35
+            plus = elevated_fraction(probes + 6.0 * p_med * B_use, 4.5)
+            minus = elevated_fraction(probes - 6.0 * p_med * B_use, 4.5)
+            for idx in np.flatnonzero(at_base):
+                fp, fn = face_pos_out[idx], face_neg_out[idx]
+                if fp is not None and fn is not None:
+                    a, b = abs(np.dot(fp, normal)), abs(np.dot(fn, normal))
+                    support_contact_arr[idx] |= max(a, b) >= cos_28 and min(a, b) <= cos_38
+                turns = np.median(np.abs(curve_normals[idx] @ normal)) <= cos_28
+                at_rim = min(plus[idx], minus[idx]) == 0 and max(plus[idx], minus[idx]) >= 0.35
+                cd50 = net.curves[cids[idx]].ribbon.albedo_contrast
+                support_contact_arr[idx] |= turns and at_rim and (planar_dih_arr[idx] >= 18 or cd50 >= 0.08)
+
     else:
         planar_dih_arr = np.array(
             [
@@ -619,29 +685,18 @@ def classify_cole_line_categories(
             if rib_f is not None:
                 face_pos_out[idx_c_f] = rib_f.face_normal_pos
                 face_neg_out[idx_c_f] = rib_f.face_normal_neg
-                support_contact_arr[idx_c_f] = bool(rib_f.is_support_contact)
+                support_contact_arr[idx_c_f] = (
+                    rib_f.is_support_contact and not is_isolated_void_scene and eligible_contact[idx_c_f]
+                )
 
-    # 2) Multi-view RaDe-GS silhouette / occlusion depth jump, dichromatic stationarity & 2D RGB edge consensus
+    # 2) Multi-view RaDe-GS silhouette / occlusion depth jump, and cached training edge consensus
     edge_ev = detail_evaluator if (detail_evaluator is not None and detail_evaluator.num_views == evaluator.num_views) else evaluator
-    rgb_list = []
-    has_rgb_list = []
-    for vw in bundle.train_views:
-        if vw.rgb is not None:
-            rgb_list.append(vw.rgb.transpose(2, 0, 1))
-            has_rgb_list.append(True)
-        else:
-            rgb_list.append(np.zeros((3, evaluator.h, evaluator.w), dtype=np.float32))
-            has_rgb_list.append(False)
-    rgb_maps = torch.tensor(np.stack(rgb_list, axis=0), dtype=torch.float32, device=device)
-    has_rgb_t = torch.tensor(has_rgb_list, dtype=torch.bool, device=device)
     has_mask_t = torch.tensor([vf >= 0.012 for vf in void_fracs_tr], dtype=torch.bool, device=device)
 
     n_tot = len(pts_cat)
     ext_frac_all = np.zeros(n_tot, dtype=np.float32)
     bevel_cliff_frac_all = np.zeros(n_tot, dtype=np.float32)
     dz_p75_all = np.zeros(n_tot, dtype=np.float32)
-    cd_p50_all = np.zeros(n_tot, dtype=np.float32)
-    stat_r_all = np.ones(n_tot, dtype=np.float32)
     vis_cnt_all = np.zeros(n_tot, dtype=np.int32)
     edge_hit_frac_all = np.zeros(n_tot, dtype=np.float32)
     edge_str_med_all = np.zeros(n_tot, dtype=np.float32)
@@ -755,14 +810,8 @@ def classify_cole_line_categories(
         edge_hit = vis & (best_dt <= 2.25)
         edge_hit_frac_all[s:e] = (edge_hit.float().sum(dim=0) / vis_denom).cpu().numpy()
 
-        rgb_p = F.grid_sample(rgb_maps, gp, mode="bilinear", padding_mode="border", align_corners=True).squeeze(-1)
-        rgb_m = F.grid_sample(rgb_maps, gm, mode="bilinear", padding_mode="border", align_corners=True).squeeze(-1)
-        cdiff = torch.linalg.norm(rgb_p - rgb_m, dim=1)
-
         bfg_np = both_fg.cpu().numpy()
         rdz_np = rel_dz.cpu().numpy()
-        rgb_ok_np = (vis & has_rgb_t[:, None] & (~one_side_alpha)).cpu().numpy()
-        cd_np = cdiff.cpu().numpy()
         vis_np = vis.cpu().numpy()
         estr_np = best_estr.cpu().numpy()
 
@@ -770,13 +819,6 @@ def classify_cole_line_categories(
             dv_b = rdz_np[bfg_np[:, bi], bi]
             if len(dv_b) >= 2:
                 dz_p75_all[s + bi] = float(np.percentile(dv_b, 75.0))
-            cv_b = cd_np[rgb_ok_np[:, bi], bi]
-            if len(cv_b) >= 2:
-                p50 = float(np.percentile(cv_b, 50.0))
-                p25 = float(np.percentile(cv_b, 25.0))
-                p85 = max(float(np.percentile(cv_b, 85.0)), 1e-4)
-                cd_p50_all[s + bi] = p50
-                stat_r_all[s + bi] = p25 / p85
             es_b = estr_np[vis_np[:, bi], bi]
             if len(es_b) >= 1:
                 edge_str_med_all[s + bi] = float(np.percentile(es_b, 65.0))
@@ -801,13 +843,11 @@ def classify_cole_line_categories(
         ef = float(np.median(ext_frac_all[sl]))
         bevel_cf = float(np.percentile(bevel_cliff_frac_all[sl], 65.0))
         dz75 = max(float(np.median(dz_p75_all[sl])), float(rib.depth_jump_rel) if ply_str is None else 0.0)
-        is_non_window = c.role not in ("CANONICAL_WINDOW_MUNTIN", "CANONICAL_RECTANGLE_EDGE", "CANONICAL_COAXIAL_ARC")
+        is_non_window = c.role not in excluded_roles
         if is_non_window and bevel_cf >= 0.24:
             dz75 = max(dz75, 0.026)
-        cd50 = float(np.median(cd_p50_all[sl]))
-        if cd50 <= 1e-6 and rib.albedo_contrast > 0.0:
-            cd50 = float(rib.albedo_contrast)
-        stat_r = float(np.clip(np.median(stat_r_all[sl]), 0.0, 1.0))
+        cd50 = float(rib.albedo_contrast)
+        stat_r = float(np.clip(rib.photometric_stationarity, 0.0, 1.0))
         dih = float(planar_dih_arr[idx])
         ob3d = float(open_boundary_3d_frac[idx])
         is_sup_c = bool(support_contact_arr[idx])
@@ -902,6 +942,8 @@ def classify_cole_line_categories(
         rib.cole_grade = grade
         rib.planar_dihedral_deg = round(float(planar_dih_arr[idx]), 2)
         rib.photometric_stationarity = round(float(stat_r_curve[idx]), 4)
+        if tree is not None and not support_contact_arr[idx] and planar_dih_arr[idx] < 24.0:
+            face_pos_out[idx] = face_neg_out[idx] = None
         rib.face_normal_pos = face_pos_out[idx]
         rib.face_normal_neg = face_neg_out[idx]
         rib.is_support_contact = bool(support_contact_arr[idx])

@@ -123,6 +123,8 @@ class ViewStrokePlan:
     halo_ribbons: list[VisibleStrokeRibbon] = field(default_factory=list)
     glint_ribbons: list[VisibleStrokeRibbon] = field(default_factory=list)
     stipple_dots: list[StippleDot2D] = field(default_factory=list)
+    view_promoted_chain_count: int = 0
+    mean_view_promotion_weight: float = 0.0
 
 
 def _deterministic_phase(chain_id: int, pts: np.ndarray) -> float:
@@ -802,6 +804,7 @@ def evaluate_view_stroke_plan(
     *,
     device: Any = None,
     cached_dyn_prims: list[ParametricCurvePrimitive] | None = None,
+    view_g1_weights: dict[int, float] | None = None,
 ) -> ViewStrokePlan:
     """Evaluate 8-D view-coupled physical stroke attributes, occlusion halos, stipples,
     specular glints, and optional X-ray canonical dashed overlays for `view`.
@@ -952,6 +955,7 @@ def evaluate_view_stroke_plan(
     nrm_batch = np.concatenate(nrm_batch_list, axis=0)
     occ_batch, ndotv_batch = hr.compute_point_occlusion_and_ndotv(pts_batch, view, geom_buf, normals=nrm_batch)
 
+    promotion_weights = []
     for ch, rule, is_canonical, pts, tan, binrm, nrm, arc_s, ao, dark_rgb, blum, (s0_b, s1_b) in prepared_items:
         is_occ_raw = occ_batch[s0_b:s1_b]
         ndotv = ndotv_batch[s0_b:s1_b]
@@ -1071,10 +1075,21 @@ def evaluate_view_stroke_plan(
         elif ch.cole_category == "SHARP_CREASE" and ch.dihedral_deg > 0.0:
             level_geom_scale = 0.85 + 0.30 * min(1.35, (ch.dihedral_deg / 90.0) ** 0.6)
 
+        width = rule.width_px * level_geom_scale
+        opacity = rule.opacity
+        halo = rule.halo_width_px
+        w_sil = 0.0
+        if view_g1_weights and ch.cole_category != "EXTERIOR_SILHOUETTE" and ch.role != "DYNAMIC_HORIZON":
+            w_sil = max((view_g1_weights.get(cid, 0.0) for cid in ch.curve_ids), default=0.0)
+        if w_sil > 0.01:
+            target = style_spec.effective_rule_for_curve("EXTERIOR_SILHOUETTE", ch.role)
+            width += w_sil * (target.width_px - width)
+            opacity += w_sil * (target.opacity - opacity)
+            halo += w_sil * (target.halo_width_px - halo)
+
         w_px = (
-            rule.width_px
+            width
             * viewport_scale
-            * level_geom_scale
             * persp
             * taper_env
             * grazing_w
@@ -1117,7 +1132,7 @@ def evaluate_view_stroke_plan(
             dry_brush_strength=rule.dry_brush_strength if rule.stroke_mode == "dry_brush" else 0.0,
         )
 
-        alpha_s = np.clip(rule.opacity * vis_hyst * grazing_a * paper_mod, 0.0, 1.0)
+        alpha_s = np.clip(opacity * vis_hyst * grazing_a * paper_mod, 0.0, 1.0)
 
         # Dispatch by stroke_mode
         if rule.stroke_mode == "stipple":
@@ -1182,6 +1197,8 @@ def evaluate_view_stroke_plan(
         runs = np.split(idx_vis, splits)
         full_closed = ch.is_closed_loop and len(runs) == 1 and len(runs[0]) == len(pts)
 
+        if w_sil > 0.01 and any(len(run) >= 2 for run in runs):
+            promotion_weights.append(w_sil)
         for run in runs:
             if len(run) < 2:
                 continue
@@ -1203,11 +1220,13 @@ def evaluate_view_stroke_plan(
                 rgb=col_rgb[run],
                 alpha=alpha_s[run] * ch.ink_weight,
                 depth=zc[run],
-                halo_width_px=rule.halo_width_px * viewport_scale * ch.ink_weight,
+                halo_width_px=halo * viewport_scale * ch.ink_weight,
                 is_closed=full_closed,
             )
             target_list.append(rib)
-            if rule.halo_width_px * ch.ink_weight > 0.05 and layer_tag in {"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"}:
+            if halo > 0.0 and (w_sil > 0.01 or layer_tag in {"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"}):
                 plan.halo_ribbons.append(rib)
 
+    plan.view_promoted_chain_count = sum(w >= 0.50 for w in promotion_weights)
+    plan.mean_view_promotion_weight = float(np.mean(promotion_weights)) if promotion_weights else 0.0
     return plan

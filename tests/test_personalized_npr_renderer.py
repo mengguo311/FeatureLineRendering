@@ -305,6 +305,38 @@ class TestPersonalizedNPRRenderer(unittest.TestCase):
             np.testing.assert_allclose(b.alpha, .75*a.alpha)
             self.assertAlmostEqual(b.halo_width_px, .75*a.halo_width_px)
 
+    def test_npr_smooth_view_dependent_g1_width_and_halo_blending(self) -> None:
+        curve = ParametricCurvePrimitive(
+            7, "LINE_3D", np.array([[-.3, 0., 0.], [.3, 0., 0.]]), np.array([0., 0., 1., 1.]), 1,
+            pixel_scale=.01, ribbon=RibbonGeometry("DIHEDRAL_CREASE", np.tile([0., 0., 1.], (2, 1)),
+                                                   cole_category="SHARP_CREASE", cole_salience=.95),
+        )
+        net = CurveNetwork3D("blend", curves={7: curve})
+        chains = assemble_stroke_chains(net)
+        n = len(chains[0].pts_3d)
+        cues = NetworkSurfaceCues(.01, np.array([0., 0., 1.]), [np.zeros(n)], [np.full((n, 3), .2)],
+                                  [np.full(n, .5)], [np.zeros(n)])
+        view = _make_camera_view(poison_rgb=True)
+        style = get_npr_style_preset("arch_pen_wash")
+        ribbons = []
+        for w in (0.0, 0.5, 1.0):
+            plan = evaluate_view_stroke_plan(net, chains, cues, view, _DummyHorizonRenderer(), _make_flat_geom_buffer(),
+                                             style, view_g1_weights={7: w})
+            rib, = plan.ribbons_by_category["SHARP_CREASE"]
+            ribbons.append(rib)
+            self.assertEqual(bool(plan.halo_ribbons), w > 0)
+            self.assertEqual(plan.view_promoted_chain_count, int(w >= .5))
+            self.assertAlmostEqual(plan.mean_view_promotion_weight, w)
+        for attr in ("width_px", "alpha", "halo_width_px"):
+            low, mid, high = [getattr(rib, attr) for rib in ribbons]
+            self.assertTrue(np.all(high > low), attr)
+            np.testing.assert_allclose(mid, .5 * (low + high))
+        target = style.level_rules["EXTERIOR_SILHOUETTE"]
+        base = style.level_rules["SHARP_CREASE"]
+        np.testing.assert_allclose(ribbons[-1].width_px, ribbons[0].width_px * target.width_px / base.width_px)
+        np.testing.assert_allclose(ribbons[-1].alpha, ribbons[0].alpha * target.opacity / base.opacity)
+        self.assertAlmostEqual(ribbons[-1].halo_width_px, target.halo_width_px * view.width / 800)
+
     def test_hysteresis_visibility_bridges_glossy_microgap_not_real_occluder(self) -> None:
         p_med = 0.01
         arc_s = np.linspace(0.0, 0.30, 31)  # step = 1.0 * p_med

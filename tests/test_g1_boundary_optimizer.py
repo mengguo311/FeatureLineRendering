@@ -5,16 +5,26 @@ from __future__ import annotations
 import math
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
 from scipy.ndimage import distance_transform_edt
+from scipy.spatial import cKDTree
 
 from tests.test_universal_pipeline import _make_synthetic_bundle
+from vec_spline3d_universal.cole_line_taxonomy import (
+    _detect_dominant_support_planes,
+    classify_cole_line_categories,
+)
 from vec_spline3d_universal.g1_boundary_optimizer import (
     compute_view_dependent_g1_promotions,
+    compute_view_dependent_g1_weights,
+    identify_foreground_object_core,
     optimize_g1_outer_boundaries,
 )
+from vec_spline3d_universal.horizon_decoupling import SurfaceCoupledHorizonRenderer
 from vec_spline3d_universal.schema import (
     CurveNetwork3D,
     ParametricCurvePrimitive,
@@ -41,6 +51,44 @@ def _stamp_disk_or_rect_silhouette(bundle: object, kind: str, radius_or_half: fl
         vw.alpha = fg.astype(np.float32)
         vw.outside_hull_dt = distance_transform_edt(~fg).astype(np.float32)
         vw.depth = np.where(fg, t_hit, 0.0).astype(np.float32)
+
+
+def _make_cam_view(base_vw, cam_pos: np.ndarray) -> object:
+    fwd = -cam_pos / np.linalg.norm(cam_pos)
+    up_ref = np.array([0.0, 1.0, 0.0])
+    right = np.cross(fwd, up_ref)
+    right /= np.linalg.norm(right)
+    down = np.cross(fwd, right)
+    R = np.vstack([right, down, fwd])
+    t_v = -R @ cam_pos
+    w2c = np.eye(4)
+    w2c[:3, :3], w2c[:3, 3] = R, t_v
+    c2w = np.linalg.inv(w2c)
+    # Depth buffer: foreground box x <= 0.12 at z_cam, background roof/table behind x > 0.12 (+12% further)
+    uu, vv = np.meshgrid(np.arange(base_vw.width, dtype=np.float64), np.arange(base_vw.height, dtype=np.float64))
+    dc = np.stack([(uu - base_vw.cx) / base_vw.fx, (vv - base_vw.cy) / base_vw.fy, np.ones_like(uu)], axis=-1)
+    dw = dc @ c2w[:3, :3].T
+    t_hit = np.where(np.abs(dw[:, :, 2]) > 1e-5, -cam_pos[2] / dw[:, :, 2], 1.5)
+    xw = cam_pos[0] + t_hit * dw[:, :, 0]
+    z_fg = t_hit
+    d_buf = np.where(xw <= 0.125, z_fg, z_fg * 1.15).astype(np.float32)
+    return replace(
+        base_vw,
+        w2c=w2c,
+        c2w=c2w,
+        cam_center=cam_pos.copy(),
+        alpha=np.ones((base_vw.height, base_vw.width), dtype=np.float32),
+        depth=d_buf,
+    )
+
+
+def _crease(cid, start, end, p):
+    return ParametricCurvePrimitive(
+        cid, "LINE_3D", np.array([start, end], dtype=float), clamped_uniform_knots(2, 1), 1,
+        pixel_scale=p,
+        ribbon=RibbonGeometry("DIHEDRAL_CREASE", np.tile([1., 0., 0.], (2, 1)),
+                              cole_grade="G2_STRUCTURAL_CREASE", cole_category="SHARP_CREASE"),
+    )
 
 
 class TestG1BoundaryOptimizer(unittest.TestCase):
@@ -327,43 +375,15 @@ class TestG1BoundaryOptimizer(unittest.TestCase):
 
         base_vw = bundle.train_views[0]
 
-        def _make_cam_view(cam_pos: np.ndarray) -> object:
-            fwd = -cam_pos / np.linalg.norm(cam_pos)
-            up_ref = np.array([0.0, 1.0, 0.0])
-            right = np.cross(fwd, up_ref)
-            right /= np.linalg.norm(right)
-            down = np.cross(fwd, right)
-            R = np.vstack([right, down, fwd])
-            t_v = -R @ cam_pos
-            w2c = np.eye(4)
-            w2c[:3, :3], w2c[:3, 3] = R, t_v
-            c2w = np.linalg.inv(w2c)
-            # Depth buffer: foreground box x <= 0.12 at z_cam, background roof/table behind x > 0.12 (+12% further)
-            uu, vv = np.meshgrid(np.arange(base_vw.width, dtype=np.float64), np.arange(base_vw.height, dtype=np.float64))
-            dc = np.stack([(uu - base_vw.cx) / base_vw.fx, (vv - base_vw.cy) / base_vw.fy, np.ones_like(uu)], axis=-1)
-            dw = dc @ c2w[:3, :3].T
-            t_hit = np.where(np.abs(dw[:, :, 2]) > 1e-5, -cam_pos[2] / dw[:, :, 2], 1.5)
-            xw = cam_pos[0] + t_hit * dw[:, :, 0]
-            z_fg = t_hit
-            d_buf = np.where(xw <= 0.125, z_fg, z_fg * 1.15).astype(np.float32)
-            return replace(
-                base_vw,
-                w2c=w2c,
-                c2w=c2w,
-                cam_center=cam_pos.copy(),
-                alpha=np.ones((base_vw.height, base_vw.width), dtype=np.float32),
-                depth=d_buf,
-            )
-
         # Oblique right view sees BOTH front face (N1) and right face (N2) -> c_poly stays G2!
-        vw_both_faces = _make_cam_view(np.array([0.85, 0.0, 1.10]))
+        vw_both_faces = _make_cam_view(base_vw, np.array([0.85, 0.0, 1.10]))
         prom_both = compute_view_dependent_g1_promotions(net, vw_both_faces)
         self.assertNotIn(0, prom_both)
         self.assertIn(1, prom_both)
         self.assertNotIn(2, prom_both)
 
         # Oblique left view: front face N1 faces camera, right face N2 turns back-facing -> c_poly promotes to G1!
-        vw_left_rim = _make_cam_view(np.array([-0.65, 0.0, 1.25]))
+        vw_left_rim = _make_cam_view(base_vw, np.array([-0.65, 0.0, 1.25]))
         prom_rim = compute_view_dependent_g1_promotions(net, vw_left_rim)
         self.assertIn(0, prom_rim)
         self.assertIn(1, prom_rim)
@@ -467,6 +487,98 @@ class TestG1BoundaryOptimizer(unittest.TestCase):
         g2_c = [c for c in net.curves.values() if c.ribbon.cole_grade == "G2_STRUCTURAL_CREASE"]
         self.assertEqual(len(g1_c), 4)
         self.assertEqual(len(g2_c), 16)
+
+    def test_continuous_view_dependent_g1_weights_monotonic_across_orbit_and_zero_leakage(self) -> None:
+        pts = np.array([[0.12, -0.14, 0.0], [0.12, 0.14, 0.0]])
+        bundle = _make_synthetic_bundle([pts])
+        curve = _crease(0, *pts, bundle.median_pixel_scale)
+        curve.ribbon.face_normal_pos = (0., 0., 1.)
+        curve.ribbon.face_normal_neg = (1., 0., 0.)
+        curve.ribbon.planar_dihedral_deg = 90.0
+        net = CurveNetwork3D("orbit", curves={0: curve})
+        weights = []
+        for angle in np.radians([22, 8, 5, 2, -6]):
+            cam = pts.mean(axis=0) + 1.4 * np.array([np.sin(angle), 0., np.cos(angle)])
+            view = replace(_make_cam_view(bundle.train_views[0], cam), split="test")
+            result = compute_view_dependent_g1_weights(net, view)
+            poisoned = replace(view, rgb=np.full_like(view.rgb, np.nan),
+                               edge_mask=np.zeros_like(view.edge_mask), edge_dt=np.full_like(view.edge_dt, np.nan),
+                               edge_strength=np.full_like(view.edge_strength, np.nan))
+            self.assertEqual(result, compute_view_dependent_g1_weights(net, poisoned))
+            weights.append(result.get(0, 0.0))
+        self.assertEqual(weights[0], 0.0)
+        self.assertTrue(0.05 < weights[2] < 0.95)
+        self.assertGreaterEqual(weights[-1], 0.90)
+        self.assertTrue(np.all(np.diff(weights) > 0), weights)
+
+    def test_distant_background_table_edge_isolated_while_object_contact_kept(self) -> None:
+        bundle = _make_synthetic_bundle([np.array([[-.4, 0., 0.], [.4, 0., 0.]])])
+        p = bundle.median_pixel_scale
+        curves = {i: _crease(i, [-.4, i*p, 0.], [.4, i*p, 0.], p) for i in range(16)}
+        seam = curves[0]
+        seam.ribbon.is_support_contact = True
+        border = _crease(16, [-8*p, -60*p, 0], [8*p, -60*p, 0], p)
+        border.ribbon.cole_grade = "G1_PRIMARY_CONTOUR"
+        curves[16] = border
+        net = CurveNetwork3D("desktop", curves=curves)
+        core, pts, outliers = identify_foreground_object_core(net, p)
+        self.assertEqual(core, set(range(16)))
+        np.testing.assert_array_equal(outliers, [16])
+        self.assertGreater(cKDTree(pts).query(border.control_points)[0].min(), 38*p)
+        # Backproject identical depth steps at the object and at the table rim.
+        # Both have surfel support and both fall within the legacy 95p radius.
+        view = _make_cam_view(bundle.train_views[0], np.array([0., 0., 2.2]))
+        jump = np.zeros_like(view.alpha)
+        jump[80, 72:88] = jump[140, 72:88] = .10
+        geom = SimpleNamespace(alpha=view.alpha, depth=np.full_like(jump, 2.2), depth_jump=jump)
+        surfels = np.concatenate([c.evaluate(32)[1] for c in [seam, border]])
+        model = SimpleNamespace(surfel_tree=cKDTree(surfels), surfel_normals=np.tile([0., 1., 0.], (len(surfels), 1)))
+        with patch("vec_spline3d_universal.horizon_decoupling.RaDeGSSurfaceModel", return_value=model):
+            hr = SurfaceCoupledHorizonRenderer("unused.ply", net, [], self.device)
+        _, spans = hr.extract_dynamic_horizon_gaussians(view, geom, np.zeros_like(jump, dtype=bool))
+        self.assertEqual(len(spans), 1)
+        self.assertLess(np.max(np.abs(spans[0].control_points[:, 1])), 2*p)
+
+        ev = GPUViewFieldEvaluator(bundle.train_views, self.device)
+        stats = optimize_g1_outer_boundaries(net, bundle, ev, self.device)
+        self.assertEqual(stats["retired_bg_table_edges"], 1)
+        self.assertGreaterEqual(stats["promoted_outer_g2_to_g1"], 1)
+        self.assertTrue(any(c.ribbon.is_support_contact and c.ribbon.cole_grade == "G1_PRIMARY_CONTOUR"
+                            for c in net.curves.values()))
+        self.assertTrue(all(c.control_points[:, 1].min() > -32*p for c in net.curves.values()))
+
+    def test_support_plane_contact_detection_triggers_on_tabletop_object(self) -> None:
+        bundle = _make_synthetic_bundle([np.array([[0., -.1, 0.], [0., .1, 0.]])])
+        p = bundle.median_pixel_scale
+        x, y = np.meshgrid(np.arange(-35, 36, 2), np.arange(-30, 31, 2))
+        table = np.column_stack([x.ravel(), y.ravel(), np.zeros(x.size)])
+        # The raised top starts just inside the rounded base. Both sides of the
+        # seam sample coplanar table normals, exercising the albedo/outer-edge path.
+        x, y = np.meshgrid(np.arange(4, 29), np.arange(-14, 15))
+        top = np.column_stack([x.ravel(), y.ravel(), np.full(x.size, 10)])
+        cloud = np.vstack([table, top]) * p
+        normals = np.tile([0., 0., -1.], (len(cloud), 1))
+        areas = np.ones(len(cloud))
+        origin, normal = _detect_dominant_support_planes(cloud, normals, areas, p)[0]
+        self.assertAlmostEqual(origin[2], 0.)
+        self.assertGreater(normal[2], .99)
+
+        curves = {i: _crease(i, [x*p, -8*p, 0], [x*p, 8*p, 0], p) for i, x in enumerate([0, 0, -25])}
+        curves[1].role = "CANONICAL_RECTANGLE_EDGE"
+        for curve in curves.values():
+            curve.ribbon.albedo_contrast = .15
+        net = CurveNetwork3D("support", curves=curves)
+        field = (cKDTree(cloud), cloud, normals, areas)
+        with patch("vec_spline3d_universal.cole_line_taxonomy._build_planar_disk_surfel_field", return_value=field):
+            for isolated in (False, True):
+                for view in bundle.train_views:
+                    view.alpha.fill(0.0 if isolated else 1.0)
+                ev = GPUViewFieldEvaluator(bundle.train_views, self.device)
+                stats = classify_cole_line_categories(net, bundle, ev, self.device)
+                self.assertEqual(stats["support_contact_curves"], int(not isolated))
+                self.assertEqual(curves[0].ribbon.is_support_contact, not isolated)
+                self.assertFalse(curves[1].ribbon.is_support_contact)
+                self.assertFalse(curves[2].ribbon.is_support_contact)
 
     def test_self_loop_micro_gap_closure_preserves_pts_tang_alignment(self) -> None:
         # Single nearly-closed circular outer ring with gap <= 2.2 p_med triggers self-loop micro-gap closure
