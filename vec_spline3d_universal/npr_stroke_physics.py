@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 from plyfile import PlyData
 from scipy.ndimage import uniform_filter1d
@@ -99,6 +100,7 @@ class VisibleStrokeRibbon:
     depth: np.ndarray           # (M,) camera-space depth z
     halo_width_px: float = 0.0
     is_closed: bool = False
+    view_silhouette: bool = False
 
 
 @dataclass
@@ -874,6 +876,45 @@ def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewp
         plan.image_space_ribbon_count += 1
 
 
+def _indicate_secondary_ribbons(plan, image_space_strokes):
+    g1 = {"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"}
+    total = sum(map(len, plan.ribbons_by_category.values())) + len(plan.glint_ribbons)
+    dense = total >= 350
+    salience = {st.stroke_id: st.salience for st in image_space_strokes or ()}
+    primary = []
+    secondary = []
+    for category, ribbons in plan.ribbons_by_category.items():
+        for ribbon in ribbons:
+            length = np.linalg.norm(np.diff(ribbon.uv, axis=0), axis=1).sum()
+            if ribbon.is_closed:
+                length += np.linalg.norm(ribbon.uv[-1] - ribbon.uv[0])
+            crease = category == "SHARP_CREASE"
+            if dense and (category in g1 or (crease and length >= 20.)):
+                primary.append(np.rint(ribbon.uv).astype(np.int32))
+            if ribbon.role.startswith("CANONICAL_") or ribbon.role == "CLOSED_CIRCLE_ARC" or ribbon.view_silhouette:
+                continue
+            if crease and length < 18.:
+                t = _smoothstep(4.5, 19., length)
+                ribbon.width_px *= .68 + .32 * t
+                ribbon.alpha *= .46 + .54 * t
+            weak_is = (ribbon.layer_tag in {"IS_DEPTH_GEOM", "IS_FLOW_APPEARANCE"}
+                       and salience[ribbon.chain_id] < .65)
+            if dense and length < 15. and (crease or weak_is):
+                secondary.append(ribbon)
+    if not primary or not secondary:
+        return
+    mask = np.zeros((plan.height, plan.width), np.float32)
+    cv2.polylines(mask, primary, False, 1., 1)
+    density = cv2.GaussianBlur(mask, (0, 0), sigmaX=7.)
+    for ribbon in secondary:
+        x, y = np.clip(np.rint(ribbon.uv).astype(int), 0, [plan.width - 1, plan.height - 1]).T
+        d_loc = np.median(density[y, x])
+        if d_loc > .16:
+            t = _smoothstep(.16, .34, d_loc)
+            ribbon.alpha *= 1. - .42 * t
+            ribbon.width_px *= 1. - .20 * t
+
+
 def evaluate_view_stroke_plan(
     net: CurveNetwork3D,
     chains: list[StrokeChain3D],
@@ -1336,11 +1377,13 @@ def evaluate_view_stroke_plan(
                 depth=zc[run],
                 halo_width_px=halo * viewport_scale * ch.ink_weight,
                 is_closed=full_closed,
+                view_silhouette=w_sil > .01,
             )
             target_list.append(rib)
             if halo > 0.0 and (w_sil > 0.01 or layer_tag in {"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"}):
                 plan.halo_ribbons.append(rib)
 
+    _indicate_secondary_ribbons(plan, image_space_strokes)
     plan.view_promoted_chain_count = sum(w >= 0.50 for w in promotion_weights)
     plan.mean_view_promotion_weight = float(np.mean(promotion_weights)) if promotion_weights else 0.0
     return plan

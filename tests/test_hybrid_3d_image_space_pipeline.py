@@ -13,6 +13,7 @@ from scipy.spatial import cKDTree
 from plyfile import PlyData, PlyElement
 
 from test_image_space_line_layer import line, scene
+from vec_spline3d_universal import image_space_line_layer as image_lines
 from vec_spline3d_universal import npr_layered_renderer as renderer
 from vec_spline3d_universal.image_space_line_layer import (
     ImageSpaceLineConfig, ImageSpaceStroke2D, TemporalImageSpaceState, _geom_response, _nms, extract_depth_coupled_image_space_lines,
@@ -48,6 +49,83 @@ def write_surface(path):
 
 
 class HybridPipelineTests(unittest.TestCase):
+    def test_fold_corroboration_and_curly_micro_arc_rejection(self):
+        view, geom, rgb = scene()
+        geom.depth.fill(2.)
+        geom.depth_jump.fill(0.)
+        cfg = ImageSpaceLineConfig(enable_flow_appearance=False)
+        straight = np.column_stack((np.arange(20, 36), np.full(16, 20)))
+        curly = np.array([(20, y) for y in range(20, 24)] +
+                         [(x, 23) for x in range(21, 26)] + [(25, y) for y in (22, 21, 20)])
+        zero = np.zeros_like(geom.depth)
+        one = np.ones_like(zero)
+        for chain, fold, energy, expected in (
+                (curly, 23., .04, 0), (curly, 23., .10, 0), (curly, 23., .14, 1),
+                (straight, 23., .14, 1), (straight, 40., .04, 1), (straight[:11], 40., .04, 0)):
+            with self.subTest(fold=fold, energy=energy, length=len(chain)):
+                raw = zero.copy()
+                x, y = chain.T
+                raw[y + 1, x] = energy
+                with patch.object(image_lines, "_chains", return_value=[chain]), patch.object(
+                    image_lines, "_geom_response", return_value=(zero, one * fold, one, zero, one, zero)
+                ), patch.object(image_lines, "_appearance_response",
+                                return_value=(raw, one, zero, zero, zero, zero, zero)) as response:
+                    result = extract_depth_coupled_image_space_lines(view, geom, rgb, [], config=cfg)
+                response.assert_called_once()
+                self.assertEqual(result.stats["is_depth_geom_count"], expected)
+
+    def test_dense_backbone_prunes_only_isolated_redundant_g2(self):
+        net = CurveNetwork3D("fixture")
+        def add(x, y, length, grade=1, role="STRUCTURAL"):
+            i = len(net.curves)
+            curve = line(i, COLE_GRADES[grade], role)
+            curve.control_points[:, :2] = [[x, y], [x + length, y]]
+            net.curves[i] = curve
+            return i
+
+        add(-8., -3., 16.)
+        add(-8., 3., 16.)
+        isolated = add(-1., 0., 2.)
+        add(9., 3., 2.)  # anchored to the second structural curve
+        add(-1., 5., 2., grade=0)
+        add(-1., -6., 2., role="CANONICAL_RECTANGLE_EDGE")
+        add(-1., 9., 2., role="CLOSED_CIRCLE_ARC")
+        steep = add(-5., 0., 1.)
+        net.curves[steep].ribbon.planar_dihedral_deg = 52.
+        add(50., 0., 2.)  # outside the structural neighborhood
+        while len(net.curves) < 1499:
+            add(100. + 20. * len(net.curves), 0., 9.)
+        hr = Mock(net=net, p_med=1., core_net_tree=None)
+        cfg = ImageSpaceLineConfig()
+        self.assertEqual(set(image_lines.drawable_backbone(net, hr, cfg).curves), set(net.curves))
+        add(100., 0., 9.)
+        kept = image_lines.drawable_backbone(net, hr, cfg)
+        self.assertEqual(set(net.curves) - set(kept.curves), {isolated})
+        self.assertEqual(set(image_lines.drawable_backbone(net, hr, replace(
+            cfg, enable_clutter_indication=False)).curves), set(net.curves))
+
+    def test_projected_length_hierarchy_for_g2(self):
+        view, geom, _ = scene()
+        view.w2c = view.c2w = np.eye(4)
+        view.cam_center = np.zeros(3)
+        geom.depth.fill(2.)
+        style = get_npr_style_preset("ligne_claire_cel")
+        peaks = []
+        for length in (8., 40.):
+            curve = line(0, COLE_GRADES[1])
+            curve.control_points[-1, 0] = length * 2. / view.fx
+            net = CurveNetwork3D("fixture", {0: curve})
+            chains = assemble_stroke_chains(net)
+            cues = precompute_network_surface_cues(net, chains)
+            hr = SurfaceCoupledHorizonRenderer.__new__(SurfaceCoupledHorizonRenderer)
+            hr.bind_network(net)
+            plan = evaluate_view_stroke_plan(net, chains, cues, view, hr, geom, style,
+                                             cached_dyn_prims=[])
+            ribbon, = plan.ribbons_by_category["SHARP_CREASE"]
+            peaks.append((ribbon.width_px.max(), ribbon.alpha.max()))
+        self.assertLess(peaks[0][0], .8 * peaks[1][0])
+        self.assertLess(peaks[0][1], .7 * peaks[1][1])
+
     def test_architectural_frame_rescues_window_jambs_and_mullions(self):
         net = CurveNetwork3D("fixture", metadata={"median_pixel_scale": 1.})
         def bar(start, end, grade):

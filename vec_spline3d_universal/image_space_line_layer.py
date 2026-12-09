@@ -13,7 +13,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from scipy.ndimage import distance_transform_edt, label, minimum_filter, percentile_filter
+from scipy.ndimage import distance_transform_edt, label, maximum_filter, minimum_filter, percentile_filter
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
@@ -87,6 +87,9 @@ class ImageSpaceLineConfig:
     enable_bidirectional_snap: bool = True
     temporal_blend: float = .45
     temporal_sticky_ratio: float = .76
+    fold_photo_corrob_min: float = .082
+    fold_uncorrob_min_deg: float = 34.0
+    enable_clutter_indication: bool = True
 
 
 @dataclass
@@ -187,6 +190,7 @@ class _StrokePath:
     direction: np.ndarray
     layer: str
     salience: float
+    is_depth_cliff: bool = False
 
 
 def rasterize_image_space_strokes_mask(
@@ -414,16 +418,43 @@ def _runs(mask):
     return np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1) if len(indices) else []
 
 
+def _isolated_micro_confetti(net, p):
+    curves = list(net.curves.values())
+    lengths = np.array([c.arc_length() for c in curves])
+    structural = [c for c, length in zip(curves, lengths)
+                  if length >= 8.5 * p and _grade(c) in G1_G2_BACKBONE_GRADES]
+    if len(structural) < 2:
+        return set()
+    midpoints = cKDTree([c.evaluate(num_samples=3)[1][1] for c in structural])
+    endpoints = np.array([c.control_points[[0, -1]] for c in curves])
+    endpoint_tree = cKDTree(endpoints.reshape(-1, 3))
+    dropped = set()
+    for idx, (curve, length) in enumerate(zip(curves, lengths)):
+        if (length >= 5.2 * p or _grade(curve) != COLE_GRADES[1]
+                or curve.role.startswith("CANONICAL_") or curve.role == "CLOSED_CIRCLE_ARC"
+                or (curve.ribbon is not None and curve.ribbon.planar_dihedral_deg >= 52.)):
+            continue
+        neighbors = endpoint_tree.query_ball_point(endpoints[idx], 2.2 * p)
+        if any(j // 2 != idx for group in neighbors for j in group):
+            continue
+        midpoint = curve.evaluate(num_samples=3)[1][1]
+        if len(midpoints.query_ball_point(midpoint, 10. * p)) >= 2:
+            dropped.add(curve.curve_id)
+    return dropped
+
+
 def drawable_backbone(net, hr, cfg):
     """Select drawable G1/G2 geometry while preserving the session's pruned network."""
+    confetti = (_isolated_micro_confetti(net, hr.p_med)
+                if cfg.enable_clutter_indication and hr is not None and len(net.curves) >= 1500 else set())
     kept = {}
     for k, curve in net.curves.items():
         grade = _grade(curve)
-        if grade not in G1_G2_BACKBONE_GRADES:
+        if grade not in G1_G2_BACKBONE_GRADES or k in confetti:
             continue
         if (grade == COLE_GRADES[1] and not curve.role.startswith("CANONICAL_")
                 and curve.role != "CLOSED_CIRCLE_ARC"
-                and hr.core_net_tree is not None and curve.arc_length() < 4.5 * hr.p_med
+                and hr is not None and hr.core_net_tree is not None and curve.arc_length() < 4.5 * hr.p_med
                 and len(hr.net.curves) >= 16):
             midpoint = curve.evaluate(num_samples=3)[1][1]
             if hr.core_net_tree.query(midpoint)[0] > cfg.fg_core_max_dist_p * hr.p_med:
@@ -754,6 +785,16 @@ def extract_depth_coupled_image_space_lines(
         warped = _sample(previous, *warp)
         return np.where(valid_warp, current + cfg.temporal_blend * (warped - current), current)
 
+    en3x3 = None
+    if rgb is not None and (cfg.enable_flow_appearance or cfg.enable_depth_geom):
+        raw_energy, app_gx, app_gy, dl, dc, bright, dark_l = _appearance_response(
+            rgb, depth, geom.alpha.astype(np.float32, copy=False), valid, core,
+            geom.depth_jump, u, v, cfg.etf_iterations)
+        if warp is not None:
+            raw_energy = blend(raw_energy, temporal_state.prev_raw_energy)
+        if cfg.enable_depth_geom:
+            en3x3 = maximum_filter(raw_energy, size=3)
+
     if cfg.enable_depth_geom:
         raw_cliff, raw_fold, dx, dy, fx, fy = _geom_response(geom, depth, valid, core, u, v)
         if warp is not None:
@@ -775,6 +816,18 @@ def extract_depth_coupled_image_space_lines(
                 pixels = (y[i], x[i])
                 if len(i) < minimum - (2 if prior is not None and sticky[pixels].any() else 0):
                     continue
+                is_cliff = float(np.median(raw_cliff[pixels])) >= cfg.depth_jump_weak
+                if not is_cliff and en3x3 is not None:
+                    med_fold = float(np.median(raw_fold[pixels]))
+                    med_en = float(np.median(en3x3[pixels]))
+                    segment = chain[i]
+                    arc = np.linalg.norm(np.diff(segment, axis=0), axis=1).sum()
+                    tort = arc / max(np.linalg.norm(segment[-1] - segment[0]), 1.)
+                    straight = med_fold >= cfg.fold_uncorrob_min_deg and len(i) >= 12 and tort <= 1.24
+                    if med_en < cfg.fold_photo_corrob_min and not straight:
+                        continue
+                    if len(i) <= 18 and tort >= 1.30 and med_fold < 36. and med_en < .135:
+                        continue
                 strength = np.maximum(cliff[pixels] / cfg.depth_jump_strong,
                                       fold[pixels] / cfg.normal_fold_strong_deg)
                 margin = np.maximum(
@@ -784,7 +837,7 @@ def extract_depth_coupled_image_space_lines(
                 salience = _path_salience(.65 * np.median(strength), margin, chain[i], minimum,
                                           prior[pixels] if prior is not None else None)
                 paths.append(_StrokePath(_fair_uv(chain[i]), z[i], np.column_stack((gx[pixels], gy[pixels])),
-                                         "IS_DEPTH_GEOM", salience))
+                                         "IS_DEPTH_GEOM", salience, is_cliff))
         if hr is not None and hr.core_net_tree is not None:
             covered = rasterize_image_space_strokes_mask(paths, *shape)
             curves = hr.extract_dynamic_suggestive_contours(view, geom, coverage | covered)
@@ -811,11 +864,7 @@ def extract_depth_coupled_image_space_lines(
         geom_mask = rasterize_image_space_strokes_mask(paths, *shape)
         if geom_mask.any():
             eligible = eligible & (distance_transform_edt(~geom_mask) > 2.2)
-        raw_energy, gx, gy, dl, dc, bright, dark_l = _appearance_response(
-            rgb, depth, geom.alpha.astype(np.float32, copy=False), valid, core,
-            geom.depth_jump, u, v, cfg.etf_iterations)
-        if warp is not None:
-            raw_energy = blend(raw_energy, temporal_state.prev_raw_energy)
+        gx, gy = app_gx, app_gy
         energy = _nms(raw_energy, u, v, gx, gy)
         weak = eligible & (energy >= cfg.lab_grad_weak)
         strong = eligible & (energy >= seed_ratio * cfg.lab_grad_strong)
@@ -842,6 +891,22 @@ def extract_depth_coupled_image_space_lines(
                 layer = "IS_SPECULAR_ACCENT" if accent else "IS_FLOW_APPEARANCE"
                 paths.append(_StrokePath(_fair_uv(chain[i]), z[i], np.column_stack((gx[pixels], gy[pixels])),
                                          layer, salience))
+    if cfg.enable_clutter_indication and paths:
+        major = [p for p in paths if p.is_depth_cliff or len(p.uv) >= 18 or p.salience >= .72]
+        major_mask = coverage | rasterize_image_space_strokes_mask(major, *shape)
+        density = cv2.GaussianBlur(major_mask.astype(np.float32), (0, 0), sigmaX=7.5)
+        indicated = []
+        for path in paths:
+            if (not path.is_depth_cliff and path.layer != "IS_SPECULAR_ACCENT"
+                    and len(path.uv) <= 14 and path.salience < .52):
+                x, y = np.rint(path.uv).astype(int).T
+                d_loc = float(np.median(density[y, x]))
+                if d_loc > .24:
+                    continue
+                if d_loc > .14:
+                    path.salience *= float(np.clip(1. - .55 * (d_loc - .14) / .10, .45, 1.))
+            indicated.append(path)
+        paths = indicated
     strokes = result.strokes = _stroke(view, geom, rgb, paths, p)
     if cfg.enable_bidirectional_snap and backbone_polylines and strokes:
         stats["snapped_endpoints_to_3d"] = fuse_image_space_endpoints_to_3d_backbone(
