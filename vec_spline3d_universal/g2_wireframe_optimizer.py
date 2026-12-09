@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from scipy.interpolate import BSpline
 from scipy.spatial import cKDTree
 
 from .cole_line_taxonomy import _validate_training_only_views
@@ -36,26 +37,44 @@ def _unit(a):
 
 
 def _lengths(x):
-    return np.r_[0., np.cumsum(np.linalg.norm(np.diff(x, axis=0), axis=1))]
+    return np.concatenate(([0.], np.cumsum(np.linalg.norm(np.diff(x, axis=0), axis=1))))
+
+
+def _curve_positions(c, n):
+    if c.primitive_type == "CUBIC_BSPLINE_3D":
+        return BSpline(c.knots, c.control_points, c.degree)(np.arange(n) / (n - 1))
+    return c.evaluate(n)[1]
+
+
+def _arc_length(c):
+    if c.primitive_type == "CUBIC_BSPLINE_3D":
+        return float(_lengths(_curve_positions(c, 48))[-1])
+    return c.arc_length()
 
 
 class _Track:
     """Arc-length samples and a piecewise linear projection of a primitive."""
-    def __init__(self, c, p):
+    def __init__(self, c, p, length=None):
         self.c = c
         self.line = c.primitive_type == "LINE_3D"
-        length = c.arc_length()
+        if length is None:
+            length = _arc_length(c)
         n = max(5, int(np.ceil(length / (.6 * p))) + 1)
+        self.tree = None
         if self.line:
-            self.x = np.linspace(c.control_points[0], c.control_points[-1], n)
+            chord = c.control_points[-1] - c.control_points[0]
+            fraction = np.arange(n) / (n - 1)
+            self.s = length * fraction
+            self.x = c.control_points[0] + fraction[:, None] * chord
+            self.x[-1] = c.control_points[-1]
+            self.t = np.broadcast_to(chord / max(length, 1e-15), self.x.shape)
         else:
-            raw = c.evaluate(max(16, 2 * n))[1]
+            raw = _curve_positions(c, max(16, 2 * n))
             s = _lengths(raw)
             grid = np.linspace(0, s[-1], n)
             self.x = np.column_stack([np.interp(grid, s, v) for v in raw.T])
-        self.s = _lengths(self.x)
-        self.t = _unit(np.gradient(self.x, axis=0))
-        self.tree = None
+            self.s = _lengths(self.x)
+            self.t = _unit(np.gradient(self.x, axis=0))
 
     def project(self, x):
         """Nearest point, local tangent and arc coordinate on the finite target."""
@@ -78,7 +97,10 @@ class _Track:
 
 class _Index:
     """Broad phase with samples spaced at most 2.4 pixels apart."""
-    def __init__(self, tracks, stride=4):
+    def __init__(self, tracks, stride=4, *, segment_midpoints=False):
+        if segment_midpoints:
+            self._index_segments(tracks)
+            return
         samples, ids = [], []
         for cid, tr in tracks.items():
             pts = np.vstack((tr.x[::stride], tr.x[-1]))
@@ -86,6 +108,30 @@ class _Index:
             ids.extend([cid] * len(pts))
         self.ids = np.asarray(ids, dtype=int)
         self.tree = cKDTree(np.vstack(samples)) if ids else None
+
+    def _index_segments(self, tracks):
+        """Index midpoints of bounded track segments for finite-segment distance tests."""
+        parts, counts = [], []
+        for tr in tracks.values():
+            # Curved rails retain local chords sampled at 1.8p intervals.
+            step = 16 if tr.line else 3
+            parts.extend((tr.x[:-1:step], tr.x[-1:]))
+            counts.append((len(tr.x) - 2) // step + 2)
+        points = np.vstack(parts)
+        first = np.cumsum(counts) - counts
+        last = first + counts - 1
+        mask = np.ones(len(points), bool)
+        mask[last] = False
+        k = np.flatnonzero(mask)
+        self.starts, self.ends = points[k], points[k+1]
+        self.ids = np.repeat(list(tracks), np.asarray(counts)-1)
+        mask[:] = False
+        mask[first] = True
+        self.first = mask[k]
+        mask[:] = False
+        mask[last] = True
+        self.last = mask[k+1]
+        self.tree = cKDTree((self.starts + self.ends)*.5)
 
     def nearby(self, x, radius):
         if self.tree is None:
@@ -418,7 +464,7 @@ def _closest_lines(a, u, b, v):
     return a + s*u, b + t*v
 
 
-def _corners(net, tracks, p, stats, changed, locked):
+def _corners(net, tracks, p, stats, changed, locked, *, max_alignment=COS[25]):
     if not tracks:
         return
     ids, x, _ = _endpoints(tracks)
@@ -437,7 +483,7 @@ def _corners(net, tracks, p, stats, changed, locked):
         # Recompute directions after any earlier snap at the opposite end.
         tu = tracks[i].t[-ea] * (1 if ea else -1)
         tv = tracks[j].t[-eb] * (1 if eb else -1)
-        if abs(tu @ tv) > COS[25]:
+        if abs(tu @ tv) > max_alignment:
             continue
         if tracks[i].line and tracks[j].line:
             pa, pb = _closest_lines(x[u], tu, x[v], tv)
@@ -463,8 +509,25 @@ def _corners(net, tracks, p, stats, changed, locked):
         stats["corners_snapped"] += 1
 
 
-def _junction_hit(x, tangents, lengths, other, p, boundary):
+def _junction_hit(x, tangents, lengths, other, p, boundary, max_alignment=None):
     """Return a trim or extension candidate against one finite target."""
+    if not boundary and other.line and max_alignment is not None:
+        target_t = other.t[0]
+        alignment = tangents[0] @ target_t
+        if abs(alignment) > max_alignment:
+            return None
+        along = (x[0] - other.x[0]) @ target_t
+        if not 0 < along < other.s[-1]:
+            return None
+        hit = other.x[0] + along * target_t
+        gap = hit - x[0]
+        dist = np.linalg.norm(gap)
+        if dist > 3.2*p:
+            return None
+        extension = (gap @ tangents[0]) / (1 - alignment**2)
+        refined = other.x[0] + min(max(along + extension*alignment, 0.), other.s[-1])*target_t
+        return 1, dist, 1, refined if np.linalg.norm(refined - x[0]) <= 3.6*p else hit
+
     hit, target_t, along = other.project(x)
     dist = np.linalg.norm(hit - x, axis=1)
     alignment = abs(np.sum(target_t * tangents, axis=1))
@@ -483,7 +546,7 @@ def _junction_hit(x, tangents, lengths, other, p, boundary):
 
     if not boundary and not 0 < along[0] < other.s[-1]:
         return None
-    if dist[0] > (4.2 if boundary else 3.2)*p or alignment[0] > COS[22 if boundary else 28]:
+    if dist[0] > (4.2 if boundary else 3.2)*p or alignment[0] > (COS[22 if boundary else 28] if max_alignment is None else max_alignment):
         return None
     # Exact planar intersection, or the closest point on the finite target
     # if the infinite-carrier solution would extend the source too far.
@@ -494,7 +557,7 @@ def _junction_hit(x, tangents, lengths, other, p, boundary):
     return 1, dist[0], 1, point
 
 
-def _snap_ends(net, sources, targets, index, p, boundary, stats, changed, locked, contacts):
+def _snap_ends(net, sources, targets, index, p, boundary, stats, changed, locked, contacts, *, max_alignment=None):
     """Keep earlier T-junctions incident if a receiving curve is subsequently edited."""
     for i, tr in sources.items():
         c = tr.c
@@ -511,7 +574,7 @@ def _snap_ends(net, sources, targets, index, p, boundary, stats, changed, locked
             for j in index.nearby(x[:n:3], (6.6 if boundary else 4.5)*p):
                 if j == i:
                     continue
-                hit = _junction_hit(x[:n], ts[:n], lengths, targets[j], p, boundary)
+                hit = _junction_hit(x[:n], ts[:n], lengths, targets[j], p, boundary, max_alignment)
                 if hit is not None:
                     mode, dist, cut, point = hit
                     candidate = (mode, dist, j, cut, point)
@@ -667,4 +730,287 @@ def optimize_g2_structural_wireframe(
     stats.update(median_g2_stroke_len_p=float(median), p90_g2_stroke_len_p=float(p90),
                  before_g2_curves=before, after_g2_curves=len(tracks), major_g2_curves=major,
                  minor_g2_curves=len(tracks)-major, reduction_pct=100*(before-len(tracks))/max(1, before))
+    return stats
+
+
+def detect_orthogonal_architectural_frame(
+    net: CurveNetwork3D, p_med: float, *, angle_deg: float = 11.0,
+) -> tuple[np.ndarray | None, float, float]:
+    """Estimate an unoriented Manhattan frame, weighting votes by 3D arc length."""
+    lengths = {i: _arc_length(c) for i, c in net.curves.items() if c.ribbon and c.ribbon.cole_grade == G2}
+    return _weighted_frame(net, lengths, p_med, angle_deg)
+
+
+def _weighted_frame(net, lengths, p_med, angle_deg):
+    directions, weights = [], []
+    for i, c in net.curves.items():
+        if not c.ribbon or c.ribbon.cole_grade != G2:
+            continue
+        chord = c.control_points[-1] - c.control_points[0]
+        length = lengths[i]
+        norm = np.linalg.norm(chord)
+        if length >= 8 * p_med and norm >= .94 * length and norm > 0:
+            directions.append(chord / norm)
+            weights.append(length)
+    if len(weights) < 12:
+        return None, 0., 0.
+    d, w = np.asarray(directions), np.asarray(weights)
+    threshold = np.cos(np.deg2rad(angle_deg))
+
+    def dominant(v, weight):
+        # Bound the vote matrix on large networks. Directions are antipodally equivalent.
+        scores = np.empty(len(v))
+        for lo in range(0, len(v), 256):
+            dots = np.einsum("ik,jk->ij", v[lo:lo + 256], v)
+            scores[lo:lo + len(dots)] = (weight * (abs(dots) >= threshold)).sum(axis=1)
+        members = abs(v @ v[scores.argmax()]) >= threshold
+        return np.linalg.eigh((v[members].T * weight[members]) @ v[members])[1][:, -1]
+
+    first = dominant(d, w)
+    dots = d @ first
+    rest = abs(dots) <= COS[78]
+    if rest.sum() < 5:
+        fraction = float(w[abs(dots) >= threshold].sum() / w.sum())
+        return None, fraction, fraction
+    projected = _unit(d[rest] - dots[rest, None] * first)
+    second = dominant(projected, w[rest])
+    second = _unit(second - (second @ first) * first)
+    axes = np.array([first, second, _unit(np.cross(first, second))])
+    aligned = abs(d @ axes.T) >= threshold
+    return (axes, float(w[aligned.any(axis=1)].sum() / w.sum()),
+            float(w[aligned[:, :2].any(axis=1)].sum() / w.sum()))
+
+
+def _frame_wave(pending, axes, active, p, grid):
+    """Test finite segment pairs in batches, including interior/interior crossings."""
+    source = _Index({i: v[0] for i, v in pending.items()}, segment_midpoints=True)
+    target = _Index(active, segment_midpoints=True)
+    # Every chunk is <= 9.6p long. Midpoint distance exceeds segment distance
+    # by at most the sum of the two half lengths.
+    pairs = source.tree.sparse_distance_matrix(target.tree, (22 if grid else 5.5)*p + 9.6*p,
+                                               output_type="ndarray")
+    i, j = pairs["i"], pairs["j"]
+    if not len(i):
+        return set()
+    a, b, c, d = source.starts[i], source.ends[i], target.starts[j], target.ends[j]
+    nonzero = np.any(d != c, axis=1)
+    i, j, a, b, c, d = (v[nonzero] for v in (i, j, a, b, c, d))
+    src = source.ids
+    sid, tid = src[i], target.ids[j]
+    u, v = b-a, d-c
+
+    def dot(x, y):
+        return np.einsum("ij,ij->i", x, y)
+
+    # Closest points on two finite segments. Clamp one line parameter, solve
+    # the other, then recompute the first if the target bound was active.
+    aa, bb = np.maximum(dot(u, u), 1e-30), np.maximum(dot(v, v), 1e-30)
+    ab, ac, bc = dot(u, v), dot(c-a, u), dot(c-a, v)
+    denom = aa*bb - ab*ab
+    along = np.clip(np.divide(bb*ac-ab*bc, denom, out=np.zeros_like(ab),
+                              where=denom > 1e-12*aa*bb), 0., 1.)
+    across = np.clip((along*ab-bc) / bb, 0., 1.)
+    along = np.clip((ac+across*ab) / aa, 0., 1.)
+    delta = a + along[:, None]*u - c - across[:, None]*v
+    dist2 = dot(delta, delta)
+    tangent = v / np.sqrt(bb)[:, None]
+    directions = np.array([pending[k][1] for k in src])
+    alignment = abs(dot(tangent, directions[i]))
+    orthogonal = alignment <= COS[76]
+    direct = (dist2 <= (3.5*p)**2) & orthogonal
+    for tip, endpoint in ((source.first[i], a), (source.last[i], b)):
+        rel = endpoint - c
+        along = np.clip(dot(rel, v) / bb, 0., 1.)
+        residual = rel - along[:, None]*v
+        direct |= tip & (dot(residual, residual) <= (5.5*p)**2) & (orthogonal | (alignment >= COS[14]))
+    accepted = set(sid[direct])
+    if grid:
+        eligible = np.array([pending[k][0].s[-1] >= 7.5*p for k in src])
+        candidate_axes = np.array([pending[k][2] for k in src])
+        near = (dist2 <= (22*p)**2) & eligible[i]
+        for normal, axis in enumerate(axes):
+            coplanar = (near & (candidate_axes[i] != normal) & (abs(np.einsum("ij,j->i", delta, axis)) <= 4*p)
+                        & (abs(np.einsum("ij,j->i", tangent, axis)) <= COS[76]))
+            neighbors = np.unique(np.column_stack((sid[coplanar], tid[coplanar])), axis=0)
+            ids, counts = np.unique(neighbors[:, 0], return_counts=True)
+            accepted.update(set(ids[counts >= 2]).intersection(sid[coplanar & orthogonal]))
+    return accepted
+
+
+def _regularize_axis_segments(net, axes, tracks, p, stats, changed, boundary_ends):
+    """Operate on sorted intervals in each axis's perpendicular plane."""
+    net.rebuild_node_incidence()
+    by_axis = [[] for _ in axes]
+    for i, tr in tracks.items():
+        chord = tr.x[-1] - tr.x[0]
+        norm = np.linalg.norm(chord)
+        align = abs(axes @ chord)
+        k = align.argmax()
+        if norm > 0 and align[k] >= np.cos(np.deg2rad(8.5))*norm and norm >= .94*tr.s[-1]:
+            by_axis[k].append((i, tr))
+    for axis, members in zip(axes, by_axis):
+        segments = []
+        for i, tr in members:
+            c = tr.c
+            ctrl = c.control_points
+            span = (ctrl[-1] - ctrl[0]) @ axis
+            center = ctrl.mean(axis=0)
+            offset = center - (center @ axis) * axis
+            along = ctrl @ axis
+            projected = offset + along[:, None] * axis
+            deviations = np.linalg.norm(ctrl - projected, axis=1)
+            shared = [_degree(net, c, e) >= 2 or tuple(ctrl[-e]) in boundary_ends for e in (0, 1)]
+            if (not _anchor(c) and tr.s[-1] >= 6.5*p and deviations.max() <= 1.45*p
+                    and not np.any(deviations[[0, -1]][shared] > 1e-8*p)):
+                c.control_points = projected[[0, -1]]
+                c.degree, c.primitive_type = 1, "LINE_3D"
+                c.knots = clamped_uniform_knots(2, 1)
+                if len(c.ribbon.control_normals):
+                    c.ribbon.control_normals = c.ribbon.control_normals[[0, -1]]
+                changed.add(i)
+                stats["axis_straightened"] += 1
+            elif not tr.line or deviations.max() > 1e-8*p:
+                continue
+            low_end = int(span < 0)
+            segments.append((min(along[0], along[-1]), max(along[0], along[-1]), i, low_end, offset))
+        if not segments:
+            continue
+        tree = cKDTree([s[4] for s in segments])
+        neighbors = tree.query_ball_tree(tree, 2.3*p)
+        kept = set()
+        for k in sorted(range(len(segments)), key=lambda k: segments[k][0] - segments[k][1]):
+            lo, hi, i, _, _ = segments[k]
+            c = net.curves[i]
+            for j in neighbors[k]:
+                if j not in kept or _anchor(c):
+                    continue
+                start, end, other, _, _ = segments[j]
+                if min(hi, end) - max(lo, start) >= .72 * (hi - lo):
+                    _blend(net.curves[other], c, end-start, hi-lo)
+                    del net.curves[i], tracks[i]
+                    stats["duplicates_absorbed"] += 1
+                    break
+            else:
+                kept.add(k)
+
+        # Sweep from low to high so consecutive free gaps can form a single bar.
+        for k in sorted(kept, key=lambda k: segments[k][0]):
+            lo, hi, i, low, offset = segments[k]
+            if i not in tracks or _anchor(net.curves[i]):
+                continue
+            c = net.curves[i]
+            offsets = [offset]
+            start_pinned = _degree(net, c, low) >= 2 or tuple(c.control_points[-low]) in boundary_ends
+            tail = k
+            while _degree(net, c, 1-low) < 2 and tuple(c.control_points[low-1]) not in boundary_ends:
+                options = []
+                for j in neighbors[tail]:
+                    start, end, other, low2, offset2 = segments[j]
+                    if (other == i or other not in tracks or _anchor(net.curves[other])
+                            or start < hi - 1e-10*p or start - hi > 6.5*p
+                            or tuple(net.curves[other].control_points[-low2]) in boundary_ends
+                            or _degree(net, net.curves[other], low2) >= 2
+                            or np.linalg.norm(offset2 - segments[tail][4]) > 2*p):
+                        continue
+                    rail_offsets = np.array(offsets + [offset2])
+                    center = rail_offsets.mean(axis=0)
+                    if start_pinned:
+                        center = offset
+                    right = net.curves[other]
+                    if _degree(net, right, 1-low2) >= 2 or tuple(right.control_points[low2-1]) in boundary_ends:
+                        if start_pinned and np.linalg.norm(center-offset2) > 1e-8*p:
+                            continue
+                        center = offset2
+                    if np.linalg.norm(rail_offsets-center, axis=1).max() <= 1.2*p:
+                        options.append((start-hi, j, center))
+                if not options:
+                    break
+                _, tail, center = min(options, key=lambda x: x[:2])
+                start, end, other, low2, offset2 = segments[tail]
+                right = net.curves[other]
+                offsets.append(offset2)
+                c.control_points[-low] = center + lo * axis
+                c.control_points[-(1-low)] = center + end * axis
+                if len(c.ribbon.control_normals) == 2 and len(right.ribbon.control_normals) == 2:
+                    c.ribbon.control_normals[-(1-low)] = right.ribbon.control_normals[-(1-low2)]
+                _set_node(c, 1-low, _nid(right, 1-low2))
+                _blend(c, right, hi-lo, end-start)
+                hi = end
+                del net.curves[other], tracks[other]
+                stats["collinear_bridged"] += 1
+                changed.add(i)
+    for i in changed.intersection(tracks):
+        c = net.curves[i]
+        tracks[i] = _Track(c, p)
+        for e in (0, 1):
+            node = net.nodes.get(_nid(c, e))
+            if node and node.degree <= 1:
+                node.position = c.control_points[-e].copy()
+
+
+def promote_and_regularize_architectural_g2_frames(
+    net: CurveNetwork3D, p_med: float | None = None, *,
+    min_manhattan3: float = .38, min_manhattan2: float = .32,
+) -> dict[str, Any]:
+    """Promote attached architectural bars before grade pruning, using only 3D geometry."""
+    stats = dict.fromkeys(("promoted_g3_to_g2", "promoted_g4_to_g2", "axis_straightened",
+                           "duplicates_absorbed", "collinear_bridged", "corners_snapped",
+                           "t_junctions_snapped"), 0)
+    stats.update(activated=False, manhattan3_frac=0., manhattan2_frac=0.)
+    if len(net.curves) < 64:
+        return stats
+    p = p_med if p_med is not None else net.metadata.get("median_pixel_scale")
+    lengths = {}
+    if p is None or not np.isfinite(p) or p <= 0:
+        lengths = {i: _arc_length(c) for i, c in net.curves.items()}
+        p = max(np.percentile(list(lengths.values()), 10) / 4., 1e-12)
+        axes, f3, f2 = _weighted_frame(net, lengths, p, 11.)
+    else:
+        axes, f3, f2 = detect_orthogonal_architectural_frame(net, p)
+    stats.update(manhattan3_frac=f3, manhattan2_frac=f2)
+    if axes is None or f3 < min_manhattan3 or f2 < min_manhattan2:
+        return stats
+    stats["activated"] = True
+    tracks, pending = {}, {}
+    for i, c in net.curves.items():
+        if not c.ribbon:
+            continue
+        if c.ribbon.cole_grade == G2:
+            tracks[i] = _Track(c, p, lengths.get(i))
+        elif c.ribbon.cole_grade in (G3, "G4_MATERIAL_ALBEDO") and c.ribbon.cole_salience >= .34:
+            chord = c.control_points[-1] - c.control_points[0]
+            length = lengths[i] if i in lengths else _arc_length(c)
+            if length < 6*p or np.linalg.norm(chord) < .92*length:
+                continue
+            direction = _unit(chord)
+            align = abs(axes @ direction)
+            if align.max() >= np.cos(np.deg2rad(11.5)):
+                pending[i] = (_Track(c, p, length), direction, align.argmax())
+
+    changed = set()
+    for wave in range(4):
+        if not pending:
+            break
+        accepted = _frame_wave(pending, axes, tracks, p, grid=wave >= 1)
+        for i in sorted(accepted):
+            tr = tracks[i] = pending.pop(i)[0]
+            ribbon = tr.c.ribbon
+            key = "promoted_g3_to_g2" if ribbon.cole_grade == G3 else "promoted_g4_to_g2"
+            stats[key] += 1
+            ribbon.cole_grade, ribbon.cole_category = G2, "SHARP_CREASE"
+            ribbon.cole_salience = max(float(ribbon.cole_salience), .72)
+        # A fully detached frame can first qualify when the grid rule opens.
+        if not accepted and wave >= 1:
+            break
+    if f3 >= .60 or stats["promoted_g3_to_g2"] + stats["promoted_g4_to_g2"]:
+        boundary = {i: _Track(c, p, lengths.get(i)) for i, c in net.curves.items() if c.ribbon and c.ribbon.cole_grade == G1}
+        boundary_ends = {tuple(pt) for tr in boundary.values() for pt in tr.x[[0, -1]]}
+        _regularize_axis_segments(net, axes, tracks, p, stats, changed, boundary_ends)
+        net.rebuild_node_incidence()
+        locked = {(i, e) for i, tr in tracks.items() for e in (0, 1)
+                  if tuple(tr.x[-e]) in boundary_ends}
+        _corners(net, tracks, p, stats, changed, locked, max_alignment=COS[76])
+        _snap_ends(net, tracks, tracks, _Index(tracks), p, False, stats, changed, locked, {}, max_alignment=COS[76])
+        _refresh_carriers(net, changed)
+        net.rebuild_node_incidence()
     return stats

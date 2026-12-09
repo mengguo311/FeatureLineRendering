@@ -629,7 +629,8 @@ class PersonalizedNPRSceneSession:
         self._is_horizons = []
         self._prepared_view = self._prepared_buffers = None
         if hybrid_image_space:
-            net, self.backbone_prune_stats = prune_network_to_g1_g2_backbone(net)
+            net, self.backbone_prune_stats = prune_network_to_g1_g2_backbone(
+                net, p_med=net.metadata.get("median_pixel_scale"))
             enable_sh_underpainting = True
             # The renderer owns a network-specific core tree and scale calibration.
             if hor_renderer is not None:

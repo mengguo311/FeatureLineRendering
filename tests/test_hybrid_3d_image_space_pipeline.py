@@ -18,6 +18,8 @@ from vec_spline3d_universal.image_space_line_layer import (
     ImageSpaceLineConfig, ImageSpaceStroke2D, TemporalImageSpaceState, _geom_response, _nms, extract_depth_coupled_image_space_lines,
     fuse_image_space_endpoints_to_3d_backbone, project_3d_backbone_polylines,
 )
+from vec_spline3d_universal.g2_wireframe_optimizer import promote_and_regularize_architectural_g2_frames
+from vec_spline3d_universal.image_space_line_layer import _fair_uv, prune_network_to_g1_g2_backbone
 from vec_spline3d_universal.horizon_decoupling import SurfaceCoupledHorizonRenderer
 from vec_spline3d_universal.npr_stroke_physics import (
     assemble_stroke_chains, evaluate_view_stroke_plan, precompute_network_surface_cues,
@@ -46,6 +48,97 @@ def write_surface(path):
 
 
 class HybridPipelineTests(unittest.TestCase):
+    def test_architectural_frame_rescues_window_jambs_and_mullions(self):
+        net = CurveNetwork3D("fixture", metadata={"median_pixel_scale": 1.})
+        def bar(start, end, grade):
+            i = len(net.curves)
+            c = line(i, COLE_GRADES[grade - 1])
+            c.control_points = np.array([start, end], dtype=float)
+            c.start_node_id = c.end_node_id = -1
+            c.ribbon.cole_salience = .4
+            net.curves[i] = c
+            return c
+
+        for k in range(12):
+            x = 100*k
+            bar((x, 0, 0), (x+40, 0, 0), 2)
+            bar((x, 32, 0), (x+40, 32, 0), 2)
+            bar((x, 0, 0), (x, 32, 0), 2)
+            jamb = bar((x+39.7, 1, 0), (x+40.3, 31, 0), 3)
+            mullion = bar((x+20, 2, 0), (x+20, 30, 0), 4)
+            bar((x+1, 16, 0), (x+39, 16, 0), 3)
+
+        # A detached facade bar has two coplanar neighbors, while its
+        # counterpart on a different depth sheet has no facade support.
+        grid = bar((0, 46, 0), (40, 46, 0), 4)
+        remote = bar((0, 46, 12), (40, 46, 12), 4)
+        texture = bar((0, 12, 0), (40, 12, 0), 5)
+        curved = bar((0, 24, 0), (40, 24, 0), 3)
+        curved.primitive_type, curved.degree = "CUBIC_BSPLINE_3D", 2
+        curved.knots = np.array([0., 0., 0., 1., 1., 1.])
+        curved.control_points = np.array([[0., 24., 0.], [20., 75., 0.], [40., 24., 0.]])
+        rail = bar((0, 100, 0), (20, 100, 0), 2)
+        duplicate = bar((4, 101, 0), (18, 101, 0), 2)
+        fragment = bar((40, 101.8, 0), (24, 101.8, 0), 2)
+        # Crosses a G2 rail in its interior, beyond endpoint attachment range.
+        cross = bar((10, 85, 0), (10, 115, 0), 3)
+
+        backbone, summary = prune_network_to_g1_g2_backbone(net)
+        stats = summary["architectural_g2_rescue"]
+        self.assertTrue(stats["activated"])
+        self.assertEqual(stats["promoted_g3_to_g2"], 25)
+        self.assertEqual(stats["promoted_g4_to_g2"], 13)
+        self.assertGreater(stats["axis_straightened"], 0)
+        self.assertGreater(stats["corners_snapped"], 0)
+        self.assertGreater(stats["t_junctions_snapped"], 0)
+        for c in (jamb, mullion, grid, cross):
+            saved = backbone.curves[c.curve_id]
+            self.assertEqual(saved.ribbon.cole_grade, COLE_GRADES[1])
+            self.assertGreaterEqual(saved.ribbon.cole_salience, .72)
+            self.assertEqual(saved.primitive_type, "LINE_3D")
+        for c in (curved, texture, remote, duplicate, fragment):
+            self.assertNotIn(c.curve_id, backbone.curves)
+        np.testing.assert_allclose(backbone.curves[rail.curve_id].control_points[:, 0], [0., 40.])
+        self.assertEqual(stats["collinear_bridged"], 1)
+        self.assertEqual(stats["duplicates_absorbed"], 1)
+        for c in (jamb, mullion):
+            xyz = backbone.curves[c.curve_id].control_points
+            np.testing.assert_allclose(xyz[:, 1], [0., 32.], atol=1e-8)
+            self.assertAlmostEqual(xyz[0, 0], xyz[1, 0])
+        self.assertEqual(backbone.nodes[backbone.curves[jamb.curve_id].start_node_id].degree, 2)
+        self.assertEqual(jamb.ribbon.cole_grade, COLE_GRADES[2])
+        self.assertEqual(mullion.ribbon.cole_grade, COLE_GRADES[3])
+        before = curved.control_points.copy()
+        promote_and_regularize_architectural_g2_frames(net)
+        np.testing.assert_equal(curved.control_points, before)
+        self.assertEqual(curved.ribbon.cole_grade, COLE_GRADES[2])
+        self.assertEqual(texture.ribbon.cole_grade, COLE_GRADES[4])
+
+    def test_curved_isotropic_network_skips_frame_rescue(self):
+        rng = np.random.default_rng(2837)
+        net = CurveNetwork3D("fixture")
+        for i in range(128):
+            c = line(i, COLE_GRADES[1 if i < 100 else 2])
+            start, direction, bend = rng.normal(size=(3, 3))
+            c.primitive_type, c.degree = "CUBIC_BSPLINE_3D", 2
+            c.knots = np.array([0., 0., 0., 1., 1., 1.])
+            c.control_points = start + np.array([np.zeros(3), direction*.5 + bend*.1, direction])
+            net.curves[i] = c
+        stats = promote_and_regularize_architectural_g2_frames(net, .01)
+        self.assertFalse(stats["activated"])
+        self.assertGreater(stats["manhattan3_frac"], 0.)
+        self.assertLess(stats["manhattan3_frac"], .38)
+        self.assertEqual(stats["promoted_g3_to_g2"] + stats["promoted_g4_to_g2"], 0)
+
+    def test_fair_uv_pins_corner_and_straightens_jittery_legs(self):
+        leg = np.arange(13.)
+        uv = np.column_stack((leg, .38*np.sin(leg*np.pi/3)))
+        uv = np.vstack((uv, np.column_stack((12 + .38*np.sin(leg[1:]*np.pi/3), leg[1:]))))
+        result = _fair_uv(uv)
+        np.testing.assert_equal(result[[0, 12, -1]], uv[[0, 12, -1]])
+        self.assertLess(np.max(abs(result[:13, 1])), .15)
+        self.assertLess(np.max(abs(result[12:, 0] - 12)), .15)
+
     def test_smooth_dome_inside_convex_hull_recovered_while_distant_table_rejected(self):
         view, geom, _ = scene(80, 120)
         view.w2c = view.c2w = np.eye(4)

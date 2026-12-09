@@ -17,6 +17,7 @@ from scipy.ndimage import distance_transform_edt, label, minimum_filter, percent
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
+from .g2_wireframe_optimizer import promote_and_regularize_architectural_g2_frames
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
 from .multimodal_data import MultiModalView, trace_2d_skeleton_chains
 from .progressive_level_consolidator import _bilateral_corner_preserving_fairing
@@ -41,11 +42,16 @@ def _grade(curve):
     return role
 
 
-def prune_network_to_g1_g2_backbone(net: CurveNetwork3D) -> tuple[CurveNetwork3D, dict[str, Any]]:
-    """Return an independent network with incidence and carrier memberships rebuilt."""
-    counts = Counter(_grade(c) for c in net.curves.values())
-    kept = {k: c for k, c in net.curves.items() if _grade(c) in G1_G2_BACKBONE_GRADES}
-    pruned = deepcopy(replace(net, curves=kept))
+def prune_network_to_g1_g2_backbone(
+    net: CurveNetwork3D, *, promote_architectural_frames: bool = True, p_med: float | None = None,
+) -> tuple[CurveNetwork3D, dict[str, Any]]:
+    """Rescue supported facade edges before pruning an independent network."""
+    pruned = deepcopy(net)
+    rescue = (promote_and_regularize_architectural_g2_frames(pruned, p_med)
+              if promote_architectural_frames and len(pruned.curves) >= 64 else None)
+    counts = Counter(_grade(c) for c in pruned.curves.values())
+    kept = {k: c for k, c in pruned.curves.items() if _grade(c) in G1_G2_BACKBONE_GRADES}
+    pruned.curves = kept
     pruned.rebuild_node_incidence()
     dropped = len(net.curves) - len(kept)
     stats = dict(before_curves=len(net.curves), after_g1_g2_curves=len(kept),
@@ -53,6 +59,8 @@ def prune_network_to_g1_g2_backbone(net: CurveNetwork3D) -> tuple[CurveNetwork3D
                  dropped_g3_curves=counts[COLE_GRADES[2]], dropped_g4_curves=counts[COLE_GRADES[3]],
                  dropped_g5_curves=counts[COLE_GRADES[4]], dropped_total_curves=dropped,
                  dropped_total_pct=100.0 * dropped / max(len(net.curves), 1))
+    if rescue is not None:
+        stats["architectural_g2_rescue"] = rescue
     pruned.metadata["g1_g2_backbone_pruning"] = stats.copy()
     return pruned, stats
 
@@ -511,9 +519,42 @@ def _stroke(view, geom, rgb, paths: list[_StrokePath], p) -> list[ImageSpaceStro
     return strokes
 
 
-def _fair_uv(uv):
+def _fair_uv(uv: np.ndarray) -> np.ndarray:
     padded = np.column_stack((uv, np.zeros(len(uv))))
-    return _bilateral_corner_preserving_fairing(padded, 1., .75)[:, :2]
+    if len(uv) < 6:
+        return _bilateral_corner_preserving_fairing(padded, 1., .75)[:, :2]
+
+    # Use two-sample chords to avoid pinning individual pixel staircase steps.
+    idx = np.arange(1, len(uv) - 1) if len(uv) >= 7 else np.empty(0, dtype=int)
+    left = uv[idx] - uv[np.maximum(idx - 2, 0)]
+    right = uv[np.minimum(idx + 2, len(uv) - 1)] - uv[idx]
+    norms = np.linalg.norm(left, axis=1) * np.linalg.norm(right, axis=1)
+    cosine = np.divide((left * right).sum(axis=1), norms, out=np.ones(len(idx)), where=norms > 1e-12)
+    blocked = np.zeros(len(uv), dtype=bool)
+    pins = [0, len(uv) - 1]
+    for k in np.argsort(cosine, kind="stable"):
+        if cosine[k] > math.cos(math.radians(36.)):
+            break
+        i = idx[k]
+        if not blocked[i]:
+            pins.append(i)
+            blocked[max(0, i - 2):i + 3] = True
+
+    result = padded[:, :2].copy()
+    pins.sort()
+    for lo, hi in zip(pins, pins[1:]):
+        segment = padded[lo:hi + 1]
+        faired = _bilateral_corner_preserving_fairing(segment, 1., .75)
+        chord = segment[-1] - segment[0]
+        norm_sq = chord @ chord
+        if len(segment) >= 6 and norm_sq > 1e-12:
+            along = np.clip((segment - segment[0]) @ chord / norm_sq, 0., 1.)
+            projected = segment[0] + along[:, None] * chord
+            if np.linalg.norm(segment - projected, axis=1).max() <= 1.05:
+                faired = .72 * projected + .28 * faired
+        result[lo:hi + 1] = faired[:, :2]
+    result[pins] = uv[pins]
+    return result
 
 
 def fuse_image_space_endpoints_to_3d_backbone(
