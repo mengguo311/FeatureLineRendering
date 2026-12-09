@@ -156,8 +156,17 @@ def _raster_depth(polylines, shape):
     return np.isfinite(buf), buf
 
 
+@dataclass
+class _StrokePath:
+    uv: np.ndarray
+    depth: np.ndarray
+    direction: np.ndarray
+    layer: str
+    salience: float
+
+
 def rasterize_image_space_strokes_mask(
-    strokes: list[ImageSpaceStroke2D], height: int, width: int, line_width: int = 1,
+    strokes: list[ImageSpaceStroke2D] | list[_StrokePath], height: int, width: int, line_width: int = 1,
 ) -> np.ndarray:
     """Return binary pixel coverage of the stroke centerlines at the requested width."""
     mask = np.zeros((height, width), np.uint8)
@@ -190,6 +199,27 @@ def _core(view, depth, valid, hr, config):
 def _sample(field, x, y):
     return cv2.remap(field, x.astype(np.float32, copy=False), y.astype(np.float32, copy=False),
                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _sample_points(field: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Sample a scalar or multichannel field using OpenCV's replicated linear stencil."""
+    h, w = field.shape[:2]
+    # INTER_LINEAR selects the nearest entry in its 32-phase interpolation table.
+    phases = 1 << cv2.INTER_BITS
+    x = np.rint(np.clip(np.asarray(x, dtype=np.float32), 0, w - 1) * phases) / phases
+    y = np.rint(np.clip(np.asarray(y, dtype=np.float32), 0, h - 1) * phases) / phases
+    x0, y0 = x.astype(np.intp), y.astype(np.intp)
+    x1, y1 = np.minimum(x0 + 1, w - 1), np.minimum(y0 + 1, h - 1)
+    wx, wy = x - x0.astype(np.float32), y - y0.astype(np.float32)
+    if field.ndim == 3:
+        wx, wy = wx[..., None], wy[..., None]
+    values = (field[y0, x0] * ((1 - wx) * (1 - wy)) + field[y0, x1] * (wx * (1 - wy))
+              + field[y1, x0] * ((1 - wx) * wy) + field[y1, x1] * (wx * wy))
+    if field.dtype == np.uint8:
+        return np.floor(values + .5).astype(field.dtype)
+    if np.issubdtype(field.dtype, np.integer):
+        return np.rint(values).astype(field.dtype)
+    return values
 
 
 def _nms(response, u, v, gx, gy):
@@ -405,14 +435,20 @@ _CATEGORIES = {"IS_DEPTH_GEOM": "RIDGE_VALLEY_SUGGESTIVE",
                "IS_SPECULAR_ACCENT": "SHADING_DETAIL_LINE"}
 
 
-def _stroke(view, geom, rgb, uv, depth, direction, p, layer, salience, index):
-    depth = depth.astype(np.float64)
+def _stroke(view, geom, rgb, paths: list[_StrokePath], p) -> list[ImageSpaceStroke2D]:
+    """Lift and shade accepted paths in one batch, preserving their order and boundaries."""
+    if not paths:
+        return []
+    lengths = [len(path.uv) for path in paths]
+    uv = np.concatenate([path.uv for path in paths])
+    depth = np.concatenate([path.depth for path in paths]).astype(np.float64)
     xyz = _lift(view, *uv.T, depth)
     x, y = np.rint(uv).astype(int).T
     # A cliff lifted onto the nearer sheet needs that sheet's normal as well.
     nx, ny = x.copy(), y.copy()
-    moved = np.flatnonzero(np.abs(geom.depth[y, x] - depth) > 1e-7 * depth)
-    if len(moved) and layer == "IS_DEPTH_GEOM":
+    is_geom = np.repeat([path.layer == "IS_DEPTH_GEOM" for path in paths], lengths)
+    moved = np.flatnonzero(is_geom & (np.abs(geom.depth[y, x] - depth) > 1e-7 * depth))
+    if len(moved):
         dy, dx = np.indices((3, 3)).reshape(2, 9) - 1
         h, w = geom.depth.shape
         xs = np.clip(x[moved, None] + dx, 0, w - 1)
@@ -428,15 +464,26 @@ def _stroke(view, geom, rgb, uv, depth, direction, p, layer, salience, index):
     dark = np.zeros_like(xyz)
     if rgb is not None:
         # Sample only along accepted chains instead of allocating two full RGB rasters.
+        direction = np.concatenate([path.direction for path in paths])
         sides = [uv + sign * 2 * direction for sign in (1, -1)]
-        a, b = [_sample(rgb, side[:, 0:1], side[:, 1:2])[:, 0] for side in sides]
+        a, b = [_sample_points(rgb, side[:, 0], side[:, 1]) for side in sides]
         light = np.array([.2126, .7152, .0722])
-        dark = np.where(((a - b) @ light <= 0)[:, None], a, b).astype(np.float64)
-    center = np.rint(xyz[len(xyz)//2] / (2 * p)).astype("<i8")
-    digest = hashlib.blake2b(center.tobytes(), digest_size=8).digest()
-    phase = (int.from_bytes(digest, "little") >> 11) / 2**53
-    return ImageSpaceStroke2D(index, layer, _CATEGORIES[layer], uv, depth, xyz, normals,
-                              dark, float(np.clip(salience, 0., 1.)), phase)
+        darker_a = np.einsum("ij,j->i", a - b, light) <= 0
+        dark = np.where(darker_a[:, None], a, b).astype(np.float64)
+
+    strokes = []
+    start = 0
+    for index, path in enumerate(paths):
+        end = start + len(path.uv)
+        span = slice(start, end)
+        center = np.rint(xyz[start + len(path.uv) // 2] / (2 * p)).astype("<i8")
+        digest = hashlib.blake2b(center.tobytes(), digest_size=8).digest()
+        phase = (int.from_bytes(digest, "little") >> 11) / 2**53
+        strokes.append(ImageSpaceStroke2D(index, path.layer, _CATEGORIES[path.layer], path.uv,
+                                          depth[span], xyz[span], normals[span], dark[span],
+                                          float(np.clip(path.salience, 0., 1.)), phase))
+        start = end
+    return strokes
 
 
 def _fair_uv(uv):
@@ -511,10 +558,10 @@ def extract_depth_coupled_image_space_lines(
     depth = np.where(valid, geom.depth, 0.).astype(np.float32)
     core = _core(view, depth, valid, hr, cfg)
     coverage, backbone_z = _raster_depth(backbone_polylines, shape)
-    strokes = []
+    paths: list[_StrokePath] = []
     stats = {layer.lower() + "_count": 0 for layer in _CATEGORIES}
     stats.update(stroke_count=0, snapped_endpoints_to_3d=0)
-    result = ImageSpaceLineLayerResult(strokes, core, coverage, backbone_z, stats)
+    result = ImageSpaceLineLayerResult([], core, coverage, backbone_z, stats)
     if not core.any():
         stats["extract_ms"] = 1000 * (time.perf_counter() - start)
         return result
@@ -544,11 +591,10 @@ def extract_depth_coupled_image_space_lines(
                 pixels = (y[i], x[i])
                 strength = np.maximum(cliff[pixels] / cfg.depth_jump_strong,
                                       fold[pixels] / cfg.normal_fold_strong_deg)
-                strokes.append(_stroke(view, geom, rgb, _fair_uv(chain[i]), z[i],
-                                       np.column_stack((gx[pixels], gy[pixels])), p,
-                                       "IS_DEPTH_GEOM", .65 * np.median(strength), len(strokes)))
+                paths.append(_StrokePath(_fair_uv(chain[i]), z[i], np.column_stack((gx[pixels], gy[pixels])),
+                                         "IS_DEPTH_GEOM", .65 * np.median(strength)))
         if hr is not None and hr.core_net_tree is not None:
-            covered = rasterize_image_space_strokes_mask(strokes, *shape)
+            covered = rasterize_image_space_strokes_mask(paths, *shape)
             curves = hr.extract_dynamic_suggestive_contours(view, geom, coverage | covered)
             for curve in curves:
                 uv, z, inside = _project_curve(curve, view, p)
@@ -564,10 +610,9 @@ def extract_depth_coupled_image_space_lines(
                         tangent = np.gradient(uv[i], axis=0)
                         direction = tangent[:, ::-1] * [-1, 1]
                         direction /= np.maximum(np.linalg.norm(direction, axis=1, keepdims=True), 1e-9)
-                        strokes.append(_stroke(view, geom, rgb, uv[i], z[i], direction, p,
-                                               "IS_DEPTH_GEOM", curve.ribbon.cole_salience, len(strokes)))
+                        paths.append(_StrokePath(uv[i], z[i], direction, "IS_DEPTH_GEOM", curve.ribbon.cole_salience))
     if cfg.enable_flow_appearance and rgb is not None:
-        geom_mask = rasterize_image_space_strokes_mask(strokes, *shape)
+        geom_mask = rasterize_image_space_strokes_mask(paths, *shape)
         if geom_mask.any():
             eligible &= distance_transform_edt(~geom_mask) > 2.2
         energy, gx, gy, dl, dc, bright, dark_l = _appearance_response(
@@ -588,9 +633,9 @@ def extract_depth_coupled_image_space_lines(
                           np.median(bright[pixels]) >= .80 and
                           np.median(dc[pixels]) < .30 * luminance and luminance >= .10)
                 layer = "IS_SPECULAR_ACCENT" if accent else "IS_FLOW_APPEARANCE"
-                strokes.append(_stroke(view, geom, rgb, _fair_uv(chain[i]), z[i],
-                                       np.column_stack((gx[pixels], gy[pixels])), p, layer,
-                                       np.median(energy[pixels]), len(strokes)))
+                paths.append(_StrokePath(_fair_uv(chain[i]), z[i], np.column_stack((gx[pixels], gy[pixels])),
+                                         layer, np.median(energy[pixels])))
+    strokes = result.strokes = _stroke(view, geom, rgb, paths, p)
     if cfg.enable_bidirectional_snap and backbone_polylines and strokes:
         stats["snapped_endpoints_to_3d"] = fuse_image_space_endpoints_to_3d_backbone(
             strokes, backbone_polylines, view, geom, cfg)

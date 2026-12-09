@@ -5,11 +5,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
 from vec_spline3d_universal.image_space_line_layer import (
-    ImageSpaceLineConfig, _joint_bilateral, extract_depth_coupled_image_space_lines as extract,
+    ImageSpaceLineConfig, _joint_bilateral, _sample_points, extract_depth_coupled_image_space_lines as extract,
     project_3d_backbone_polylines, prune_network_to_g1_g2_backbone,
     rasterize_image_space_strokes_mask,
 )
@@ -53,6 +54,18 @@ def line(k, grade, role="PRIMARY"):
 
 
 class StageH0Tests(unittest.TestCase):
+    def test_sample_points_matches_remap(self):
+        x = np.array([-3.7, 0., .19, 1.015625, 2.983, 4., 8.2], np.float32)
+        y = np.array([1.78, -2., 2.91, 1.61, -.4, 3., 7.], np.float32)
+        rng = np.random.default_rng(219)
+        for shape in ((4, 5), (4, 5, 3)):
+            for dtype in (np.float32, np.uint8, np.uint16):
+                with self.subTest(shape=shape, dtype=dtype):
+                    field = (rng.random(shape) if dtype == np.float32 else rng.integers(256, size=shape)).astype(dtype)
+                    expected = cv2.remap(field, x[:, None], y[:, None], cv2.INTER_LINEAR,
+                                         borderMode=cv2.BORDER_REPLICATE)[:, 0]
+                    np.testing.assert_allclose(_sample_points(field, x, y), expected, rtol=0, atol=1e-5)
+
     def test_prune_network_to_g1_g2_backbone(self):
         curves = [line(i, grade) for i, grade in enumerate(COLE_GRADES)]
         curves += [line(5, None), line(6, None, "STRUCTURAL"), line(7, None, "BRIDGE")]

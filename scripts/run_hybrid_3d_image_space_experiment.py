@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Benchmark the frozen G1/G2 backbone and depth-coupled image-space strokes."""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+from PIL import Image
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts.run_canonical_shape_experiment import _load_scene_and_base_network
+from scripts.run_personalized_npr_showcase import (
+    _build_equal_width_baseline_spec, _build_orbital_turntable_views, _compose_6panel_grid,
+    _crop_and_resize_u8, _make_split_ref_vs_baseline,
+)
+from scripts.run_three_directions_experiment import _atomic_merge_summary_json
+from vec_spline3d_universal.image_space_line_layer import rasterize_image_space_strokes_mask
+from vec_spline3d_universal.npr_layered_renderer import PersonalizedNPRSceneSession, export_layered_npr_svg
+from vec_spline3d_universal.npr_style_spec import SIGNATURE_NPR_PRESET_ORDER, get_npr_style_preset
+from vec_spline3d_universal.render_eval import score_projected_edges
+from vec_spline3d_universal.schema import COLE_GRADES, CurveNetwork3D, _atomic_output, resolve_safe_path
+
+SCENES = ("scan24", "scan37", "scan40", "scan55", "scan63", "scan65", "drums", "lego", "chair", "ficus")
+OUTPUTS = PROJECT_ROOT / "outputs"
+ARTIFACT_DIR = Path("/home/u00134/.gemini/antigravity/brain/879bd51a-3371-416f-9545-fc0432c7b4ee/hybrid_3d_is")
+METRICS = ("precision_2_5px_pct", "recall_2_5px_pct", "f1_2_5px_pct", "bidirectional_chamfer_2d_px")
+COLORS = {"IS_DEPTH_GEOM": (214, 105, 20), "IS_FLOW_APPEARANCE": (28, 145, 77),
+          "IS_SPECULAR_ACCENT": (154, 67, 196)}
+
+
+def _render_camera(vw):
+    """Expose only pose, intrinsics, dimensions and a label to the session."""
+    return SimpleNamespace(view_name=vw.view_name, width=vw.width, height=vw.height,
+                           fx=vw.fx, fy=vw.fy, cx=vw.cx, cy=vw.cy, w2c=vw.w2c,
+                           c2w=vw.c2w, cam_center=vw.cam_center)
+
+
+def _u8(image):
+    return (np.clip(image, 0., 1.) * 255. + .5).astype(np.uint8)
+
+
+def _predictions(res):
+    backbone = res.backbone_cov_mask
+    geom_flow = [s for s in res.strokes if s.layer != "IS_SPECULAR_ACCENT"]
+    return {
+        "backbone_g1_g2_only": backbone,
+        "hybrid_geom_flow": backbone | rasterize_image_space_strokes_mask(geom_flow, *backbone.shape),
+        "hybrid_all_layers": backbone | rasterize_image_space_strokes_mask(res.strokes, *backbone.shape),
+    }
+
+
+def _save_plate(out_dir, art_dir, filename, images, titles, banner, crop=None):
+    panels = [_crop_and_resize_u8(image, crop, 480, 480) for image in images]
+    path = _compose_6panel_grid(out_dir / filename, panels, titles, banner, pw=480, ph=480)
+    dest = resolve_safe_path(art_dir / filename)
+    if dest != path:
+        with path.open("rb") as src, _atomic_output(dest) as tmp:
+            shutil.copyfileobj(src, tmp)
+    return str(dest)
+
+
+def _primary_plates(sc, out_dir, art_dir, crop, cam, geom, sh_rgb, res, sess, ref_rgb):
+    buffers = dict(geom_buf=geom, sh_rgb_buf=sh_rgb, supersample=3)
+    baseline, _ = sess.render_view(cam, _build_equal_width_baseline_spec(), **buffers)
+    styles = []
+    svg_info = {}
+    for name in SIGNATURE_NPR_PRESET_ORDER:
+        spec = get_npr_style_preset(name)
+        image, plan = sess.render_view(cam, spec, **buffers)
+        styles.append(_u8(image))
+        if name == "arch_pen_wash":
+            svg = export_layered_npr_svg(out_dir / f"{sc}_{cam.view_name}_hybrid_arch.svg",
+                                         plan, spec, allowed_root=out_dir)
+            groups = ET.parse(svg).getroot().findall("{http://www.w3.org/2000/svg}g")
+            svg_info = {"path": str(svg), "svg_kb": svg.stat().st_size / 1024.,
+                        "layer_counts": {g.attrib["id"]: len(g) for g in groups}}
+
+    ref = _u8(ref_rgb)
+    split = _make_split_ref_vs_baseline(ref, _u8(baseline))
+    titles = ["[1] Split RGB / Equal-Width Hybrid", "[2] Arch Pen & Wash", "[3] Eastern Baimiao Ink",
+              "[4] Ligne Claire Cel (+ IS Glints)", "[5] Scientific Copperplate", "[6] Technical ISO Blueprint"]
+    figures = {}
+    for suffix, box in (("full", None), ("zoom", crop)):
+        figures[f"styles_{suffix}"] = _save_plate(
+            out_dir, art_dir, f"hybrid_npr_{sc}_styles_{suffix}.png", [split, *styles], titles,
+            f"{sc} | {cam.view_name} | Signature NPR styles ({suffix})", box)
+
+    backbone = np.full_like(ref, 255)
+    backbone[res.backbone_cov_mask] = (29, 48, 85)
+    detail = np.full_like(ref, 255)
+    unified = backbone.copy()
+    for layer, color in COLORS.items():
+        mask = rasterize_image_space_strokes_mask([s for s in res.strokes if s.layer == layer],
+                                                  cam.height, cam.width)
+        detail[mask] = unified[mask] = color
+    stats = sess.backbone_prune_stats
+    titles = [f"[1] Held-Out RGB ({cam.view_name})",
+              f"[2] 3D G1+G2 only ({len(sess.net.curves)} curves, -{stats['dropped_total_pct']:.1f}% vs Full 3D; Dropped 6/7/8)",
+              "[3] Depth-Coupled Image-Space Layer",
+              f"[4] Unified Hybrid (snap={res.stats['snapped_endpoints_to_3d']} 3D-IS welds)",
+              "[5] Hybrid Arch Pen & Wash", "[6] Hybrid Eastern Baimiao Ink"]
+    figures["decomposition"] = _save_plate(
+        out_dir, art_dir, f"hybrid_decomp_{sc}_full.png", [ref, backbone, detail, unified, *styles[:2]],
+        titles, f"{sc}   |   Navy: 3D G1+G2   |   Orange: IS_DEPTH_GEOM   |   Green: IS_FLOW_APPEARANCE"
+                "   |   Purple: IS_SPECULAR_ACCENT")
+    return figures, svg_info
+
+
+def _turntable(sc, art_dir, sess, camera, train_views):
+    views = _build_orbital_turntable_views(camera, train_views, sess.net, num_frames=20, orbit_sweep_deg=44.)
+    spec = get_npr_style_preset("arch_pen_wash")
+    frames = []
+    for pose in views:
+        geom, sh_rgb = sess.prepare_view_buffers(pose, bg_val=.97)
+        image, _ = sess.render_view(pose, spec, geom_buf=geom, sh_rgb_buf=sh_rgb, supersample=2)
+        frames.append(Image.fromarray(_crop_and_resize_u8(_u8(image), None, 520, 520)))
+    dest = resolve_safe_path(art_dir / f"hybrid_turntable_{sc}.gif")
+    with _atomic_output(dest) as tmp:
+        frames[0].save(tmp, format="GIF", save_all=True, append_images=frames[1:], loop=0, duration=95)
+    return str(dest)
+
+
+def _run_scene(sc, device, art_dir, turntable):
+    bundle, _, crop = _load_scene_and_base_network(sc, device)
+    if not bundle.eval_views:
+        raise ValueError(f"{sc} has no held-out views")
+    net = CurveNetwork3D.load_package(OUTPUTS / f"cole_2008_graded_{sc}" / "graded_network")
+    sess = PersonalizedNPRSceneSession(net, bundle.surface_ply_path, bundle.train_views, device,
+                                       hybrid_image_space=True)
+    out_dir = resolve_safe_path(OUTPUTS / f"hybrid_3d_is_{sc}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    scores = defaultdict(list)
+    extraction = defaultdict(list)
+    record = {"held_views_in_extraction": 0, "held_view_count": len(bundle.eval_views),
+              "primary_view": bundle.eval_views[0].view_name, "backbone_pruning": sess.backbone_prune_stats}
+    for idx, vw in enumerate(bundle.eval_views):
+        cam = _render_camera(vw)
+        geom, sh_rgb = sess.prepare_view_buffers(cam, bg_val=.97)
+        res = sess.get_image_space_layer(cam, geom, sh_rgb)
+        for variant, mask in _predictions(res).items():
+            scores[variant].append(score_projected_edges(mask, vw.edge_mask, vw.edge_dt))
+        for key, value in res.stats.items():
+            extraction[key].append(value)
+        if idx == 0:
+            record["figures"], record["layered_svg"] = _primary_plates(
+                sc, out_dir, art_dir, crop, cam, geom, sh_rgb, res, sess, vw.rgb)
+    record["mean_extraction"] = {key: float(np.mean(values)) for key, values in extraction.items()}
+    record["held_eval"] = {}
+    for variant, rows in scores.items():
+        scored = [row for row in rows if row["edge_status"] != "both_empty"]
+        record["held_eval"][variant] = {
+            key: float(np.mean([row[key] for row in scored])) if scored else None for key in METRICS}
+        record["held_eval"][variant]["scored_views"] = len(scored)
+
+    baseline = resolve_safe_path(OUTPUTS / "COLE_2008_PURIFIED_GRADING_SUMMARY.json")
+    if baseline.is_file():
+        archived = json.loads(baseline.read_text(encoding="utf-8"))["scenes"].get(sc, {})
+        record["full_3d_baseline"] = archived.get("grade_ladder_held_eval", {}).get(COLE_GRADES[-1])
+    if turntable:
+        record["figures"]["turntable"] = _turntable(sc, art_dir, sess, _render_camera(bundle.eval_views[0]),
+                                                     bundle.train_views)
+    _atomic_merge_summary_json(OUTPUTS / "HYBRID_3D_IMAGE_SPACE_SUMMARY.json", sc, record)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scenes", nargs="+", choices=SCENES, default=SCENES)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--artifact-dir", type=Path, default=ARTIFACT_DIR)
+    parser.add_argument("--turntable-scenes", nargs="*", choices=SCENES, default=[])
+    args = parser.parse_args()
+    device = torch.device(args.device)
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+    art_dir = resolve_safe_path(args.artifact_dir)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    for sc in args.scenes:
+        print(f"Running {sc} on {device}", flush=True)
+        _run_scene(sc, device, art_dir, sc in args.turntable_scenes)
+        print(f"Saved {sc} results", flush=True)
+
+
+if __name__ == "__main__":
+    main()
