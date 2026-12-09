@@ -17,7 +17,7 @@ Axis 2 — Human-Drawing Consensus Probability `p_draw in [0, 1]` & 5 Stratified
   dimensionless training-view predictors:
     - `f_img`:    Multi-view 2D RGB edge hit consensus & gradient strength,
     - `f_geom`:   3D exterior silhouette fraction, relative depth jump & planar dihedral,
-    - `f_albedo`: View-stationary cross-edge RGB contrast weighted by `P25/P85` stationarity,
+    - `f_albedo`: View-stationary cross-edge RGB contrast weighted by contrast persistence and polarity coherence,
     - `f_scale`:  Carrier/curve dimensionless arc-length & topological junction anchoring,
     - `s_prox`:   Lateral proximity suppression near stronger parallel primary contours/creases
                   (Cole et al. Section 4.2 / Fig. 7).
@@ -500,6 +500,66 @@ def _compute_lateral_proximity_suppression(
     return suppression
 
 
+def summarize_cole_grades(net: CurveNetwork3D) -> dict[str, Any]:
+    """Report current counts after consolidation has removed or regraded curves."""
+    categories = dict.fromkeys(COLE_CATEGORIES, 0)
+    grades = dict.fromkeys(COLE_GRADES, 0)
+    cross_tab = {grade: categories.copy() for grade in grades}
+    for curve in net.curves.values():
+        category = curve.ribbon.cole_category if curve.ribbon else "SHARP_CREASE"
+        grade = curve.ribbon.cole_grade if curve.ribbon else "G2_STRUCTURAL_CREASE"
+        categories[category] += 1
+        grades[grade] += 1
+        cross_tab[grade][category] += 1
+    total = len(net.curves)
+    return {
+        "total_curves": total,
+        "category_counts": categories,
+        "grade_counts": grades,
+        "cross_tab_grade_by_category": cross_tab,
+        "category_percentages": {k: round(100*v/max(1, total), 2) for k, v in categories.items()},
+        "grade_percentages": {k: round(100*v/max(1, total), 2) for k, v in grades.items()},
+    }
+
+
+def _srgb_to_lab_torch(rgb: torch.Tensor) -> torch.Tensor:
+    """Convert channel-last sRGB samples to CIE L*a*b* under the D65 illuminant."""
+    rgb = rgb.clamp(0, 1)
+    linear = torch.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055).pow(2.4))
+    matrix = rgb.new_tensor([[0.4124564, 0.3575761, 0.1804375],
+                             [0.2126729, 0.7151522, 0.0721750],
+                             [0.0193339, 0.1191920, 0.9503041]])
+    xyz = (linear @ matrix.T) / rgb.new_tensor([0.95047, 1.0, 1.08883])
+    delta = 6 / 29
+    f = torch.where(xyz > delta**3, xyz.pow(1/3), xyz / (3 * delta**2) + 4/29)
+    x, y, z = f.unbind(-1)
+    return torch.stack((116*y - 16, 500*(x-y), 200*(y-z)), dim=-1)
+
+
+def _photometric_samples(rgb_maps, gp, gm, visible):
+    def sample(grid):
+        return F.grid_sample(rgb_maps, grid, mode="bilinear", padding_mode="border",
+                             align_corners=True).squeeze(-1).transpose(1, 2)
+
+    plus, minus = sample(gp), sample(gm)
+    lab = _srgb_to_lab_torch(plus) - _srgb_to_lab_torch(minus)
+    delta = (plus - minus).masked_fill(~visible[..., None], 0)
+    magnitude = delta.norm(dim=-1)
+    channels = torch.stack((lab[..., 1:].norm(dim=-1)/100, lab[..., 0].abs()/100, magnitude), -1)
+    medians = torch.nanquantile(channels.masked_fill(~visible[..., None], torch.nan), .5, dim=0)
+    cd50 = medians[:, 2]
+    p90 = torch.nanquantile(magnitude.masked_fill(~visible, torch.nan), .9, dim=0)
+    persist = (cd50 / p90.clamp_min(.065)).clamp_max(1)
+    count = visible.sum(0)
+    coherence = delta.sum(0).norm(dim=-1) / torch.maximum(magnitude.sum(0), count * 1e-4)
+    # A lone flash has perfectly aligned polarity but no repeated observation.
+    isolated = ((magnitude >= .070) & visible).sum(0) == 1
+    coherence = torch.where(isolated & (cd50 < 1e-4), 0., coherence)
+    stationarity = (.55*persist + .45*coherence).clamp(0, 1)
+    result = torch.column_stack((medians, stationarity, p90))
+    return result.masked_fill((count < 2)[:, None], torch.nan).cpu().numpy()
+
+
 @torch.no_grad()
 def classify_cole_line_categories(
     net: CurveNetwork3D,
@@ -518,6 +578,8 @@ def classify_cole_line_categories(
         return {
             "total_curves": 0,
             "micro_bump_demoted_from_g3": 0,
+            "specular_demoted_to_g5": 0,
+            "achromatic_speckle_demoted_to_g5": 0,
             "category_counts": {k: 0 for k in COLE_CATEGORIES},
             "category_percentages": {k: 0.0 for k in COLE_CATEGORIES},
             "grade_counts": {g: 0 for g in COLE_GRADES},
@@ -701,10 +763,25 @@ def classify_cole_line_categories(
                 )
 
     # 2) Multi-view RaDe-GS silhouette / occlusion depth jump, and cached training edge consensus
-    edge_ev = detail_evaluator if (detail_evaluator is not None and detail_evaluator.num_views == evaluator.num_views) else evaluator
-    has_mask_t = torch.tensor([vf >= 0.012 for vf in void_fracs_tr], dtype=torch.bool, device=device)
+    edge_ev = evaluator
+    if detail_evaluator is not None and (
+        [v.view_name for v in detail_evaluator.views] == [v.view_name for v in evaluator.views]
+    ):
+        edge_ev = detail_evaluator
 
+    by_name = {vw.view_name: vw for vw in bundle.train_views}
+    train_order = [by_name[vw.view_name] for vw in evaluator.views]
+    has_mask_t = torch.tensor([bool(np.mean(vw.alpha < .45) >= .012) for vw in train_order], device=device)
+    has_rgb_t = torch.tensor([vw.rgb is not None for vw in train_order], device=device)
+    rgb_maps = None
+    # Older geometry-only bundles carry fully saturated white placeholder rasters.
+    # Keep flat observations in mixed banks: they establish that a flash is intermittent.
+    if bool(has_rgb_t.any()) and any(vw.rgb is not None and np.min(vw.rgb) < 1. for vw in train_order):
+        images = [vw.rgb if vw.rgb is not None else np.zeros((vw.height, vw.width, 3), np.float32)
+                  for vw in train_order]
+        rgb_maps = torch.as_tensor(np.stack(images), dtype=torch.float32, device=device).permute(0, 3, 1, 2)
     n_tot = len(pts_cat)
+    photometry = np.full((n_tot, 5), np.nan, dtype=np.float32)
     ext_frac_all = np.zeros(n_tot, dtype=np.float32)
     bevel_cliff_frac_all = np.zeros(n_tot, dtype=np.float32)
     dz_p75_all = np.zeros(n_tot, dtype=np.float32)
@@ -771,6 +848,8 @@ def classify_cole_line_categories(
             & (torch.minimum(sp_w[:, 0, :], sm_w[:, 0, :]) < 0.20)
         )
         one_side_alpha = one_side_alpha_narrow | one_side_alpha_bevel
+        if rgb_maps is not None:
+            photometry[s:e] = _photometric_samples(rgb_maps, gp, gm, vis & has_rgb_t[:, None] & ~one_side_alpha)
         both_fg = (
             vis
             & evaluator.has_depth[:, None]
@@ -840,6 +919,8 @@ def classify_cole_line_categories(
     f_geom_arr = np.zeros(n_curves, dtype=np.float64)
     f_albedo_arr = np.zeros(n_curves, dtype=np.float64)
     f_scale_arr = np.zeros(n_curves, dtype=np.float64)
+    specular_demoted_to_g5 = 0
+    achromatic_speckle_demoted_to_g5 = 0
     micro_bump_demoted_from_g3 = 0
     raw_strength = np.zeros(n_curves, dtype=np.float64)
     stat_r_curve = np.ones(n_curves, dtype=np.float64)
@@ -860,6 +941,16 @@ def classify_cole_line_categories(
             dz75 = max(dz75, 0.026)
         cd50 = float(rib.albedo_contrast)
         stat_r = float(np.clip(rib.photometric_stationarity, 0.0, 1.0))
+        measured = photometry[sl]
+        measured = measured[np.isfinite(measured[:, 2])]
+        has_rgb_lab = bool(len(measured))
+        if has_rgb_lab:
+            chroma_c, luma_c, cd50, stat_r, p90 = np.median(measured, axis=0)
+        else:
+            chroma_c = luma_c = p90 = cd50
+        rib.chroma_contrast = round(float(chroma_c), 4)
+        rib.luma_contrast = round(float(luma_c), 4)
+        rib.detail_subrole = ""
         dih = float(planar_dih_arr[idx])
         ob3d = float(open_boundary_3d_frac[idx])
         is_sup_c = bool(support_contact_arr[idx])
@@ -885,14 +976,19 @@ def classify_cole_line_categories(
             or (len_p >= 14.0 and macro_dih_arr[idx] >= 9.0)
         )):
             cat = "RIDGE_VALLEY_SUGGESTIVE"
-        elif dih >= 15.0:
-            micro_bump_demoted_from_g3 += 1
-            cat = ("MATERIAL_ALBEDO_EDGE" if cd50 >= 0.085 and stat_r >= 0.30 and len_p >= 3.5
-                   else "SHADING_DETAIL_LINE")
-        elif cd50 >= 0.070 and stat_r >= 0.27 and len_p >= 2.6:
-            cat = "MATERIAL_ALBEDO_EDGE"
         else:
+            micro_bump_demoted_from_g3 += int(dih >= 15.0)
             cat = "SHADING_DETAIL_LINE"
+            if not has_rgb_lab:
+                if cd50 >= .070 and stat_r >= .27 and len_p >= 2.6:
+                    cat = "MATERIAL_ALBEDO_EDGE"
+            elif stat_r < .40:
+                specular_demoted_to_g5 += int(max(cd50, p90) >= .070)
+            elif ((chroma_c >= .062 and len_p >= 2.6)
+                  or (cd50 >= .095 and luma_c >= .075 and len_p >= 4.8 and stat_r >= .46)):
+                cat = "MATERIAL_ALBEDO_EDGE"
+            elif cd50 >= .070:
+                achromatic_speckle_demoted_to_g5 += 1
 
         f_img = 0.65 * min(ehit / 0.65, 1.0) + 0.35 * min(estr / 0.60, 1.0)
         f_geom = max(
@@ -968,8 +1064,7 @@ def classify_cole_line_categories(
         rib.is_support_contact = bool(support_contact_arr[idx])
         if dz75_curve[idx] > 0.0:
             rib.depth_jump_rel = round(float(dz75_curve[idx]), 5)
-        if cd50_curve[idx] > 0.0:
-            rib.albedo_contrast = round(float(cd50_curve[idx]), 4)
+        rib.albedo_contrast = round(float(cd50_curve[idx]), 4)
 
         p_draws[idx] = p_draw
         cat_counts[cat] += 1
@@ -986,6 +1081,8 @@ def classify_cole_line_categories(
         "grade_counts": grade_counts,
         "grade_percentages": grade_pcts,
         "support_contact_curves": int(np.sum(support_contact_arr)),
+        "specular_demoted_to_g5": specular_demoted_to_g5,
+        "achromatic_speckle_demoted_to_g5": achromatic_speckle_demoted_to_g5,
         "micro_bump_demoted_from_g3": int(micro_bump_demoted_from_g3),
         "two_face_normal_curves": sum(1 for x in face_pos_out if x is not None),
         "proximity_suppressed_curves": int(np.sum(prox_pen >= 0.25)),

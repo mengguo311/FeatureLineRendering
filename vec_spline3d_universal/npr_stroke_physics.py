@@ -65,6 +65,10 @@ class StrokeChain3D:
     total_length: float
     phase_seed: float
     ink_weight: float = 1.0
+    detail_subrole: str = ""
+
+
+NPRStrokeChain = StrokeChain3D
 
 
 @dataclass
@@ -210,6 +214,7 @@ def _build_single_chain(
     nrm_list: list[np.ndarray] = []
 
     lengths: list[float] = []
+    subrole_weights: dict[str, float] = {}
     cat_weights: dict[str, float] = {}
     best_role = "PRIMARY"
     best_role_prio = -1
@@ -236,6 +241,8 @@ def _build_single_chain(
             ink_acc += c_len * weight
 
         c_cat = c.ribbon.cole_category if c.ribbon is not None else "SHARP_CREASE"
+        subrole = c.ribbon.detail_subrole if c.ribbon else ""
+        subrole_weights[subrole] = subrole_weights.get(subrole, 0.0) + c_len
         cat_weights[c_cat] = cat_weights.get(c_cat, 0.0) + c_len
         r_prio = ROLE_PRIORITY.get(c.role, 2 if c.role.startswith("CANONICAL_") else 0)
         if r_prio > best_role_prio:
@@ -301,6 +308,7 @@ def _build_single_chain(
         directions=ordered_dirs,
         is_closed_loop=is_closed,
         cole_category=dom_cat,
+        detail_subrole=max(subrole_weights, key=subrole_weights.get),
         cole_salience=sal_acc * inv_w,
         role=best_role,
         view_mode="HORIZON_CONTOUR" if hor_len > 0.5 * tot_len_w else "STATIC_FEATURE",
@@ -793,6 +801,24 @@ def _key_light_world_dir(view: MultiModalView, azimuth_deg: float, elevation_deg
     return l_vec / max(nrm, 1e-9)
 
 
+def _suppressed_indications(chains, sparsity, p_med):
+    if sparsity <= 0:
+        return set()
+    candidates = sorted((ch for ch in chains if ch.cole_category == "MATERIAL_ALBEDO_EDGE"
+                         and ch.detail_subrole == "TEXTURE_INDICATION" and not ch.role.startswith("CANONICAL_")),
+                        key=lambda ch: (-ch.cole_salience * ch.total_length, ch.chain_id))
+    if not candidates:
+        return set()
+    midpoints = np.array([[np.interp(.5*ch.total_length, ch.arc_s, axis) for axis in ch.pts_3d.T]
+                          for ch in candidates])
+    tree = cKDTree(midpoints)
+    suppressed = set()
+    for i, midpoint in enumerate(midpoints):
+        if i not in suppressed:
+            suppressed.update(j for j in tree.query_ball_point(midpoint, (3.5 + 10.5*sparsity)*p_med) if j > i)
+    return {candidates[i].chain_id for i in suppressed}
+
+
 def evaluate_view_stroke_plan(
     net: CurveNetwork3D,
     chains: list[StrokeChain3D],
@@ -911,7 +937,10 @@ def evaluate_view_stroke_plan(
     nrm_batch_list: list[np.ndarray] = []
     b_off = 0
 
+    suppressed = _suppressed_indications(chains, style_spec.g4_indication_sparsity, p_med)
     for ch, ao_arr, dark_arr, blum_arr in zip(all_chains, all_ao, all_dark, all_blum):
+        if ch.chain_id in suppressed:
+            continue
         rule = style_spec.effective_rule_for_curve(ch.cole_category, ch.role)
         is_canonical = ch.role.startswith("CANONICAL_") or ch.is_closed_loop
 
@@ -1138,6 +1167,8 @@ def evaluate_view_stroke_plan(
 
         # Dispatch by stroke_mode
         if rule.stroke_mode == "stipple":
+            if ch.cole_category == "SHADING_DETAIL_LINE" and ch.detail_subrole == "SPECULAR_GLINT":
+                continue
             # 3D arc-length-locked stippling weighted by shadow & cavity occlusion
             spacing_world = max(rule.stipple_spacing_p * p_med, 0.8 * p_med)
             n_dots = int(math.floor(float(arc_s[-1]) / spacing_world))
@@ -1154,7 +1185,7 @@ def evaluate_view_stroke_plan(
                     gate_val = 0.5 + 0.5 * float(
                         _bandlimited_1d_noise(np.array([float(st_i) * 1.37]), ch.phase_seed + 31.7)[0]
                     )
-                    if gate_val > darkness_drive:
+                    if gate_val > darkness_drive or (ch.cole_category == "SHADING_DETAIL_LINE" and darkness_drive < .45):
                         continue
                     rad = float(np.clip(0.52 * w_px[ki] * (0.75 + 0.45 * darkness_drive), 0.45 * viewport_scale, 2.4 * viewport_scale))
                     plan.stipple_dots.append(
@@ -1178,6 +1209,12 @@ def evaluate_view_stroke_plan(
             half_vec /= np.maximum(np.linalg.norm(half_vec, axis=1, keepdims=True), 1e-9)
             spec_lobe = np.power(np.maximum(0.0, np.sum(nrm * half_vec, axis=1)), 4.0)
             is_spec = (ch.photometric_stationarity < 0.72) | (blum > 0.48) | (spec_lobe > 0.42)
+            if ch.cole_category == "SHADING_DETAIL_LINE":
+                if ch.detail_subrole == "MICRO_TEXTURE_SHADING":
+                    continue
+                if ch.detail_subrole == "SPECULAR_GLINT":
+                    is_spec = True
+                    alpha_s = np.minimum(1., alpha_s * 1.15)
             active_mask = (alpha_s > 0.12) & in_frustum & is_spec
             target_list = plan.glint_ribbons
             layer_tag = "C6_GLINT"

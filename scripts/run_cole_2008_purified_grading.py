@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import json
 import math
 import os
 import shutil
@@ -47,6 +46,7 @@ from scripts.run_three_directions_experiment import _atomic_merge_summary_json
 from vec_spline3d_universal.cole_line_taxonomy import (
     COLE_GRADE_SPECS,
     classify_cole_line_categories,
+    summarize_cole_grades,
     resolve_artist_filter,
     resolve_cole_grade_filter,
 )
@@ -56,6 +56,7 @@ from vec_spline3d_universal.g1_boundary_optimizer import (
 )
 from vec_spline3d_universal.g2_wireframe_optimizer import optimize_g2_structural_wireframe
 from vec_spline3d_universal.g3_sculptural_optimizer import optimize_g3_sculptural_curves
+from vec_spline3d_universal.g4_g5_detail_optimizer import optimize_g4_g5_detail_tiers
 from vec_spline3d_universal.horizon_decoupling import (
     SurfaceCoupledHorizonRenderer,
     decouple_static_vs_horizon_curves,
@@ -71,6 +72,7 @@ from vec_spline3d_universal.schema import (
     CurveNetwork3D,
     ParametricCurvePrimitive,
     cole_consensus_heatmap_rgb,
+    _atomic_output,
     resolve_safe_path,
 )
 from vec_spline3d_universal.stage1_epipolar_triangulate import GPUViewFieldEvaluator
@@ -352,6 +354,7 @@ def _extract_visible_2d_polylines_for_view(
                             "uv": uv,
                             "z_med": float(np.median(z[ks:k])),
                             "cole_category": eff_cats[idx],
+                            "detail_subrole": rib.detail_subrole if rib else "",
                             "cole_grade": eff_grades[idx],
                             "p_draw": max(base_sal, 0.90) if is_v_prom else base_sal,
                             "role": "VIEW_PROMOTED_G1" if is_v_prom else c.role,
@@ -594,6 +597,7 @@ def export_cole_2008_layered_svg(
                 "stroke": hex_col,
                 "stroke-width": str(sw),
                 "stroke-opacity": str(op),
+                **({"data-detail-subrole": it["detail_subrole"]} if it.get("detail_subrole") else {}),
                 "data-cole-grade": grd,
                 "data-is-dynamic": str(bool(it.get("is_dynamic", False))).lower(),
                 "data-cole-category": str(it["cole_category"]),
@@ -602,9 +606,8 @@ def export_cole_2008_layered_svg(
         )
 
     tree = ET.ElementTree(root)
-    tmp = dest.with_name(f"{dest.name}.tmp-{os.getpid()}.svg")
-    tree.write(tmp, encoding="utf-8", xml_declaration=True)
-    os.replace(tmp, dest)
+    with _atomic_output(dest) as tmp:
+        tree.write(tmp, encoding="utf-8", xml_declaration=True)
     return dest
 
 
@@ -724,11 +727,8 @@ def main() -> None:
                 PROJECT_ROOT / "outputs" / f"personalized_npr_stage6_purified_{sc}" / "stage6_network"
             )
         )
-        raw_doc = json.loads((pur_pkg / "curve_network.json").read_text(encoding="utf-8"))
         net = load_saved_network(pur_pkg)
         net.stroke_calibration = bundle.stroke_calibration
-        net.coaxial_families = list(raw_doc.get("coaxial_families", []))
-        net.planar_patches = list(raw_doc.get("planar_patches", []))
 
         # Re-annotate local Darboux normals, horizon grazing mode & dual-axis Cole-2008 grading strictly on train_bundle
         SurfaceRibbonEstimator(bundle=train_bundle, evaluator=evaluator, device=device).annotate_network_ribbons(net)
@@ -750,6 +750,11 @@ def main() -> None:
         g3_opt_stats = optimize_g3_sculptural_curves(
             net=net, bundle=train_bundle, evaluator=evaluator, device=device, detail_evaluator=detail_ev
         )
+        detail_stats = optimize_g4_g5_detail_tiers(
+            net=net, bundle=train_bundle, evaluator=evaluator, device=device, detail_evaluator=detail_ev
+        )
+        print(f"  [{sc}] G4 {detail_stats['before_g4_curves']} -> {detail_stats['after_g4_curves']}, "
+              f"G5 {detail_stats['before_g5_curves']} -> {detail_stats['after_g5_curves']}", flush=True)
         print(f"  [{sc}] G3 Strokes: {g3_opt_stats['before_g3_curves']} -> {g3_opt_stats['after_g3_curves']} "
               f"(-{g3_opt_stats['reduction_pct']:.1f}%)", flush=True)
         print(
@@ -760,34 +765,15 @@ def main() -> None:
             f"trim_g1={g2_opt_stats['g1_overshoots_trimmed']})", flush=True,
         )
 
-        n_tot_opt = len(net.curves)
-        cat_counts_opt = {k: 0 for k in COLE_CATEGORIES}
-        grd_counts_opt = {g: 0 for g in COLE_GRADES}
-        p_vals_opt: list[float] = []
-        for c_o in net.curves.values():
-            r_o = c_o.ribbon
-            cat_o = r_o.cole_category if r_o is not None else "SHARP_CREASE"
-            grd_o = r_o.cole_grade if r_o is not None else "G2_STRUCTURAL_CREASE"
-            sal_o = float(r_o.cole_salience) if r_o is not None else 0.74
-            cat_counts_opt[cat_o] = cat_counts_opt.get(cat_o, 0) + 1
-            grd_counts_opt[grd_o] = grd_counts_opt.get(grd_o, 0) + 1
-            p_vals_opt.append(sal_o)
-
         cole_stats = dict(cole_stats_before_g1)
-        cole_stats["total_curves"] = n_tot_opt
-        cole_stats["category_counts"] = cat_counts_opt
-        cole_stats["category_percentages"] = {
-            k: round(100.0 * v / max(1, n_tot_opt), 2) for k, v in cat_counts_opt.items()
-        }
-        cole_stats["grade_counts"] = grd_counts_opt
-        cole_stats["grade_percentages"] = {
-            g: round(100.0 * v / max(1, n_tot_opt), 2) for g, v in grd_counts_opt.items()
-        }
+        cole_stats.update(summarize_cole_grades(net))
         cole_stats["g1_boundary_optimization"] = g1_opt_stats
         cole_stats["g2_wireframe_optimization"] = g2_opt_stats
         cole_stats["g3_sculptural_optimization"] = g3_opt_stats
+        cole_stats["g4_g5_detail_optimization"] = detail_stats
         net.metadata["g2_wireframe_optimization"] = g2_opt_stats
         net.metadata["g3_sculptural_optimization"] = g3_opt_stats
+        net.metadata["g4_g5_detail_optimization"] = detail_stats
         net.metadata["cole_line_taxonomy"] = cole_stats
         net.metadata["horizon_decoupling"] = hor_stats
         net.metadata["g1_boundary_optimization"] = g1_opt_stats
@@ -801,7 +787,7 @@ def main() -> None:
             f"(-{g1_opt_stats['reduction_pct']:.1f}% | prom3d={g1_opt_stats.get('promoted_outer_g2_to_g1', 0)}, "
             f"loops={g1_opt_stats['closed_loop_boundaries']}, "
             f"bridges={g1_opt_stats['bridged_silhouette_gaps']}, demoted={g1_opt_stats['demoted_interior_to_g2_g3']}) | "
-            f"Total={n_tot_opt} | Grades={grd_counts_opt}",
+            f"Total={cole_stats['total_curves']} | Grades={cole_stats['grade_counts']}",
             flush=True,
         )
 
@@ -1141,6 +1127,7 @@ def main() -> None:
             "g1_boundary_optimization": g1_opt_stats,
             "g2_wireframe_optimization": g2_opt_stats,
             "g3_sculptural_optimization": g3_opt_stats,
+            "g4_g5_detail_optimization": detail_stats,
             "cole_taxonomy": cole_stats,
             "grade_ladder_held_eval": grade_ladder_eval,
             "mechanism_ladder_held_eval": mech_ladder_eval,

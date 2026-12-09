@@ -200,7 +200,10 @@ class PersonalizedNPRStyleSpec:
     level_rules: dict[str, LevelStrokeRule] = field(default_factory=dict)
     role_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
 
+    g4_indication_sparsity: float = 0.0
+
     def __post_init__(self) -> None:
+        self.g4_indication_sparsity = float(np.clip(self.g4_indication_sparsity, 0.0, 1.0))
         if self.underpaint_mode not in ALLOWED_UNDERPAINT_MODES:
             raise ValueError(
                 f"Unsupported underpaint_mode={self.underpaint_mode!r}; allowed={sorted(ALLOWED_UNDERPAINT_MODES)}"
@@ -320,6 +323,7 @@ class PersonalizedNPRStyleSpec:
             "name": self.name,
             "title_zh": self.title_zh,
             "subtitle_en": self.subtitle_en,
+            "g4_indication_sparsity": self.g4_indication_sparsity,
             "underpaint_mode": self.underpaint_mode,
             "paper_rgb": [float(x) for x in self.paper_rgb],
             "paper_grain_strength": float(self.paper_grain_strength),
@@ -357,6 +361,7 @@ class PersonalizedNPRStyleSpec:
             name=str(doc["name"]),
             title_zh=str(doc.get("title_zh", doc["name"])),
             subtitle_en=str(doc.get("subtitle_en", doc["name"])),
+            g4_indication_sparsity=float(doc.get("g4_indication_sparsity", 0.0)),
             underpaint_mode=str(doc.get("underpaint_mode", "paper_grain")),
             paper_rgb=_clamp_rgb(doc.get("paper_rgb", (0.975, 0.968, 0.948))),
             paper_grain_strength=float(doc.get("paper_grain_strength", 0.03)),
@@ -418,6 +423,7 @@ def build_signature_npr_presets() -> dict[str, PersonalizedNPRStyleSpec]:
     # 1. Architectural Pen & Watercolor Wash
     presets["arch_pen_wash"] = PersonalizedNPRStyleSpec(
         name="arch_pen_wash",
+        g4_indication_sparsity=0.42,
         title_zh="建筑钢笔淡彩速写",
         subtitle_en="Arch Pen & Wash",
         underpaint_mode="watercolor_wash",
@@ -509,6 +515,7 @@ def build_signature_npr_presets() -> dict[str, PersonalizedNPRStyleSpec]:
     # 2. Eastern Baimiao & Orchid-Leaf Dry-Brush Ink
     presets["eastern_baimiao_ink"] = PersonalizedNPRStyleSpec(
         name="eastern_baimiao_ink",
+        g4_indication_sparsity=0.55,
         title_zh="东方白描·兰叶铁线描",
         subtitle_en="Eastern Baimiao Ink",
         underpaint_mode="watercolor_wash",
@@ -597,6 +604,7 @@ def build_signature_npr_presets() -> dict[str, PersonalizedNPRStyleSpec]:
     # 3. European Ligne Claire & 3-Band Cel Illustration
     presets["ligne_claire_cel"] = PersonalizedNPRStyleSpec(
         name="ligne_claire_cel",
+        g4_indication_sparsity=0.48,
         title_zh="欧式清线赛璐珞插画",
         subtitle_en="Ligne Claire & Cel",
         underpaint_mode="cel_3band",
@@ -678,6 +686,7 @@ def build_signature_npr_presets() -> dict[str, PersonalizedNPRStyleSpec]:
     # 4. Scientific Copperplate & 3D Stipple Engraving
     presets["scientific_stipple_engraving"] = PersonalizedNPRStyleSpec(
         name="scientific_stipple_engraving",
+        g4_indication_sparsity=0.25,
         title_zh="科学博物志铜版点彩",
         subtitle_en="Copperplate & 3D Stipple",
         underpaint_mode="paper_grain",
@@ -758,6 +767,7 @@ def build_signature_npr_presets() -> dict[str, PersonalizedNPRStyleSpec]:
     # 5. Technical ISO CAD Blueprint & X-Ray Canonical Analysis
     presets["technical_cad_xray"] = PersonalizedNPRStyleSpec(
         name="technical_cad_xray",
+        g4_indication_sparsity=0.35,
         title_zh="工业 CAD 蓝图透视解析",
         subtitle_en="ISO Blueprint & X-Ray",
         underpaint_mode="blueprint_dark",
@@ -847,6 +857,7 @@ SIGNATURE_NPR_PRESETS: dict[str, PersonalizedNPRStyleSpec] = build_signature_npr
 
 def get_npr_style_preset(name: str) -> PersonalizedNPRStyleSpec:
     """Return a deep copy of a named signature NPR preset."""
+    name = {"engraving_stipple": "scientific_stipple_engraving", "blueprint_xray": "technical_cad_xray"}.get(name, name)
     if name not in SIGNATURE_NPR_PRESETS:
         raise KeyError(f"Unknown NPR preset {name!r}; choose from {SIGNATURE_NPR_PRESET_ORDER}")
     return copy.deepcopy(SIGNATURE_NPR_PRESETS[name])

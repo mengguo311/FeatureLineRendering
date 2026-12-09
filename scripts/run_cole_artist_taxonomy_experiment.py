@@ -37,9 +37,6 @@ from vec_spline3d_universal.schema import (
     COLE_CATEGORIES,
     COLE_CATEGORY_COLORS,
     CurveNetwork3D,
-    GeometricCarrierSpec,
-    JunctionNode,
-    ParametricCurvePrimitive,
     resolve_safe_path,
 )
 from vec_spline3d_universal.stage1_epipolar_triangulate import GPUViewFieldEvaluator
@@ -62,104 +59,7 @@ PRESET_ORDER = (
 
 
 def load_saved_network(out_dir: Path) -> CurveNetwork3D:
-    from vec_spline3d_universal.schema import RibbonGeometry
-
-    doc = json.loads(resolve_safe_path(out_dir / "curve_network.json").read_text(encoding="utf-8"))
-    with np.load(resolve_safe_path(out_dir / "curve_controls.npz"), allow_pickle=False) as cz:
-        ctrl_all = np.array(cz["control_points"], dtype=np.float64)
-        nrm_all = np.array(cz["control_normals"], dtype=np.float64) if "control_normals" in cz.files else None
-        knots_all = np.array(cz["knots"], dtype=np.float64)
-        c_off = np.array(cz["ctrl_offsets"], dtype=np.int32)
-        k_off = np.array(cz["knot_offsets"], dtype=np.int32)
-
-    curves: dict[int, ParametricCurvePrimitive] = {}
-    for i, c in enumerate(doc["curves"]):
-        cid = int(c["curve_id"])
-        cp = ctrl_all[c_off[i, 0] : c_off[i, 1]].copy()
-        rib: RibbonGeometry | None = None
-        if "cole_category" in c or (nrm_all is not None and c_off[i, 1] <= len(nrm_all)):
-            cn = (
-                nrm_all[c_off[i, 0] : c_off[i, 1]].copy()
-                if (nrm_all is not None and c_off[i, 1] <= len(nrm_all))
-                else np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float64), (len(cp), 1))
-            )
-            cat_c = str(c.get("cole_category", "SHARP_CREASE"))
-            ec = (
-                "SILHOUETTE_CONTOUR"
-                if cat_c in ("EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR")
-                else ("DIHEDRAL_CREASE" if cat_c == "SHARP_CREASE" else "SURFACE_STRIPE")
-            )
-            fn_pos_raw = c.get("face_normal_pos")
-            fn_neg_raw = c.get("face_normal_neg")
-            fn_pos = (
-                (float(fn_pos_raw[0]), float(fn_pos_raw[1]), float(fn_pos_raw[2]))
-                if isinstance(fn_pos_raw, (list, tuple)) and len(fn_pos_raw) == 3
-                else None
-            )
-            fn_neg = (
-                (float(fn_neg_raw[0]), float(fn_neg_raw[1]), float(fn_neg_raw[2]))
-                if isinstance(fn_neg_raw, (list, tuple)) and len(fn_neg_raw) == 3
-                else None
-            )
-            rib = RibbonGeometry(
-                edge_class=ec,
-                control_normals=cn,
-                half_width_px=float(c.get("width_px", 0.40)),
-                view_mode=str(c.get("view_mode", "STATIC_FEATURE")),
-                cole_category=cat_c,
-                cole_grade=str(c.get("cole_grade", "G2_STRUCTURAL_CREASE")),
-                cole_salience=float(c.get("cole_salience", 0.74)),
-                planar_dihedral_deg=float(c.get("planar_dihedral_deg", 0.0)),
-                photometric_stationarity=float(c.get("photometric_stationarity", 1.0)),
-                face_normal_pos=fn_pos,
-                face_normal_neg=fn_neg,
-                is_support_contact=bool(c.get("is_support_contact", False)),
-            )
-        curves[cid] = ParametricCurvePrimitive(
-            curve_id=cid,
-            primitive_type=c["primitive_type"],
-            control_points=cp,
-            knots=knots_all[k_off[i, 0] : k_off[i, 1]].copy(),
-            degree=int(c["degree"]),
-            start_node_id=int(c.get("start_node_id", -1)),
-            end_node_id=int(c.get("end_node_id", -1)),
-            carrier_id=int(c.get("carrier_id", -1)),
-            pixel_scale=float(c["pixel_scale"]),
-            width_px=float(c["width_px"]),
-            opacity=float(c["opacity"]),
-            role=c.get("role", "PRIMARY"),
-            supporting_views=list(c.get("supporting_views", [])),
-            source_parent_ids=[int(x) for x in c.get("source_parent_ids", [])],
-            confidence=float(c.get("confidence", 1.0)),
-            ribbon=rib,
-        )
-
-    nodes: dict[int, JunctionNode] = {}
-    for nd in doc.get("nodes", []):
-        nid = int(nd["node_id"])
-        nodes[nid] = JunctionNode(
-            node_id=nid,
-            position=np.asarray(nd["position"], dtype=np.float64),
-            kind=nd.get("kind", "CORNER"),
-            incident=[(int(a), int(b)) for a, b in nd.get("incident", [])],
-        )
-
-    carriers: dict[int, GeometricCarrierSpec] = {}
-    for cr in doc.get("carriers", []):
-        kid = int(cr["carrier_id"])
-        carriers[kid] = GeometricCarrierSpec(
-            carrier_id=kid,
-            carrier_type=cr["carrier_type"],
-            origin=np.asarray(cr["origin"], dtype=np.float64),
-            axis_or_normal=np.asarray(cr["axis_or_normal"], dtype=np.float64),
-            radius=float(cr.get("radius", 0.0)),
-            is_closed_loop=bool(cr.get("is_closed_loop", False)),
-            member_curve_ids=[int(m) for m in cr.get("member_curve_ids", [])],
-        )
-
-    net = CurveNetwork3D(scene_name=doc["scene"], curves=curves, nodes=nodes, carriers=carriers)
-    net.metadata = dict(doc.get("metadata", {}))
-    return net
+    return CurveNetwork3D.load_package(out_dir)
 
 
 def save_cole_artist_progression_plate(

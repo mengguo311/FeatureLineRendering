@@ -19,7 +19,7 @@ from .schema import CurveNetwork3D
 from .stage1_epipolar_triangulate import GPUViewFieldEvaluator
 
 
-def _refit_sculptural(left, right, path, left_end, right_end, p):
+def _refit_sculptural(left, right, path, left_end, right_end, p, *, level=2, sigma_p=1.6):
     pts = np.vstack(path)
     s = _lengths(pts)
     # Transfer normals along the oriented stroke, including the new bridge.
@@ -32,10 +32,10 @@ def _refit_sculptural(left, right, path, left_end, right_end, p):
         if len(cn):
             distances.extend(np.linspace(start, start + _lengths(segment)[-1], len(cn)))
             normals.extend(cn[::-1] if reverse else cn)
-    pts = _bilateral_corner_preserving_fairing(pts, p_scale=p, sigma_p=1.6)
+    pts = _bilateral_corner_preserving_fairing(pts, p_scale=p, sigma_p=sigma_p)
     fitted = fit_parsimonious_macro_primitive(
         pts, left.curve_id, p, left.width_px, left.opacity, left.role, left.supporting_views,
-        left.ribbon, LEVEL_SPECS[2], pin_start=True, pin_end=True,
+        left.ribbon, LEVEL_SPECS[level], pin_start=True, pin_end=True,
     )
     left.primitive_type, left.degree = fitted.primitive_type, fitted.degree
     left.control_points, left.knots = fitted.control_points, fitted.knots
@@ -50,7 +50,7 @@ def _refit_sculptural(left, right, path, left_end, right_end, p):
         interpolated = _unit(np.column_stack([np.interp(positions, distances, v) for v in oriented.T]))
         valid = np.linalg.norm(interpolated, axis=1) > 0
         left.ribbon.control_normals[valid] = interpolated[valid]
-    left.ribbon.cole_category = "RIDGE_VALLEY_SUGGESTIVE"
+    left.ribbon.cole_category = "RIDGE_VALLEY_SUGGESTIVE" if level == 2 else "MATERIAL_ALBEDO_EDGE"
 
 
 @torch.no_grad()

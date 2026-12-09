@@ -143,7 +143,7 @@ def _refit(c, x, p, members):
 def _blend(a, b, la, lb):
     w = lb / max(la + lb, 1e-15)
     for name in ("planar_dihedral_deg", "dihedral_deg", "cole_salience", "photometric_stationarity",
-                 "albedo_contrast", "depth_jump_rel", "grazing_sigma"):
+                 "albedo_contrast", "chroma_contrast", "luma_contrast", "depth_jump_rel", "grazing_sigma"):
         setattr(a.ribbon, name, (1-w)*getattr(a.ribbon, name) + w*getattr(b.ribbon, name))
     for name in ("face_normal_pos", "face_normal_neg"):
         left, right = getattr(a.ribbon, name), getattr(b.ribbon, name)

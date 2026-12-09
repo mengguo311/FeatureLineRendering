@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import os
+from contextlib import contextmanager
+from tempfile import NamedTemporaryFile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -104,6 +106,23 @@ def resolve_safe_path(path: str | Path, allowed_roots: Iterable[Path] = DEFAULT_
         if resolved == root_res or resolved.is_relative_to(root_res):
             return resolved
     raise ValueError(f"Path '{resolved}' is outside allowed directory boundaries.")
+
+
+@contextmanager
+def _atomic_output(path: Path):
+    dest = resolve_safe_path(path)
+    tmp = NamedTemporaryFile(dir=dest.parent, delete=False)
+    try:
+        with tmp:
+            yield tmp
+        os.replace(tmp.name, dest)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def _atomic_save_npz(path: Path, **arrays: np.ndarray) -> None:
+    with _atomic_output(path) as tmp:
+        np.savez_compressed(tmp, **arrays)
 
 
 def clamped_uniform_knots(num_ctrl: int, degree: int) -> np.ndarray:
@@ -506,6 +525,9 @@ class RibbonGeometry:
     face_normal_pos: tuple[float, float, float] | None = None
     face_normal_neg: tuple[float, float, float] | None = None
     is_support_contact: bool = False
+    chroma_contrast: float = 0.0
+    luma_contrast: float = 0.0
+    detail_subrole: str = ""
 
 
 @dataclass
@@ -936,10 +958,117 @@ class CurveNetwork3D:
             idx_str = " ".join(str(v_offset + k) for k in range(len(pts)))
             lines_out.append(f"l {idx_str}")
             v_offset += len(pts)
-        tmp = out_path.with_name(f"{out_path.name}.tmp-{os.getpid()}")
-        tmp.write_text("\n".join(lines_out) + "\n", encoding="utf-8")
-        os.replace(tmp, out_path)
+        with _atomic_output(out_path) as tmp:
+            tmp.write(("\n".join(lines_out) + "\n").encode("utf-8"))
         return out_path
+
+    @classmethod
+    def load_package(cls, out_dir: str | Path) -> CurveNetwork3D:
+        out_dir = resolve_safe_path(out_dir)
+        doc = json.loads(resolve_safe_path(out_dir / "curve_network.json").read_text(encoding="utf-8"))
+        with np.load(resolve_safe_path(out_dir / "curve_controls.npz"), allow_pickle=False) as cz:
+            ctrl_all = np.array(cz["control_points"], dtype=np.float64)
+            nrm_all = np.array(cz["control_normals"], dtype=np.float64) if "control_normals" in cz.files else None
+            knots_all = np.array(cz["knots"], dtype=np.float64)
+            c_off = np.array(cz["ctrl_offsets"], dtype=np.int32)
+            k_off = np.array(cz["knot_offsets"], dtype=np.int32)
+
+        curves: dict[int, ParametricCurvePrimitive] = {}
+        for i, c in enumerate(doc["curves"]):
+            cid = int(c["curve_id"])
+            cp = ctrl_all[c_off[i, 0] : c_off[i, 1]].copy()
+            rib: RibbonGeometry | None = None
+            if "cole_category" in c or (nrm_all is not None and c_off[i, 1] <= len(nrm_all)):
+                cn = (
+                    nrm_all[c_off[i, 0] : c_off[i, 1]].copy()
+                    if (nrm_all is not None and c_off[i, 1] <= len(nrm_all))
+                    else np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float64), (len(cp), 1))
+                )
+                cat_c = str(c.get("cole_category", "SHARP_CREASE"))
+                ec = (
+                    "SILHOUETTE_CONTOUR"
+                    if cat_c in ("EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR")
+                    else ("DIHEDRAL_CREASE" if cat_c == "SHARP_CREASE" else "SURFACE_STRIPE")
+                )
+                fn_pos_raw = c.get("face_normal_pos")
+                fn_neg_raw = c.get("face_normal_neg")
+                fn_pos = (
+                    (float(fn_pos_raw[0]), float(fn_pos_raw[1]), float(fn_pos_raw[2]))
+                    if isinstance(fn_pos_raw, (list, tuple)) and len(fn_pos_raw) == 3
+                    else None
+                )
+                fn_neg = (
+                    (float(fn_neg_raw[0]), float(fn_neg_raw[1]), float(fn_neg_raw[2]))
+                    if isinstance(fn_neg_raw, (list, tuple)) and len(fn_neg_raw) == 3
+                    else None
+                )
+                rib = RibbonGeometry(
+                    edge_class=ec,
+                    control_normals=cn,
+                    half_width_px=float(c.get("width_px", 0.40)),
+                    view_mode=str(c.get("view_mode", "STATIC_FEATURE")),
+                    cole_category=cat_c,
+                    cole_grade=str(c.get("cole_grade", "G2_STRUCTURAL_CREASE")),
+                    cole_salience=float(c.get("cole_salience", 0.74)),
+                    planar_dihedral_deg=float(c.get("planar_dihedral_deg", 0.0)),
+                    photometric_stationarity=float(c.get("photometric_stationarity", 1.0)),
+                    chroma_contrast=float(c.get("chroma_contrast", 0.0)),
+                    luma_contrast=float(c.get("luma_contrast", 0.0)),
+                    albedo_contrast=float(c.get("albedo_contrast", 0.0)),
+                    detail_subrole=str(c.get("detail_subrole", "")),
+                    face_normal_pos=fn_pos,
+                    face_normal_neg=fn_neg,
+                    is_support_contact=bool(c.get("is_support_contact", False)),
+                )
+            curves[cid] = ParametricCurvePrimitive(
+                curve_id=cid,
+                primitive_type=c["primitive_type"],
+                control_points=cp,
+                knots=knots_all[k_off[i, 0] : k_off[i, 1]].copy(),
+                degree=int(c["degree"]),
+                start_node_id=int(c.get("start_node_id", -1)),
+                end_node_id=int(c.get("end_node_id", -1)),
+                carrier_id=int(c.get("carrier_id", -1)),
+                pixel_scale=float(c["pixel_scale"]),
+                width_px=float(c["width_px"]),
+                opacity=float(c["opacity"]),
+                role=c.get("role", "PRIMARY"),
+                supporting_views=list(c.get("supporting_views", [])),
+                source_parent_ids=[int(x) for x in c.get("source_parent_ids", [])],
+                confidence=float(c.get("confidence", 1.0)),
+                ribbon=rib,
+            )
+
+        nodes: dict[int, JunctionNode] = {}
+        for nd in doc.get("nodes", []):
+            nid = int(nd["node_id"])
+            nodes[nid] = JunctionNode(
+                node_id=nid,
+                position=np.asarray(nd["position"], dtype=np.float64),
+                kind=nd.get("kind", "CORNER"),
+                incident=[(int(a), int(b)) for a, b in nd.get("incident", [])],
+            )
+
+        carriers: dict[int, GeometricCarrierSpec] = {}
+        for cr in doc.get("carriers", []):
+            kid = int(cr["carrier_id"])
+            carriers[kid] = GeometricCarrierSpec(
+                carrier_id=kid,
+                carrier_type=cr["carrier_type"],
+                origin=np.asarray(cr["origin"], dtype=np.float64),
+                axis_or_normal=np.asarray(cr["axis_or_normal"], dtype=np.float64),
+                radius=float(cr.get("radius", 0.0)),
+                is_closed_loop=bool(cr.get("is_closed_loop", False)),
+                member_curve_ids=[int(m) for m in cr.get("member_curve_ids", [])],
+            )
+
+        net = cls(scene_name=doc["scene"], curves=curves, nodes=nodes, carriers=carriers)
+        net.coaxial_families = doc.get("coaxial_families", [])
+        net.planar_patches = doc.get("planar_patches", [])
+        if doc.get("stroke_calibration"):
+            net.stroke_calibration = StrokeCalibrationSpec(**doc["stroke_calibration"])
+        net.metadata = dict(doc.get("metadata", {}))
+        return net
 
     def save_package(self, out_dir: str | Path, *, include_derived: bool = True) -> dict[str, str]:
         out = resolve_safe_path(out_dir)
@@ -993,6 +1122,10 @@ class CurveNetwork3D:
                 "cole_salience": float(c.ribbon.cole_salience) if c.ribbon is not None else 0.74,
                 "planar_dihedral_deg": round(float(c.ribbon.planar_dihedral_deg), 2) if c.ribbon is not None else 0.0,
                 "photometric_stationarity": round(float(c.ribbon.photometric_stationarity), 4) if c.ribbon is not None else 1.0,
+                "chroma_contrast": float(c.ribbon.chroma_contrast) if c.ribbon is not None else 0.0,
+                "luma_contrast": float(c.ribbon.luma_contrast) if c.ribbon is not None else 0.0,
+                "albedo_contrast": float(c.ribbon.albedo_contrast) if c.ribbon is not None else 0.0,
+                "detail_subrole": c.ribbon.detail_subrole if c.ribbon is not None else "",
                 "is_support_contact": bool(c.ribbon.is_support_contact) if c.ribbon is not None else False,
             }
             if c.ribbon is not None and c.ribbon.face_normal_pos is not None:
@@ -1035,12 +1168,8 @@ class CurveNetwork3D:
             "nodes": nodes_doc,
             "curves": curves_doc,
         }
-        tmp_json = json_path.with_name(f"{json_path.name}.tmp-{os.getpid()}")
-        tmp_json.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp_json, json_path)
-
         npz_path = out / "curve_controls.npz"
-        np.savez_compressed(
+        _atomic_save_npz(
             npz_path,
             control_points=np.concatenate(all_ctrl, axis=0) if all_ctrl else np.zeros((0, 3)),
             control_normals=np.concatenate(all_ctrl_nrm, axis=0) if all_ctrl_nrm else np.zeros((0, 3)),
@@ -1048,6 +1177,8 @@ class CurveNetwork3D:
             ctrl_offsets=np.array(ctrl_offsets, dtype=np.int32),
             knot_offsets=np.array(knot_offsets, dtype=np.int32),
         )
+        with _atomic_output(json_path) as tmp:
+            tmp.write((json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
         if not include_derived:
             return {"json": str(json_path), "controls_npz": str(npz_path)}
 
@@ -1058,9 +1189,9 @@ class CurveNetwork3D:
         ink_path = out / "resampled_ink_gaussians.npz"
         col_path = out / "resampled_colored_gaussians.npz"
         sem_path = out / "resampled_semantic_gaussians.npz"
-        np.savez_compressed(ink_path, **ink_gs)
-        np.savez_compressed(col_path, **col_gs)
-        np.savez_compressed(sem_path, **sem_gs)
+        _atomic_save_npz(ink_path, **ink_gs)
+        _atomic_save_npz(col_path, **col_gs)
+        _atomic_save_npz(sem_path, **sem_gs)
 
         return {
             "json": str(json_path),
