@@ -19,6 +19,8 @@ import numpy as np
 import torch
 from PIL import Image
 from scipy.spatial import cKDTree
+from scipy.ndimage import distance_transform_edt
+from skimage.morphology import skeletonize
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -30,7 +32,7 @@ from scripts.run_personalized_npr_showcase import (
     _crop_and_resize_u8, _make_split_ref_vs_baseline,
 )
 from scripts.run_three_directions_experiment import _atomic_merge_summary_json
-from vec_spline3d_universal.image_space_line_layer import rasterize_image_space_strokes_mask
+from vec_spline3d_universal.image_space_line_layer import _get_c2l50_boundary, rasterize_image_space_strokes_mask
 from vec_spline3d_universal.npr_layered_renderer import PersonalizedNPRSceneSession, export_layered_npr_svg
 from vec_spline3d_universal.npr_style_spec import SIGNATURE_NPR_PRESET_ORDER, get_npr_style_preset
 from vec_spline3d_universal.render_eval import score_projected_edges
@@ -58,11 +60,31 @@ def _u8(image):
 def _predictions(res):
     backbone = res.backbone_cov_mask
     geom_flow = [s for s in res.strokes if s.layer != "IS_SPECULAR_ACCENT"]
-    return {
-        "backbone_g1_g2_only": backbone,
-        "hybrid_geom_flow": backbone | rasterize_image_space_strokes_mask(geom_flow, *backbone.shape),
-        "hybrid_all_layers": backbone | rasterize_image_space_strokes_mask(res.strokes, *backbone.shape),
-    }
+    hybrid = backbone | rasterize_image_space_strokes_mask(geom_flow, *backbone.shape)
+    if res.soft_detail_ink is not None:
+        hybrid |= res.soft_detail_ink >= res.stats.get("soft_detail_eval_thresh", .24)
+    spec = [s for s in res.strokes if s.layer == "IS_SPECULAR_ACCENT"]
+    return {"backbone_g1_g2_only": backbone, "hybrid_geom_flow": hybrid,
+            "hybrid_all_layers": hybrid | rasterize_image_space_strokes_mask(spec, *backbone.shape)}
+
+
+def _original_png_reference(directory, cam, cfg):
+    """Build an evaluation target independently, after freezing the predictions."""
+    stem = cam.view_name.removeprefix("test_")
+    path = resolve_safe_path(directory / (stem + ".png"))
+    with Image.open(path) as image:
+        rgba = np.asarray(image.convert("RGBA"), np.float32) / 255.
+    if rgba.shape[:2] != (cam.height, cam.width):
+        raise ValueError(f"Reference PNG dimensions differ from camera grid at {path}")
+    alpha = rgba[..., 3:]
+    rgb = np.rint(255. * (rgba[..., :3] * alpha + (1. - alpha))) / 255.
+    detector = _get_c2l50_boundary(cfg.c2l_code_dir)
+    if detector is None:
+        raise RuntimeError("Original PNG scoring requires the C2L50 detector")
+    fields = detector.analyze(rgb, dict(scales=[1.4, 2.8, 5.6]))
+    soft = np.maximum(fields["structural"], .5 * fields["detail"])
+    darkness = 1. - detector.ink(soft, gain=1., sigma=.5)[..., 0]
+    return skeletonize(darkness > .2) | (darkness > .22)
 
 
 def _save_plate(out_dir, art_dir, filename, images, titles, banner, crop=None):
@@ -104,20 +126,24 @@ def _primary_plates(sc, out_dir, art_dir, crop, cam, geom, sh_rgb, res, sess, re
     backbone = np.full_like(ref, 255)
     backbone[res.backbone_cov_mask] = (29, 48, 85)
     detail = np.full_like(ref, 255)
-    unified = backbone.copy()
+    if res.soft_detail_ink is not None:
+        alpha = res.soft_detail_ink[..., None]
+        detail = np.rint((1. - alpha) * detail + alpha * np.array([46, 86, 91])).astype(np.uint8)
+    unified = detail.copy()
+    unified[res.backbone_cov_mask] = backbone[res.backbone_cov_mask]
     for layer, color in COLORS.items():
         mask = rasterize_image_space_strokes_mask([s for s in res.strokes if s.layer == layer],
                                                   cam.height, cam.width)
         detail[mask] = unified[mask] = color
     stats = sess.backbone_prune_stats
     titles = [f"[1] Held-Out RGB ({cam.view_name})",
-              f"[2] 3D G1+G2 only ({len(sess.net.curves)} curves, -{stats['dropped_total_pct']:.1f}% vs Full 3D; Dropped 6/7/8)",
+              f"[2] 3D G1+G2 only ({stats['drawable_curves']} curves)",
               "[3] Depth-Coupled Image-Space Layer",
               f"[4] Unified Hybrid (snap={res.stats['snapped_endpoints_to_3d']} 3D-IS welds)",
               "[5] Hybrid Arch Pen & Wash", "[6] Hybrid Eastern Baimiao Ink"]
     figures["decomposition"] = _save_plate(
         out_dir, art_dir, f"hybrid_decomp_{sc}_full.png", [ref, backbone, detail, unified, *styles[:2]],
-        titles, f"{sc}   |   Navy: 3D G1+G2   |   Orange: IS_DEPTH_GEOM   |   Green: IS_FLOW_APPEARANCE"
+        titles, f"{sc}   |   Slate-teal: soft ink   |   Navy: 3D G1+G2   |   Orange: IS_DEPTH_GEOM   |   Green: IS_FLOW_APPEARANCE"
                 "   |   Purple: IS_SPECULAR_ACCENT")
     return figures, svg_info
 
@@ -220,7 +246,7 @@ def _turntable(sc, art_dir, sess, camera, train_views):
     return str(dest), summary
 
 
-def _run_scene(sc, device, art_dir, turntable, turntable_only=False):
+def _run_scene(sc, device, art_dir, turntable, turntable_only=False, reference_dir=None):
     bundle, _, crop = _load_scene_and_base_network(sc, device)
     if not bundle.eval_views:
         raise ValueError(f"{sc} has no held-out views")
@@ -232,7 +258,8 @@ def _run_scene(sc, device, art_dir, turntable, turntable_only=False):
         _atomic_merge_summary_json(art_dir / "turntable_stability.json", sc,
                                    {"turntable": path, "turntable_stability": stability})
         return
-    out_dir = resolve_safe_path(OUTPUTS / f"hybrid_3d_is_{sc}")
+    run_root = OUTPUTS if art_dir == ARTIFACT_DIR else art_dir
+    out_dir = resolve_safe_path(run_root / f"hybrid_3d_is_{sc}")
     out_dir.mkdir(parents=True, exist_ok=True)
     scores = defaultdict(list)
     extraction = defaultdict(list)
@@ -242,7 +269,20 @@ def _run_scene(sc, device, art_dir, turntable, turntable_only=False):
         cam = _render_camera(vw)
         geom, sh_rgb = sess.prepare_view_buffers(cam, bg_val=.97)
         res = sess.get_image_space_layer(cam, geom, sh_rgb)
-        for variant, mask in _predictions(res).items():
+        predictions = _predictions(res)
+        distant = distance_transform_edt(~res.fg_core_mask) > 4.
+        record.setdefault("foreground_audit", {})[cam.view_name] = {
+            "distant_pixels": int(distant.sum()),
+            "soft_ink_px_above_threshold": int(np.count_nonzero(
+                distant & (res.soft_detail_ink >= sess.image_space_config.soft_detail_eval_thresh)
+            )) if res.soft_detail_ink is not None else None,
+            "hybrid_edge_px": int((distant & predictions["hybrid_all_layers"]).sum())}
+        if reference_dir is not None:
+            target = _original_png_reference(reference_dir, cam, sess.image_space_config)
+            row = score_projected_edges(predictions["hybrid_all_layers"], target)
+            scores["original_png_hybrid_all_layers"].append(row)
+            record.setdefault("original_png_views", {})[cam.view_name] = row
+        for variant, mask in predictions.items():
             scores[variant].append(score_projected_edges(mask, vw.edge_mask, vw.edge_dt))
         for key, value in res.stats.items():
             extraction[key].append(value)
@@ -262,9 +302,10 @@ def _run_scene(sc, device, art_dir, turntable, turntable_only=False):
         archived = json.loads(baseline.read_text(encoding="utf-8"))["scenes"].get(sc, {})
         record["full_3d_baseline"] = archived.get("grade_ladder_held_eval", {}).get(COLE_GRADES[-1])
     if turntable:
+        print(f"Held-out {sc}: {record['held_eval']}", flush=True)
         record["figures"]["turntable"], record["turntable_stability"] = _turntable(
             sc, art_dir, sess, _render_camera(bundle.eval_views[0]), bundle.train_views)
-    _atomic_merge_summary_json(OUTPUTS / "HYBRID_3D_IMAGE_SPACE_SUMMARY.json", sc, record)
+    _atomic_merge_summary_json(run_root / "HYBRID_3D_IMAGE_SPACE_SUMMARY.json", sc, record)
 
 
 def main():
@@ -273,10 +314,13 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--artifact-dir", type=Path, default=ARTIFACT_DIR)
     parser.add_argument("--turntable-scenes", nargs="*", choices=SCENES, default=[])
+    parser.add_argument("--reference-png-dir", type=Path, help="Score a single scene against original test PNGs")
     parser.add_argument("--turntable-only", action="store_true", help="Skip held-out scores and reference plates")
     args = parser.parse_args()
     if args.turntable_only and set(args.scenes) - set(args.turntable_scenes):
         parser.error("--turntable-only requires all selected scenes in --turntable-scenes")
+    if args.reference_png_dir and len(args.scenes) != 1:
+        parser.error("--reference-png-dir requires a single scene")
     device = torch.device(args.device)
     if device.type == "cuda":
         torch.cuda.set_device(device)
@@ -284,7 +328,7 @@ def main():
     art_dir.mkdir(parents=True, exist_ok=True)
     for sc in args.scenes:
         print(f"Running {sc} on {device}", flush=True)
-        _run_scene(sc, device, art_dir, sc in args.turntable_scenes, args.turntable_only)
+        _run_scene(sc, device, art_dir, sc in args.turntable_scenes, args.turntable_only, args.reference_png_dir)
         print(f"Saved {sc} results", flush=True)
 
 

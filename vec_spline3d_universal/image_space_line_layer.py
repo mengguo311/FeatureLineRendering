@@ -1,12 +1,15 @@
 """View-dependent lines from frozen rendered geometry and SH radiance."""
 from __future__ import annotations
 
+import importlib.util
 import hashlib
 import math
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import lru_cache, wraps
 from inspect import getattr_static
 from types import SimpleNamespace
 from typing import Any
@@ -22,7 +25,7 @@ from .horizon_decoupling import SurfaceCoupledHorizonRenderer
 from .multimodal_data import MultiModalView, trace_2d_skeleton_chains
 from .progressive_level_consolidator import _bilateral_corner_preserving_fairing
 from .radegs_backend import RaDeGeometryBuffer
-from .schema import COLE_GRADES, CurveNetwork3D
+from .schema import COLE_GRADES, CurveNetwork3D, resolve_safe_path
 
 
 G1_G2_BACKBONE_GRADES: frozenset[str] = frozenset(COLE_GRADES[:2])
@@ -90,6 +93,10 @@ class ImageSpaceLineConfig:
     fold_photo_corrob_min: float = .082
     fold_uncorrob_min_deg: float = 34.0
     enable_clutter_indication: bool = True
+    enable_macro_backbone_mode: bool = True
+    enable_soft_c2l50_detail: bool = True
+    c2l_code_dir: str = "/home/u00134/3dgs_line/gaer_rade_depth_lift_v01/reproduction/radegs_c2l50_multiview05_v01"
+    soft_detail_eval_thresh: float = 0.24
 
 
 @dataclass
@@ -105,6 +112,7 @@ class TemporalImageSpaceState:
     prev_tracked: list[tuple[ImageSpaceStroke2D, int, int]] = field(default_factory=list)
     prev_dyn_horizons: list[tuple[Any, np.ndarray, int, int]] = field(default_factory=list)
     prev_3d_initialized: bool = False
+    prev_soft_ink: np.ndarray | None = None
 
 
 @dataclass
@@ -129,6 +137,70 @@ class ImageSpaceLineLayerResult:
     backbone_cov_mask: np.ndarray
     backbone_depth_buf: np.ndarray
     stats: dict[str, Any]
+    soft_detail_ink: np.ndarray | None = None
+    soft_detail_depth: np.ndarray | None = None
+    soft_detail_dark_rgb: np.ndarray | None = None
+
+
+def _parallel_profile_fitter(fit_profiles):
+    """Batch independent C2L50 ridge fits while retaining full-frame sampling coordinates."""
+    @wraps(fit_profiles)
+    def fit(rgb, field, ridge, cfg):
+        if ridge.size < 262144 or np.count_nonzero(ridge) < 8192:
+            return fit_profiles(rgb, field, ridge, cfg)
+
+        # Only partition the ownership of ridge centers. Every fit still samples the
+        # original RGB and tensor field, including neighbors across partition edges.
+        def fit_rows(bounds):
+            start, stop = bounds
+            owned = np.zeros_like(ridge)
+            owned[start:stop] = ridge[start:stop]
+            return fit_profiles(rgb, field, owned, cfg)
+
+        edges = np.linspace(0, len(ridge), 5, dtype=int)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pieces = list(pool.map(fit_rows, zip(edges[:-1], edges[1:])))
+        # offsets is the common 1-D sampling stencil. All other profile arrays
+        # have one row per ridge, in the detector's original row-major order.
+        return {key: value if key == "offsets" else np.concatenate([part[key] for part in pieces])
+                for key, value in pieces[0].items()}
+    return fit
+
+
+@lru_cache(maxsize=8)
+def _get_c2l50_boundary(c2l_code_dir: str):
+    """Load the configured detector without changing the process module search path."""
+    try:
+        source = resolve_safe_path(resolve_safe_path(c2l_code_dir) / "boundary.py")
+        if not source.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("_surface_c2l50_boundary", source)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        # This private module instance leaves other users of boundary untouched.
+        if callable(getattr(module, "fit_profiles", None)) and "profile_radius" in getattr(module, "DEFAULT", {}):
+            module.fit_profiles = _parallel_profile_fitter(module.fit_profiles)
+        if callable(getattr(module, "analyze", None)) and callable(getattr(module, "ink", None)):
+            return module
+    except (ImportError, OSError, ValueError, SyntaxError):
+        pass
+    return None
+
+
+# The detector and vector tracers operate on independent, read-only buffers.
+_DETAIL_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="c2l50")
+
+
+def _surface_ink(boundary, rgb, u, v):
+    fields = boundary.analyze(rgb, dict(scales=[1.4, 2.8, 5.6]))
+    coherence = np.clip(fields.get("coherence", 1.), 0., 1.)
+    gate = .35 + .65 * np.clip((coherence - .18) / .42, 0., 1.)
+    response = np.maximum(fields["structural"], .48 * fields["detail"] * gate)
+    ink = np.clip(1. - boundary.ink(response, gain=1., sigma=.45)[..., 0], 0., 1.).astype(np.float32)
+    dx, dy = np.moveaxis(1.6 * fields["normal"], -1, 0)
+    plus, minus = _sample(rgb, u + dx, v + dy), _sample(rgb, u - dx, v - dy)
+    luma = np.array([.2126, .7152, .0722], np.float32)
+    return ink, np.where(((plus - minus) @ luma < 0)[..., None], plus, minus)
 
 
 def _backbone_samples(polylines, shape, for_welding=False):
@@ -447,6 +519,21 @@ def _isolated_micro_confetti(net, p):
 
 def drawable_backbone(net, hr, cfg):
     """Select drawable G1/G2 geometry while preserving the session's pruned network."""
+    n = len(net.curves)
+    if cfg.enable_macro_backbone_mode and hr is not None and n >= 2000:
+        floor = float(np.clip(6. + 10. * (n - 2000) / 4000., 6., 15.)) * hr.p_med
+        kept = {}
+        for k, curve in net.curves.items():
+            grade = _grade(curve)
+            if grade == COLE_GRADES[0] or curve.role.startswith("CANONICAL_") or curve.role == "CLOSED_CIRCLE_ARC":
+                kept[k] = curve
+            elif grade == COLE_GRADES[1]:
+                length = curve.arc_length()
+                straight = (curve.primitive_type == "LINE_3D" and length >= 9.5 * hr.p_med
+                            and curve.ribbon is not None and curve.ribbon.planar_dihedral_deg >= 46.)
+                if length >= floor or straight:
+                    kept[k] = curve
+        return replace(net, curves=kept)
     confetti = (_isolated_micro_confetti(net, hr.p_med)
                 if cfg.enable_clutter_indication and hr is not None and len(net.curves) >= 1500 else set())
     kept = {}
@@ -465,11 +552,42 @@ def drawable_backbone(net, hr, cfg):
     return replace(net, curves=kept)
 
 
-def project_3d_backbone_polylines(net, hr, view, geom_buf, device, config=None, *, horizon_prims=None, stabilize_horizons=None):
+def remote_crease_centers(net, hr, cfg):
+    """Find micro-creases far outside both the 3D support tree and expanded hull."""
+    if hr.core_net_tree is None or getattr(hr, "core_hull_eq", None) is None:
+        return {}
+    candidates = {k: c.evaluate(num_samples=3)[1][1] for k, c in net.curves.items()
+                  if _grade(c) == COLE_GRADES[1] and not c.role.startswith("CANONICAL_")
+                  and c.role != "CLOSED_CIRCLE_ARC" and c.arc_length() < 9.5 * hr.p_med}
+    if not candidates:
+        return {}
+    # A generous margin preserves even isolated creases near the object.
+    margin = 4. * cfg.fg_core_max_dist_p
+    near = hr.is_in_foreground_core(np.array(list(candidates.values())), max_dist_p=margin, hull_margin_p=margin)
+    return {k: point for (k, point), supported in zip(candidates.items(), near) if not supported}
+
+
+def background_creases_in_view(centers, hr, view, geom, cfg):
+    """Hide a remote crease only where its projection also falls on remote visible matter."""
+    if not centers:
+        return set()
+    uv, _, inside = _project(np.array(list(centers.values())), view)
+    ids = np.array(list(centers))[inside]
+    x, y = np.rint(uv[inside]).astype(int).T
+    z = geom.depth[y, x]
+    valid = np.isfinite(z) & (z > .15) & (geom.alpha[y, x] > .7)
+    if not valid.any():
+        return set()
+    surface = _lift(view, x[valid], y[valid], z[valid])
+    near = hr.is_in_foreground_core(surface, max_dist_p=cfg.fg_core_max_dist_p, hull_margin_p=42.)
+    return set(ids[valid][~near])
+
+
+def project_3d_backbone_polylines(net, hr, view, geom_buf, device, config=None, *, horizon_prims=None, stabilize_horizons=None, selected_backbone=None):
     """Project ordered samples on CPU, breaking paths at each culled sample."""
     view = _camera(view, geom_buf.depth.shape)
     cfg = config or ImageSpaceLineConfig()
-    backbone = drawable_backbone(net, hr, cfg)
+    backbone = drawable_backbone(net, hr, cfg) if selected_backbone is None else selected_backbone
     bank = backbone.to_line_gaussians(color_mode="ink")
     bank["sample_index"] = np.arange(len(bank["means"]))
     visible = hr.filter_static_bank_for_view(bank, view, geom_buf)
@@ -695,7 +813,8 @@ def _track_strokes(state, strokes, view, lifted, eligible, p, cliff, fold, energ
     state.prev_tracked = tracked
 
 
-def _remember_frame(state, view, depth, cliff, fold, energy, strokes):
+def _remember_frame(state, view, depth, cliff, fold, energy, strokes, raw_soft_ink=None):
+    state.prev_soft_ink = raw_soft_ink
     state.prev_view = deepcopy(view)
     state.prev_depth = depth
     state.prev_raw_cliff, state.prev_raw_fold, state.prev_raw_energy = cliff, fold, energy
@@ -758,7 +877,8 @@ def extract_depth_coupled_image_space_lines(
     coverage, backbone_z = _raster_depth(backbone_polylines, shape)
     paths: list[_StrokePath] = []
     stats = {layer.lower() + "_count": 0 for layer in _CATEGORIES}
-    stats.update(stroke_count=0, snapped_endpoints_to_3d=0)
+    stats.update(stroke_count=0, snapped_endpoints_to_3d=0, soft_detail_active=0,
+                 soft_detail_eval_thresh=cfg.soft_detail_eval_thresh, soft_detail_px=0)
     result = ImageSpaceLineLayerResult([], core, coverage, backbone_z, stats)
     raw_cliff = raw_fold = raw_energy = np.zeros_like(depth) if temporal_state is not None else None
     if not core.any():
@@ -767,6 +887,13 @@ def extract_depth_coupled_image_space_lines(
             temporal_state.prev_tracked.clear()
         stats["extract_ms"] = 1000 * (time.perf_counter() - start)
         return result
+    rgb = None if sh_rgb_buf is None else np.clip(sh_rgb_buf, 0., 1.).astype(np.float32, copy=False)
+    v, u = np.indices(shape, dtype=np.float32)
+    detail_job = None
+    if cfg.enable_soft_c2l50_detail and rgb is not None and min(shape) >= 64:
+        boundary = _get_c2l50_boundary(cfg.c2l_code_dir)
+        if boundary is not None:
+            detail_job = _DETAIL_WORKER.submit(_surface_ink, boundary, rgb, u, v)
     eligible = core.copy()
     geom_eligible = eligible
     if coverage.any():
@@ -778,8 +905,6 @@ def extract_depth_coupled_image_space_lines(
                  & (lifted > near_z + .045 * np.maximum(near_z, .25)))
         geom_eligible = eligible & ~skirt
 
-    rgb = None if sh_rgb_buf is None else np.clip(sh_rgb_buf, 0., 1.).astype(np.float32, copy=False)
-    v, u = np.indices(shape, dtype=np.float32)
     z_ref = float(np.median(depth[core]))
     p = hr.p_med if hr is not None else z_ref / np.sqrt(view.fx * view.fy)
     prior = None
@@ -937,10 +1062,23 @@ def extract_depth_coupled_image_space_lines(
     if cfg.enable_bidirectional_snap and backbone_polylines and strokes:
         stats["snapped_endpoints_to_3d"] = fuse_image_space_endpoints_to_3d_backbone(
             strokes, backbone_polylines, view, geom, cfg)
+    raw_soft_ink = None
+    if detail_job is not None:
+        raw_soft_ink, result.soft_detail_dark_rgb = detail_job.result()
+        if warp is not None and temporal_state.prev_soft_ink is not None:
+            raw_soft_ink = blend(raw_soft_ink, temporal_state.prev_soft_ink).astype(np.float32)
+        core_soft = cv2.GaussianBlur((core & (geom.alpha > .48)).astype(np.float32), (0, 0), .7)
+        soft_ink = raw_soft_ink * core_soft
+        if coverage.any():
+            t = np.clip((distance - .9) / 1.7, 0., 1.).astype(np.float32)
+            soft_ink *= np.where(same_depth | skirt, t * t * (3. - 2. * t), 1.)
+        result.soft_detail_ink = soft_ink
+        result.soft_detail_depth = lifted.astype(np.float32, copy=False)
+        stats.update(soft_detail_active=1, soft_detail_px=int((soft_ink >= cfg.soft_detail_eval_thresh).sum()))
     if temporal_state is not None:
         _track_strokes(temporal_state, strokes, view, lifted, backbone_eligible, p,
                        raw_cliff, raw_fold, raw_energy, cfg, geom_eligible)
-        _remember_frame(temporal_state, view, np.where(valid, lifted, 0.), raw_cliff, raw_fold, raw_energy, strokes)
+        _remember_frame(temporal_state, view, np.where(valid, lifted, 0.), raw_cliff, raw_fold, raw_energy, strokes, raw_soft_ink)
     for st in strokes:
         stats[st.layer.lower() + "_count"] += 1
     stats["stroke_count"] = len(strokes)

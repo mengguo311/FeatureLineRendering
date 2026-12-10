@@ -49,6 +49,170 @@ def write_surface(path):
 
 
 class HybridPipelineTests(unittest.TestCase):
+    def test_macro_g2_floor_preserves_protected_roles_and_strong_straight_bars(self):
+        micro = line(0, COLE_GRADES[1])
+        curves = {k: replace(micro, curve_id=k) for k in range(6000)}
+        for k, grade, role, length, angle in (
+                (0, 0, "PRIMARY", 1., 0.), (1, 1, "CANONICAL_RECTANGLE_EDGE", 1., 0.),
+                (2, 1, "CLOSED_CIRCLE_ARC", 1., 0.), (3, 1, "STRUCTURAL", 7.25, 0.),
+                (4, 1, "STRUCTURAL", 9.5, 46.), (5, 1, "STRUCTURAL", 9.5, 45.),
+                (6, 1, "STRUCTURAL", 15., 0.)):
+            c = line(k, COLE_GRADES[grade], role)
+            c.control_points[1, 0] = length
+            c.ribbon.planar_dihedral_deg = angle
+            curves[k] = c
+        for n, expected in ((500, set(range(500))), (2500, set(range(7))),
+                            (6000, {0, 1, 2, 4, 6})):
+            net = CurveNetwork3D("fixture", {k: curves[k] for k in range(n)})
+            hr = Mock(net=net, p_med=1., core_net_tree=None)
+            kept = image_lines.drawable_backbone(net, hr, ImageSpaceLineConfig())
+            self.assertEqual(set(kept.curves), expected)
+
+    def test_parallel_profile_rows_preserve_coordinates_neighbors_and_stencil(self):
+        rng = np.random.default_rng(2026)
+        rgb = rng.random((512, 512), dtype=np.float32)
+        ridge = rgb > .5
+        ridge[128:256] = False  # One worker has no profiles.
+        def fit(image, field, centers, cfg):
+            y, x = np.nonzero(centers)
+            return dict(xy=np.stack((x, y), axis=-1), offsets=np.array([-1, 1]),
+                        samples=image[np.clip(y[:, None] + [-1, 1], 0, 511), x[:, None]])
+        expected = fit(rgb, None, ridge, None)
+        actual = image_lines._parallel_profile_fitter(fit)(rgb, None, ridge, None)
+        for key in expected:
+            np.testing.assert_array_equal(actual[key], expected[key])
+
+    def test_remote_crease_visibility_uses_visible_surface_and_protects_primary_contours(self):
+        view, geom, _ = scene()
+        view.w2c = view.c2w = np.eye(4)
+        view.cam_center = np.zeros(3)
+        net = CurveNetwork3D("table", {0: line(0, COLE_GRADES[0]), 1: line(1, COLE_GRADES[1]),
+                                       2: line(2, COLE_GRADES[1], "CANONICAL_RECTANGLE_EDGE")})
+        hr = Mock(p_med=.1)
+        hr.is_in_foreground_core.side_effect = lambda pts, **kw: pts[:, 2] < 1.5
+        cfg = ImageSpaceLineConfig()
+        centers = image_lines.remote_crease_centers(net, hr, cfg)
+        self.assertEqual(set(centers), {1})
+        geom.depth.fill(2.)
+        self.assertEqual(image_lines.background_creases_in_view(centers, hr, view, geom, cfg), {1})
+        geom.depth.fill(1.)
+        self.assertFalse(image_lines.background_creases_in_view(centers, hr, view, geom, cfg))
+
+    def test_soft_detail_depth_exclusion_core_and_temporal_reprojection(self):
+        view, geom, rgb = scene()
+        geom.depth.fill(2.)
+        geom.depth_jump.fill(0.)
+        geom.alpha[:, :12] = 0.
+        detector = Mock()
+        def analyze(surface, config):
+            np.testing.assert_equal(surface, rgb)
+            self.assertEqual(config["scales"], [1.4, 2.8, 5.6])
+            normal = np.zeros_like(surface[..., :2])
+            normal[..., 0] = 1.
+            return dict(structural=surface[..., 0], detail=np.zeros_like(geom.depth), normal=normal)
+        detector.analyze.side_effect = analyze
+        detector.ink.side_effect = lambda response, **kw: (1. - response)[..., None]
+        cfg = ImageSpaceLineConfig(enable_depth_geom=False, enable_flow_appearance=False,
+                                   enable_specular_accent=False)
+        state = TemporalImageSpaceState()
+        rgb.fill(.8)
+        rgb[:, 60:64] = .4
+        lines = [(np.array([[40., 8.], [40., 52.]]), np.full(2, 2.))]
+        with patch.object(image_lines, "_get_c2l50_boundary", return_value=detector):
+            first = extract_depth_coupled_image_space_lines(view, geom, rgb, lines, config=cfg, temporal_state=state)
+            self.assertEqual(first.soft_detail_ink[32, 40], 0.)
+            self.assertTrue(0. < first.soft_detail_ink[32, 42] < .8)
+            self.assertEqual(first.soft_detail_ink[32, 3], 0.)
+            np.testing.assert_allclose(state.prev_soft_ink, rgb[..., 0])
+            np.testing.assert_allclose(first.soft_detail_dark_rgb[32, 59], .4)
+            # Move the camera four pixels along its local x axis at depth 2.
+            pose = view.c2w.copy()
+            pose[:3, 3] += pose[:3, 0] * (4. * 2. / view.fx)
+            moved = replace(view, c2w=pose, w2c=np.linalg.inv(pose), cam_center=pose[:3, 3])
+            rgb.fill(0.)
+            geom.depth[:, 80:] = 4.
+            second = extract_depth_coupled_image_space_lines(moved, geom, rgb, [], config=cfg, temporal_state=state)
+            self.assertAlmostEqual(second.soft_detail_ink[32, 40], .8 * cfg.temporal_blend, places=5)
+            self.assertAlmostEqual(second.soft_detail_ink[32, 57], .4 * cfg.temporal_blend, places=5)
+            self.assertEqual(second.soft_detail_ink[32, 90], 0.)
+            np.testing.assert_equal(second.soft_detail_depth, np.where(geom.alpha > .7, geom.depth, 0.))
+            rgb.fill(.8)
+            front = extract_depth_coupled_image_space_lines(view, geom, rgb,
+                      [(lines[0][0], np.full(2, 3.))], config=cfg)
+            self.assertAlmostEqual(front.soft_detail_ink[32, 40], .8, places=5)
+
+    def test_soft_detail_halo_removes_only_deeper_ink(self):
+        view, geom, _ = scene()
+        net = CurveNetwork3D("fixture")
+        depth = np.full_like(geom.depth, 2.)
+        depth[:32] = 4.
+        layer = image_lines.ImageSpaceLineLayerResult([], None, None, None, {},
+                    np.ones_like(depth), depth, np.zeros_like(geom.normal_world))
+        style = get_npr_style_preset("arch_pen_wash")
+        plan = evaluate_view_stroke_plan(net, [], precompute_network_surface_cues(net, []),
+                                         view, None, geom, style, image_space_result=layer)
+        contour = renderer.VisibleStrokeRibbon(1, "OCCLUDING_CONTOUR", "PRIMARY", "C2",
+                      np.array([[50., 8.], [50., 54.]]), np.ones(2), np.zeros((2, 3)),
+                      np.ones(2), np.full(2, 2.), halo_width_px=5.)
+        plan.ribbons_by_category["OCCLUDING_CONTOUR"].append(contour)
+        pixels = renderer.render_personalized_npr_from_plan(np.ones_like(geom.normal_world), plan, .01,
+                                                            supersample=3)
+        self.assertGreater(pixels[20, 47].mean(), .72)
+        self.assertLess(pixels[40, 47].mean(), .3)
+
+    def test_detector_fallback_preserves_vector_predictions(self):
+        from scripts.run_hybrid_3d_image_space_experiment import _predictions
+
+        view, geom, rgb = scene()
+        state = TemporalImageSpaceState(prev_soft_ink=np.ones_like(geom.depth))
+        cfg = ImageSpaceLineConfig(c2l_code_dir=str(Path(__file__).parent / "missing_detector"))
+        res = extract_depth_coupled_image_space_lines(view, geom, rgb, [], config=cfg, temporal_state=state)
+        self.assertIsNone(state.prev_soft_ink)
+        self.assertIsNone(res.soft_detail_ink)
+        pred = _predictions(res)
+        np.testing.assert_equal(pred["hybrid_all_layers"], res.backbone_cov_mask |
+                                image_lines.rasterize_image_space_strokes_mask(res.strokes, *geom.depth.shape))
+
+    def test_soft_raster_uses_only_glints_and_salient_geometry_vectors(self):
+        view, geom, _ = scene()
+        net = CurveNetwork3D("test")
+        strokes = [replace(stroke(view, layer), stroke_id=k, salience=salience)
+                   for k, (layer, salience) in enumerate((("IS_DEPTH_GEOM", .70), ("IS_DEPTH_GEOM", .69),
+                                                           ("IS_FLOW_APPEARANCE", .90), ("IS_SPECULAR_ACCENT", .80)))]
+        layer = image_lines.ImageSpaceLineLayerResult(strokes, None, None, None, {}, np.ones_like(geom.depth))
+        style = get_npr_style_preset("arch_pen_wash")
+        plan = evaluate_view_stroke_plan(net, [], precompute_network_surface_cues(net, []), view, None, geom,
+                                         style, image_space_result=layer)
+        ribs = [r for group in plan.ribbons_by_category.values() for r in group] + plan.glint_ribbons
+        self.assertEqual({r.chain_id for r in ribs}, set(range(4)))
+        self.assertEqual({r.chain_id for r in ribs if r.rasterize}, {0, 3})
+        self.assertEqual(plan.soft_detail_opacity, .86)
+
+    def test_dense_crease_technical_pen_width(self):
+        view, geom, _ = scene()
+        view.w2c = view.c2w = np.eye(4)
+        view.cam_center = np.zeros(3)
+        geom.depth.fill(2.)
+        net = CurveNetwork3D("fixture", {0: line(0, COLE_GRADES[1])})
+        chains = assemble_stroke_chains(net)
+        cues = precompute_network_surface_cues(net, chains)
+        hr = SurfaceCoupledHorizonRenderer.__new__(SurfaceCoupledHorizonRenderer)
+        hr.bind_network(net)
+        style = get_npr_style_preset("ligne_claire_cel")
+        # Below-salience neighbors count toward scene density while the test measures one visible crease.
+        neighbor = replace(chains[0], cole_salience=-1.)
+        widths = []
+        for n in (1, 1200):
+            neighbors = [replace(neighbor, chain_id=k) for k in range(1, n)]
+            bank = replace(cues, chain_cavity_ao=cues.chain_cavity_ao * n,
+                           chain_brighter_lum=cues.chain_brighter_lum * n,
+                           chain_darker_albedo=cues.chain_darker_albedo * n)
+            plan = evaluate_view_stroke_plan(net, chains + neighbors, bank, view, hr, geom, style,
+                                             cached_dyn_prims=[])
+            ribbon, = plan.ribbons_by_category["SHARP_CREASE"]
+            widths.append(ribbon.width_px.max())
+        self.assertLess(widths[1], .8 * widths[0])
+
     def test_fold_corroboration_and_curly_micro_arc_rejection(self):
         view, geom, rgb = scene()
         geom.depth.fill(2.)

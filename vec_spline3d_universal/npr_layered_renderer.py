@@ -13,6 +13,7 @@ import math
 import os
 import xml.etree.ElementTree as ET
 from copy import copy, deepcopy
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -28,7 +29,7 @@ from .g1_boundary_optimizer import compute_view_dependent_g1_weights
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
 from .image_space_line_layer import (
     ImageSpaceLineConfig, ImageSpaceLineLayerResult, TemporalImageSpaceState, drawable_backbone, extract_depth_coupled_image_space_lines,
-    _project, _runs, project_3d_backbone_polylines, prune_network_to_g1_g2_backbone,
+    background_creases_in_view, remote_crease_centers, _project, _runs, project_3d_backbone_polylines, prune_network_to_g1_g2_backbone,
 )
 from .multimodal_data import MultiModalView
 from .npr_stroke_physics import (
@@ -434,6 +435,20 @@ def render_personalized_npr_from_plan(
 
     halo_ids = {id(rib) for rib in stroke_plan.halo_ribbons}
     _rasterize_stipples_onto_canvas(comp_ss, stroke_z_ss, stroke_plan.stipple_dots, ss)
+    if stroke_plan.soft_detail_ink is not None and stroke_plan.soft_detail_opacity > .01:
+        size = (w * ss, h * ss)
+        ink = cv2.resize(stroke_plan.soft_detail_ink, size, interpolation=cv2.INTER_CUBIC)
+        weight = np.clip(np.clip(ink, 0., 1.) * stroke_plan.soft_detail_opacity, 0., .96)
+        color = np.asarray(stroke_plan.soft_detail_style_rgb, dtype=np.float32)
+        if color.mean() <= .5 and stroke_plan.soft_detail_dark_rgb is not None:
+            tint = cv2.resize(stroke_plan.soft_detail_dark_rgb, size, interpolation=cv2.INTER_LINEAR)
+            if stroke_plan.soft_detail_paper_tint:
+                color = .65 * color + .35 * (.45 * tint)
+            color = .68 * color + .32 * np.clip(.42 * tint, .03, .45)
+        comp_ss += weight[..., None] * (color - comp_ss)
+        if stroke_plan.soft_detail_depth is not None:
+            z = cv2.resize(stroke_plan.soft_detail_depth, size, interpolation=cv2.INTER_NEAREST)
+            np.minimum(stroke_z_ss, z, out=stroke_z_ss, where=(weight > .22) & (z > 0.))
     contours = ("OCCLUDING_CONTOUR", "EXTERIOR_SILHOUETTE")
     layers = ("SHADING_DETAIL_LINE", "MATERIAL_ALBEDO_EDGE", "RIDGE_VALLEY_SUGGESTIVE", "SHARP_CREASE")
     if stroke_plan.image_space_ribbon_count:
@@ -450,6 +465,8 @@ def render_personalized_npr_from_plan(
         ribbons.extend(sorted(foreground, key=lambda r: -round(float(np.median(r.depth)), 3)))
         ribbons.extend(stroke_plan.glint_ribbons)
     for rib in ribbons:
+        if not rib.rasterize:
+            continue
         halo = id(rib) in halo_ids or (rib.cole_category in contours and rib.halo_width_px > 0.)
         _rasterize_ribbon_onto_canvas(comp_ss, under_ss, stroke_z_ss, rib, ss, p_med, apply_halo_knockout=halo)
 
@@ -699,6 +716,11 @@ class PersonalizedNPRSceneSession:
         if hybrid_image_space:
             # Stroke assembly must use the same splinter guard as the weld target bank.
             net = drawable_backbone(net, self.hr, self.image_space_config)
+            self._drawable_backbone = net
+            self._remote_creases = (remote_crease_centers(net, self.hr, self.image_space_config)
+                                    if self.image_space_config.enable_macro_backbone_mode else {})
+            self._hidden_creases = set()
+            self.backbone_prune_stats["drawable_curves"] = len(net.curves)
         self.chains: list[StrokeChain3D] = assemble_stroke_chains(net)
         self.cues: NetworkSurfaceCues = precompute_network_surface_cues(
             net=net,
@@ -808,9 +830,19 @@ class PersonalizedNPRSceneSession:
             stabilize = None
             if self._temporal_state is not None:
                 stabilize = partial(_stabilize_dynamic_horizons, self._temporal_state, geom_buf=geom_buf, hr=self.hr)
+            selected = self._drawable_backbone
+            self._hidden_creases = background_creases_in_view(
+                self._remote_creases, self.hr, view, geom_buf, self.image_space_config)
+            if self._hidden_creases:
+                # Joined foreground chains stay intact in both the raster and welding banks.
+                self._hidden_creases = {cid for chain in self.chains
+                                        if self._hidden_creases.issuperset(chain.curve_ids)
+                                        for cid in chain.curve_ids}
+                selected = replace(selected, curves={k: c for k, c in selected.curves.items()
+                                                     if k not in self._hidden_creases})
             lines = project_3d_backbone_polylines(
                 self.net, self.hr, view, geom_buf, self.device, self.image_space_config,
-                horizon_prims=horizons, stabilize_horizons=stabilize)
+                horizon_prims=horizons, stabilize_horizons=stabilize, selected_backbone=selected)
         else:
             lines, horizons = self._is_backbone_lines, self._is_horizons
         result = extract_depth_coupled_image_space_lines(
@@ -894,7 +926,8 @@ class PersonalizedNPRSceneSession:
             style_spec=style_spec,
             device=self.device,
             cached_dyn_prims=dyn_prims,
-            image_space_strokes=is_result.strokes if is_result is not None else None,
+            image_space_result=is_result,
+            hidden_curve_ids=self._hidden_creases if is_result is not None else None,
             temporal_state=self._temporal_state,
             view_g1_weights=self._view_weights(view, geom_buf),
         )

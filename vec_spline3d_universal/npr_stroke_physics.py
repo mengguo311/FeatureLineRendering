@@ -21,7 +21,7 @@ from scipy.spatial.transform import Rotation
 from scipy.special import expit
 
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
-from .image_space_line_layer import ImageSpaceStroke2D
+from .image_space_line_layer import ImageSpaceStroke2D, ImageSpaceLineLayerResult
 from .multimodal_data import MultiModalView
 from .npr_style_spec import LevelStrokeRule, PersonalizedNPRStyleSpec
 from .radegs_backend import RaDeGeometryBuffer
@@ -101,6 +101,7 @@ class VisibleStrokeRibbon:
     halo_width_px: float = 0.0
     is_closed: bool = False
     view_silhouette: bool = False
+    rasterize: bool = True
 
 
 @dataclass
@@ -133,6 +134,12 @@ class ViewStrokePlan:
     view_promoted_chain_count: int = 0
     mean_view_promotion_weight: float = 0.0
     image_space_ribbon_count: int = 0
+    soft_detail_ink: np.ndarray | None = None
+    soft_detail_depth: np.ndarray | None = None
+    soft_detail_dark_rgb: np.ndarray | None = None
+    soft_detail_style_rgb: tuple[float, float, float] = (.14, .14, .16)
+    soft_detail_opacity: float = 0.
+    soft_detail_paper_tint: bool = False
 
 
 def _deterministic_phase(chain_id: int, pts: np.ndarray) -> float:
@@ -834,7 +841,8 @@ def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewp
         role = "IMAGE_SPACE_" + st.layer[3:]
         rule = style.effective_rule_for_curve(cat, role)
         glint = st.layer == "IS_SPECULAR_ACCENT"
-        if not rule.enabled or (glint and rule.stroke_mode != "glint"):
+        enabled = rule.enabled and (not glint or rule.stroke_mode == "glint")
+        if not enabled and plan.soft_detail_ink is None:
             continue
         n = len(st.uv)
         width = np.full(n, rule.width_px * viewport_scale)
@@ -871,6 +879,10 @@ def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewp
                 arc / cues.p_med, st.depth, z_ref, st.phase_seed,
                 rule.dry_brush_strength if rule.stroke_mode == "dry_brush" else 0.)
         ribbon = VisibleStrokeRibbon(st.stroke_id, cat, role, st.layer, st.uv, width, rgb, alpha, st.depth)
+        if plan.soft_detail_ink is not None:
+            ribbon.rasterize = (glint or (enabled and st.layer == "IS_DEPTH_GEOM" and st.salience >= .70))
+            if glint and not enabled:
+                ribbon.rgb[:] = (.99, .99, 1.)
         target = plan.glint_ribbons if glint else plan.ribbons_by_category[cat]
         target.append(ribbon)
         plan.image_space_ribbon_count += 1
@@ -931,6 +943,8 @@ def evaluate_view_stroke_plan(
     view_g1_weights: dict[int, float] | None = None,
     image_space_strokes: list[ImageSpaceStroke2D] | None = None,
     temporal_state: Any | None = None,
+    image_space_result: ImageSpaceLineLayerResult | None = None,
+    hidden_curve_ids: set[int] | None = None,
 ) -> ViewStrokePlan:
     """Evaluate 8-D view-coupled physical stroke attributes, occlusion halos, stipples,
     specular glints, and optional X-ray canonical dashed overlays for `view`.
@@ -944,6 +958,22 @@ def evaluate_view_stroke_plan(
         ribbons_by_category={cat: [] for cat in COLE_CATEGORIES},
     )
 
+    if image_space_result is not None:
+        if image_space_strokes is None:
+            image_space_strokes = image_space_result.strokes
+        if image_space_result.soft_detail_ink is not None:
+            plan.soft_detail_ink = image_space_result.soft_detail_ink
+            plan.soft_detail_depth = image_space_result.soft_detail_depth
+            plan.soft_detail_dark_rgb = image_space_result.soft_detail_dark_rgb
+            crease = style_spec.effective_rule_for_curve("SHARP_CREASE", "G2")
+            material = style_spec.effective_rule_for_curve("MATERIAL_ALBEDO_EDGE", "G4")
+            plan.soft_detail_style_rgb = crease.ink_rgb if crease.enabled else material.ink_rgb
+            plan.soft_detail_paper_tint = style_spec.underpaint_mode in {"watercolor_wash", "paper_grain"}
+            plan.soft_detail_opacity = .85 if style_spec.underpaint_mode == "cel_3band" else .86
+            if style_spec.underpaint_mode == "blueprint_dark":
+                plan.soft_detail_style_rgb = (.58, .86, 1.)
+                plan.soft_detail_opacity = .88
+    is_dense_net = len(chains) >= 1200
     p_med = cues.p_med
     R, t = view.w2c[:3, :3], view.w2c[:3, 3]
     w_img, h_img = int(view.width), int(view.height)
@@ -1043,6 +1073,8 @@ def evaluate_view_stroke_plan(
 
     suppressed = _suppressed_indications(chains, style_spec.g4_indication_sparsity, p_med)
     for ch, ao_arr, dark_arr, blum_arr in zip(all_chains, all_ao, all_dark, all_blum):
+        if hidden_curve_ids and ch.curve_ids and all(cid in hidden_curve_ids for cid in ch.curve_ids):
+            continue
         if ch.chain_id in suppressed:
             continue
         rule = style_spec.effective_rule_for_curve(ch.cole_category, ch.role)
@@ -1212,7 +1244,10 @@ def evaluate_view_stroke_plan(
                 else np.ones(len(pts))
             )
             taper_raw = np.minimum(t_in, t_out)
-            taper_env = rule.min_taper_frac + (1.0 - rule.min_taper_frac) * taper_raw
+            min_taper = rule.min_taper_frac
+            if ch.cole_category == "SHARP_CREASE" and arc_s[-1] < 24. * p_med:
+                min_taper = max(min_taper, .72)
+            taper_env = min_taper + (1. - min_taper) * taper_raw
 
         ndotl = np.sum(nrm * light_dir[None, :], axis=1)
         ndotg = np.sum(nrm * cues.gravity_up[None, :], axis=1)
@@ -1226,6 +1261,12 @@ def evaluate_view_stroke_plan(
         )
         curv_weight = 1.0 + style_spec.curvature_weight_gain * np.tanh(8.0 * kappa_2d)
 
+        if ch.cole_category == "SHARP_CREASE" and (is_dense_net or arc_s[-1] < 22. * p_med):
+            shade_weight = 1. + .35 * (shade_weight - 1.)
+            curv_weight = 1. + .30 * (curv_weight - 1.)
+        elif is_dense_net and ch.cole_category == "EXTERIOR_SILHOUETTE":
+            shade_weight = 1. + .55 * (shade_weight - 1.)
+
         # Level-specific geometric salience boosts (C2 depth jump, C3 dihedral angle)
         level_geom_scale = 1.0
         if ch.cole_category == "OCCLUDING_CONTOUR" and ch.depth_jump_rel > 0.0:
@@ -1234,6 +1275,8 @@ def evaluate_view_stroke_plan(
             level_geom_scale = 0.85 + 0.30 * min(1.35, (ch.dihedral_deg / 90.0) ** 0.6)
 
         width = rule.width_px * level_geom_scale
+        if is_dense_net and ch.cole_category == "SHARP_CREASE":
+            width *= .72
         opacity = rule.opacity
         if ch.role == "DYNAMIC_HORIZON":
             full_salience = .95 if ch.cole_category == "EXTERIOR_SILHOUETTE" else .89
