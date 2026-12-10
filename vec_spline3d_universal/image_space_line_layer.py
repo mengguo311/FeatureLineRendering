@@ -626,7 +626,7 @@ def drawable_backbone(net, hr, cfg):
     if not cfg.enable_backbone_dedup_purify or hr is None or not selected.curves:
         return selected
     p = hr.p_med
-    dense = sum(_grade(c) in G1_G2_BACKBONE_GRADES for c in net.curves.values()) >= 2000
+    dense = sum(_grade(c) in G1_G2_BACKBONE_GRADES for c in net.curves.values()) >= 3000
     shapes = {k: _backbone_shape(c, p) for k, c in selected.curves.items()}
     viable = {k: s for k, s in shapes.items() if s.protected or s.length >= 2.}
     kept = _parallel_nms(viable, dense, p) if viable else set()

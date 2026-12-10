@@ -95,6 +95,16 @@ class HybridPipelineTests(unittest.TestCase):
             self.assertEqual(set(image_lines.drawable_backbone(net, hr, ImageSpaceLineConfig()).curves),
                              {0, 1, 2})
 
+    def test_2500_curve_foliage_keeps_unattached_short_leaves(self):
+        filler = line(-1, COLE_GRADES[1])
+        net = CurveNetwork3D("foliage", {k: replace(filler, curve_id=k) for k in range(2500)})
+        for k, length in enumerate((10., 12., 15.)):
+            leaf = line(k, COLE_GRADES[1])
+            leaf.control_points[:, :2] = [[0., 40. * k], [length, 40. * k]]
+            net.curves[k] = leaf
+        kept = image_lines.drawable_backbone(net, Mock(p_med=1.), ImageSpaceLineConfig())
+        self.assertEqual(set(kept.curves), {0, 1, 2})
+
     def test_dense_attachments_scribble_and_second_pass_orphan(self):
         net = CurveNetwork3D("fixture")
         def add(points, kind="LINE_3D", grade=1):
@@ -120,7 +130,7 @@ class HybridPipelineTests(unittest.TestCase):
         circle = add([(400, 0), (420, 20), (440, 0)], "ARC_3D")
         net.curves[circle].role = "CLOSED_CIRCLE_ARC"
         filler = line(-1, COLE_GRADES[1])
-        net.curves.update({k: replace(filler, curve_id=k) for k in range(len(net.curves), 2000)})
+        net.curves.update({k: replace(filler, curve_id=k) for k in range(len(net.curves), 3000)})
         hr = Mock(net=net, p_med=1., core_net_tree=None)
         kept = image_lines.drawable_backbone(net, hr, ImageSpaceLineConfig())
         self.assertEqual(set(kept.curves), {first, second, crossbar, arc, circle})
