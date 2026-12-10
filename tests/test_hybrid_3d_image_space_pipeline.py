@@ -26,7 +26,7 @@ from vec_spline3d_universal.npr_stroke_physics import (
     assemble_stroke_chains, evaluate_view_stroke_plan, precompute_network_surface_cues,
 )
 from vec_spline3d_universal.npr_style_spec import get_npr_style_preset
-from vec_spline3d_universal.schema import COLE_GRADES, CurveNetwork3D
+from vec_spline3d_universal.schema import COLE_GRADES, CurveNetwork3D, clamped_uniform_knots
 
 
 def stroke(view, layer="IS_DEPTH_GEOM"):
@@ -65,8 +65,102 @@ class HybridPipelineTests(unittest.TestCase):
                             (6000, {0, 1, 2, 4, 6})):
             net = CurveNetwork3D("fixture", {k: curves[k] for k in range(n)})
             hr = Mock(net=net, p_med=1., core_net_tree=None)
-            kept = image_lines.drawable_backbone(net, hr, ImageSpaceLineConfig())
+            kept = image_lines.drawable_backbone(net, hr, ImageSpaceLineConfig(enable_backbone_dedup_purify=False))
             self.assertEqual(set(kept.curves), expected)
+
+    def test_parallel_nms_keeps_crossing_and_distant_mullion(self):
+        net = CurveNetwork3D("fixture")
+        for k, (a, b) in enumerate([((0, 0), (80, 0)), ((79, 2), (1, 2)),
+                                    ((40, -40), (40, 40)), ((0, 5), (80, 5)),
+                                    ((0, 12), (0, 12)), ((0, 15), (1, 15))]):
+            c = line(k, COLE_GRADES[1 if k == 1 else 0])
+            c.control_points[:, :2] = [a, b]
+            net.curves[k] = c
+        net.curves[5].role = "CLOSED_CIRCLE_ARC"
+        hr = Mock(net=net, p_med=1., core_net_tree=None)
+        kept = image_lines.drawable_backbone(net, hr, ImageSpaceLineConfig())
+        self.assertEqual(set(kept.curves), {0, 2, 3, 5})
+
+    def test_sparse_nms_keeps_a_beam_that_extends_past_partial_neighbors(self):
+        curves = {}
+        # The G2 beam has two higher-priority parallel neighbors. Each covers half.
+        for k, (start, end, y, grade) in enumerate(((0, 39, 1, 0), (40, 80, 2, 0),
+                                                    (0, 80, 0, 1), (80, 0, 0, 1))):
+            curve = line(k, COLE_GRADES[grade])
+            curve.control_points[:, :2] = [[start, y], [end, y]]
+            curves[k] = curve
+        hr = Mock(p_med=1., core_net_tree=None)
+        for items in (curves.items(), reversed(list(curves.items()))):
+            net = CurveNetwork3D("fixture", dict(items))
+            self.assertEqual(set(image_lines.drawable_backbone(net, hr, ImageSpaceLineConfig()).curves),
+                             {0, 1, 2})
+
+    def test_dense_attachments_scribble_and_second_pass_orphan(self):
+        net = CurveNetwork3D("fixture")
+        def add(points, kind="LINE_3D", grade=1):
+            k = len(net.curves)
+            c = line(k, COLE_GRADES[grade])
+            ctrl = np.column_stack((points, np.zeros(len(points))))
+            degree = min(3, len(points) - 1)
+            net.curves[k] = replace(c, primitive_type=kind, control_points=ctrl, degree=degree,
+                                    knots=clamped_uniform_knots(len(points), degree))
+            return k
+
+        # A long beam and a short high-dihedral crossbar ending on two beams.
+        first = add([(0, 0), (80, 0)])
+        second = add([(0, 15), (80, 15)])
+        crossbar = add([(40, 0), (40, 15)])
+        net.curves[crossbar].ribbon.planar_dihedral_deg = 60.
+        add([(60, 0), (60, -18)])  # one attached end
+        add([(120, 0), (147, 0)])  # isolated dash
+        add([(180, 0), (180, 12)], grade=0)
+        add([(200, 0), (200, 50), (230, -50), (230, 0)], "CUBIC_BSPLINE_3D")
+        add([(230, 0), (259, 0)])  # loses sole attachment when the spline is dropped
+        arc = add([(300, 0), (321.2132, 8.7868), (330, 30)], "ARC_3D")
+        circle = add([(400, 0), (420, 20), (440, 0)], "ARC_3D")
+        net.curves[circle].role = "CLOSED_CIRCLE_ARC"
+        filler = line(-1, COLE_GRADES[1])
+        net.curves.update({k: replace(filler, curve_id=k) for k in range(len(net.curves), 2000)})
+        hr = Mock(net=net, p_med=1., core_net_tree=None)
+        kept = image_lines.drawable_backbone(net, hr, ImageSpaceLineConfig())
+        self.assertEqual(set(kept.curves), {first, second, crossbar, arc, circle})
+
+    def test_fairing_preserves_spline_endpoints_metadata_and_original(self):
+        x = np.linspace(0., 100., 12)
+        ctrl = np.column_stack((x, np.tile([1.5, -1.5], 6), np.zeros_like(x)))
+        c = replace(line(0, COLE_GRADES[0]), primitive_type="CUBIC_BSPLINE_3D",
+                    control_points=ctrl.copy(), degree=3, knots=clamped_uniform_knots(len(x), 3))
+        arc = replace(c, curve_id=1, control_points=np.column_stack(
+            (x, 40. + 20. * np.sin(np.linspace(0., np.pi, len(x))), np.zeros_like(x))))
+        net = CurveNetwork3D("fixture", {0: c, 1: arc})
+        kept = image_lines.drawable_backbone(net, Mock(p_med=1., core_net_tree=None), ImageSpaceLineConfig())
+        straight = kept.curves[0]
+        np.testing.assert_array_equal(straight.control_points, np.linspace(ctrl[0], ctrl[-1], len(ctrl)))
+        np.testing.assert_array_equal(straight.evaluate()[1][[0, -1]], ctrl[[0, -1]])
+        self.assertAlmostEqual(straight.arc_length(), np.linalg.norm(ctrl[-1] - ctrl[0]))
+        self.assertIs(straight.ribbon, c.ribbon)
+        np.testing.assert_array_equal(straight.knots, c.knots)
+        np.testing.assert_array_equal(c.control_points, ctrl)
+        self.assertIs(kept.curves[1], arc)
+
+    def test_fairing_respects_both_absolute_and_relative_deviation_limits(self):
+        for length, bow, noise in ((150., 3.4, 1.5), (60., 2.6, .9)):
+            with self.subTest(length=length):
+                x = np.linspace(0., length, 12)
+                y = bow * np.sin(np.pi * x / length) + np.tile([noise, -noise], 6)
+                y[[0, -1]] = 0.
+                curve = replace(line(0, COLE_GRADES[0]), primitive_type="CUBIC_BSPLINE_3D",
+                                control_points=np.column_stack((x, y, np.zeros_like(x))),
+                                degree=3, knots=clamped_uniform_knots(len(x), 3))
+                shape = image_lines._backbone_shape(curve, 1.)
+                self.assertLessEqual(shape.tort, 1.07)
+                self.assertGreater(shape.flips, 0)
+                self.assertGreater(shape.deviation, min(3., .032 * length))
+                self.assertLess(shape.deviation, max(3., .032 * length))
+                net = CurveNetwork3D("fixture", {0: curve})
+                kept = image_lines.drawable_backbone(net, Mock(p_med=1., core_net_tree=None),
+                                                     ImageSpaceLineConfig())
+                self.assertIs(kept.curves[0], curve)
 
     def test_parallel_profile_rows_preserve_coordinates_neighbors_and_stencil(self):
         rng = np.random.default_rng(2026)
@@ -260,7 +354,7 @@ class HybridPipelineTests(unittest.TestCase):
         while len(net.curves) < 1499:
             add(100. + 20. * len(net.curves), 0., 9.)
         hr = Mock(net=net, p_med=1., core_net_tree=None)
-        cfg = ImageSpaceLineConfig()
+        cfg = ImageSpaceLineConfig(enable_backbone_dedup_purify=False)
         self.assertEqual(set(image_lines.drawable_backbone(net, hr, cfg).curves), set(net.curves))
         add(100., 0., 9.)
         kept = image_lines.drawable_backbone(net, hr, cfg)
@@ -820,7 +914,8 @@ class HybridPipelineTests(unittest.TestCase):
         hr = Mock(net=net, p_med=.02, core_net_tree=cKDTree([[2., 0., 2.]]))
         hr.filter_static_bank_for_view.side_effect = lambda bank, *_: bank
         hr.extract_dynamic_horizon_gaussians.return_value = ({}, [])
-        project_3d_backbone_polylines(net, hr, view, geom, None)
+        project_3d_backbone_polylines(net, hr, view, geom, None,
+                                      ImageSpaceLineConfig(enable_backbone_dedup_purify=False))
         bank = hr.filter_static_bank_for_view.call_args.args[0]
         self.assertEqual(set(bank["primitive_id"]), {0, 1, 2, 3})
         self.assertEqual(len(net.curves), 16)

@@ -179,7 +179,8 @@ class StageH0Tests(unittest.TestCase):
         hr.filter_static_bank_for_view.side_effect = lambda bank, *_: bank
         hr.extract_dynamic_horizon_gaussians.return_value = ({}, [line(9, COLE_GRADES[0])])
         lines = project_3d_backbone_polylines(net, hr, view, geom, None)
-        self.assertEqual(len(lines), 3)
+        # The two coincident static strokes share one path after parallel NMS.
+        self.assertEqual(len(lines), 2)
         self.assertTrue(hr.extract_dynamic_horizon_gaussians.call_args.args[2][32, 66])
         lines.append((np.array([[60, 32], [80, 32]]), np.array([1., 3.])))
         result = extract(view, geom, None, lines)

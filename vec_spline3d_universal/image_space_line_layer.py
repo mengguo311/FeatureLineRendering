@@ -97,6 +97,7 @@ class ImageSpaceLineConfig:
     enable_soft_c2l50_detail: bool = True
     c2l_code_dir: str = "/home/u00134/3dgs_line/gaer_rade_depth_lift_v01/reproduction/radegs_c2l50_multiview05_v01"
     soft_detail_eval_thresh: float = 0.24
+    enable_backbone_dedup_purify: bool = True
 
 
 @dataclass
@@ -517,7 +518,140 @@ def _isolated_micro_confetti(net, p):
     return dropped
 
 
+@dataclass
+class _BackboneShape:
+    points: np.ndarray
+    tangents: np.ndarray
+    length: float  # lengths and chord deviation in units of p_med
+    tort: float
+    turn: float
+    flips: int
+    deviation: float
+    protected: bool
+    primary: bool
+
+
+def _backbone_shape(curve, p):
+    _, points, _, _ = curve.evaluate(num_samples=24)
+    steps = np.diff(points, axis=0)
+    sizes = np.linalg.norm(steps, axis=1)
+    segments = steps[sizes > 0] / sizes[sizes > 0, None]
+    bends = np.cross(segments[:-1], segments[1:])
+    sine = np.linalg.norm(bends, axis=1)
+    cosine = (segments[:-1] * segments[1:]).sum(axis=1)
+    turn = np.degrees(np.arctan2(sine, cosine)).sum()
+    bends = bends[sine > .08]
+    flips = np.count_nonzero((bends[:-1] * bends[1:]).sum(axis=1) < 0)
+    tangents = np.gradient(points, axis=0)
+    tangents /= np.maximum(np.linalg.norm(tangents, axis=1, keepdims=True), 1e-15)
+    chord = points[-1] - points[0]
+    distance = np.linalg.norm(chord)
+    deviation = np.linalg.norm(np.cross(points - points[0], chord / max(distance, 1e-15)), axis=1)
+    length = sizes.sum() / p
+    return _BackboneShape(points, tangents, length, length / max(distance / p, 1e-6),
+                          turn, flips, deviation.max() / p,
+                          curve.role.startswith("CANONICAL_") or curve.role == "CLOSED_CIRCLE_ARC",
+                          _grade(curve) == COLE_GRADES[0])
+
+
+def _same_sparse_stroke(src, dst, samples):
+    """Require one aligned neighbor to cover both paths, including all four ends."""
+    for neighbor in np.unique(dst // samples):
+        pair = dst // samples == neighbor
+        covered = np.unique(src[pair])
+        other = np.unique(dst[pair] % samples)
+        if (min(len(covered), len(other)) >= .72 * samples
+                and covered[0] == other[0] == 0 and covered[-1] == other[-1] == samples - 1):
+            return True
+    return False
+
+
+def _parallel_nms(shapes, dense, p):
+    order = sorted(shapes, key=lambda k: (
+        not shapes[k].protected, not (shapes[k].protected or shapes[k].primary),
+        -shapes[k].length / (1 + .5 * shapes[k].flips + max(0., shapes[k].tort - 1.25)), k))
+    points = np.stack([shapes[k].points for k in order])
+    samples = points.shape[1]
+    tangents = np.concatenate([shapes[k].tangents for k in order])
+    tree = cKDTree(points.reshape(-1, 3))
+    kept = np.zeros(len(order), dtype=bool)
+    for i, k in enumerate(order):
+        shape = shapes[k]
+        if not shape.protected:
+            neighbors = tree.query_ball_point(points[i], (4.8 if dense else 2.6) * p)
+            counts = np.fromiter(map(len, neighbors), dtype=int)
+            src = np.repeat(np.arange(samples), counts)
+            dst = np.concatenate(neighbors).astype(np.intp)
+            aligned = np.abs((shape.tangents[src] * tangents[dst]).sum(axis=1))
+            hit = kept[dst // samples] & (aligned >= (.70 if dense else .82))
+            if dense:
+                threshold = .60 if shape.primary else .50
+                if len(np.unique(src[hit])) >= threshold * samples:
+                    continue
+            elif _same_sparse_stroke(src[hit], dst[hit], samples):
+                continue
+        kept[i] = True
+    return {k for k, retain in zip(order, kept) if retain}
+
+
+def _endpoint_attachments(shapes, ids, p):
+    if not ids:
+        return {}
+    points = np.stack([shapes[k].points for k in ids])
+    tree = cKDTree(points.reshape(-1, 3))
+    hits = tree.query_ball_point(points[:, [0, -1]], 3.5 * p)
+    return {k: sum(any(j // points.shape[1] != i for j in group) for group in hits[i])
+            for i, k in enumerate(ids)}
+
+
+def _keep_dense_curve(curve, shape, attached):
+    if shape.protected:
+        return True
+    if shape.primary:
+        return attached > 0 or shape.length >= 18.
+    if curve.primitive_type == "CUBIC_BSPLINE_3D" and (
+            shape.flips or shape.turn > 105. or shape.tort > 1.35):
+        return False
+    if curve.primitive_type == "ARC_3D" and (shape.flips or shape.turn > 125.):
+        return False
+    if shape.length < 16.:
+        return (curve.primitive_type == "LINE_3D" and attached == 2 and
+                curve.ribbon is not None and curve.ribbon.planar_dihedral_deg >= 55.)
+    return shape.length >= (32., 20., 0.)[attached]
+
+
 def drawable_backbone(net, hr, cfg):
+    """Select static drawing geometry once, using only the training network and scale."""
+    selected = _macro_backbone(net, hr, cfg)
+    if not cfg.enable_backbone_dedup_purify or hr is None or not selected.curves:
+        return selected
+    p = hr.p_med
+    dense = sum(_grade(c) in G1_G2_BACKBONE_GRADES for c in net.curves.values()) >= 2000
+    shapes = {k: _backbone_shape(c, p) for k, c in selected.curves.items()}
+    viable = {k: s for k, s in shapes.items() if s.protected or s.length >= 2.}
+    kept = _parallel_nms(viable, dense, p) if viable else set()
+    if dense:
+        attached = _endpoint_attachments(shapes, sorted(kept), p)
+        kept = {k for k in kept if _keep_dense_curve(selected.curves[k], shapes[k], attached[k])}
+        attached = _endpoint_attachments(shapes, sorted(kept), p)
+        kept = {k for k in kept if shapes[k].protected or shapes[k].primary
+                or attached[k] or shapes[k].length >= 34.}
+
+    curves = {}
+    for k, curve in selected.curves.items():
+        if k not in kept:
+            continue
+        s = shapes[k]
+        if (curve.primitive_type == "CUBIC_BSPLINE_3D" and not s.protected
+                and s.length >= 18. and s.tort <= 1.07 and (s.flips or s.turn >= 40.)
+                and s.deviation <= min(3., .032 * s.length / s.tort)):
+            curve = replace(curve, control_points=np.linspace(s.points[0], s.points[-1],
+                                                              len(curve.control_points)))
+        curves[k] = curve
+    return replace(selected, curves=curves)
+
+
+def _macro_backbone(net, hr, cfg):
     """Select drawable G1/G2 geometry while preserving the session's pruned network."""
     n = len(net.curves)
     if cfg.enable_macro_backbone_mode and hr is not None and n >= 2000:
