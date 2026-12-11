@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +70,7 @@ class _BoundaryTrack:
     members: list[ParametricCurvePrimitive]
     tree: cKDTree
     is_closed: bool = False
+    bridges: list[np.ndarray] = field(default_factory=list)
 
 
 def identify_foreground_object_core(
@@ -487,7 +488,7 @@ def _bundle_g1_boundary_tracks(
     p_med: float,
 ) -> tuple[list[_BoundaryTrack], int, int]:
     """Fuse parallel multi-track boundary double-lines and shingled partial overlaps into medial polylines."""
-    r_tube = 4.6 * p_med
+    r_tube = 2.5 * p_med
     cos_par = math.cos(math.radians(30.0))
     step_s = max(0.80 * p_med, 1e-5)
 
@@ -508,7 +509,6 @@ def _bundle_g1_boundary_tracks(
         pts_b, tang_b, len_b = _resample_polyline_uniform(raw_pts, step=step_s, min_pts=6, max_pts=160)
         w_b = float(max(1, len(c.supporting_views)))
         b_min, b_max = pts_b.min(axis=0), pts_b.max(axis=0)
-        dih_b = float(c.ribbon.planar_dihedral_deg) if c.ribbon is not None else 45.0
 
         merged = False
         if tracks and len_b > 1e-6:
@@ -523,13 +523,11 @@ def _bundle_g1_boundary_tracks(
                     or b_min[2] > trk.bbox_max[2]
                 ):
                     continue
-                dih_a = float(trk.members[0].ribbon.planar_dihedral_deg) if trk.members[0].ribbon is not None else 45.0
-                eff_r = (6.8 * p_med) if (dih_a < 22.0 and dih_b < 22.0) else r_tube
                 d_probe, _ = trk.tree.query([pts_b[0], mid_b, pts_b[-1]], k=1)
-                if float(np.min(d_probe)) > eff_r + 1.4 * p_med:
+                if float(np.min(d_probe)) > r_tube + 1.4 * p_med:
                     continue
 
-                dists, idx_a = trk.tree.query(pts_b, k=1)
+                _, idx_a = trk.tree.query(pts_b, k=1)
                 t_a = trk.tang[idx_a]
                 dots = np.sum(tang_b * t_a, axis=1)
                 diff_v = pts_b - trk.pts[idx_a]
@@ -539,7 +537,7 @@ def _bundle_g1_boundary_tracks(
 
                 co_mask = (
                     (np.abs(along_s) <= 1.35 * p_med)
-                    & (lat_d <= eff_r)
+                    & (lat_d <= r_tube)
                     & (np.abs(dots) >= cos_par)
                 )
                 co_frac = float(np.mean(co_mask))
@@ -577,6 +575,8 @@ def _bundle_g1_boundary_tracks(
                     jf, jl = int(co_js[0]), int(co_js[-1])
                     kaf, kal = int(idx_ao[jf]), int(idx_ao[jl])
 
+                    if not co_m[jf:jl + 1].all():
+                        continue
                     if (
                         jf <= 2
                         and jl < nb - 2
@@ -589,6 +589,8 @@ def _bundle_g1_boundary_tracks(
                         su = np.linspace(0.0, 1.0, m_ov)
                         qa = np.column_stack([np.interp(su, np.linspace(0.0, 1.0, len(ov_a)), ov_a[:, d]) for d in range(3)])
                         qb = np.column_stack([np.interp(su, np.linspace(0.0, 1.0, len(ov_b)), ov_b[:, d]) for d in range(3)])
+                        if np.linalg.norm(qa - qb, axis=1).max() > r_tube:
+                            continue
                         blended = (1.0 - su[:, None]) * qa + su[:, None] * qb
                         new_raw = np.vstack([trk.pts[:kaf], blended, pts_bo[jl + 1 :]])
                         trk.pts, trk.tang, trk.arc_len = _resample_polyline_uniform(new_raw, step=step_s, max_pts=240)
@@ -612,6 +614,8 @@ def _bundle_g1_boundary_tracks(
                         su = np.linspace(0.0, 1.0, m_ov)
                         qb = np.column_stack([np.interp(su, np.linspace(0.0, 1.0, len(ov_b)), ov_b[:, d]) for d in range(3)])
                         qa = np.column_stack([np.interp(su, np.linspace(0.0, 1.0, len(ov_a)), ov_a[:, d]) for d in range(3)])
+                        if np.linalg.norm(qa - qb, axis=1).max() > r_tube:
+                            continue
                         blended = (1.0 - su[:, None]) * qb + su[:, None] * qa
                         new_raw = np.vstack([pts_bo[:jf], blended, trk.pts[kal + 1 :]])
                         trk.pts, trk.tang, trk.arc_len = _resample_polyline_uniform(new_raw, step=step_s, max_pts=240)
@@ -699,11 +703,11 @@ def _chain_and_close_g1_boundaries(
 
         ep_tree = cKDTree(ep_pos)
         pairs = ep_tree.query_pairs(r=34.0 * p_med)
-        cos_turn_smooth = math.cos(math.radians(62.0))
-        cos_chord_smooth = math.cos(math.radians(48.0))
+        cos_turn_smooth = math.cos(math.radians(42.0))
+        cos_chord_smooth = math.cos(math.radians(32.0))
 
         direct_links: list[tuple[float, int, int, np.ndarray]] = []
-        cand_bridges: list[tuple[float, int, int, np.ndarray]] = []
+        cand_bridges = []
         S_gap = 9
         batch_pts: list[np.ndarray] = []
         batch_tng: list[np.ndarray] = []
@@ -720,19 +724,21 @@ def _chain_and_close_g1_boundaries(
             u_chord = d_vec / max(gap, 1e-9)
             cos_turn = float(np.dot(ta_out, -tb_out))
 
-            # Direct micro-touch (`<= 2.6 p_med`) including sharp corners up to 118 deg!
-            if gap_p <= 2.6 and cos_turn >= math.cos(math.radians(118.0)):
+            # Leave sharper contacts for corner snapping.
+            if gap_p <= 2.6 and cos_turn >= math.cos(math.radians(48.0)):
                 br = np.vstack([pa, pb])
                 direct_links.append((gap_p + 1.5 * (1.0 - cos_turn), ea, eb, br))
                 continue
 
             if cos_turn < cos_turn_smooth:
                 continue
-            if gap_p > 2.6:
-                if float(np.dot(ta_out, u_chord)) < cos_chord_smooth or float(np.dot(tb_out, -u_chord)) < cos_chord_smooth:
-                    continue
+            cos_chord = min(np.dot(ta_out, u_chord), np.dot(tb_out, -u_chord))
+            if cos_chord < cos_chord_smooth:
+                continue
 
             br = _surface_guided_hermite_bridge(pa, ta_out, pb, -tb_out, S_gap, surfel_tree, surfel_pts, p_med)
+            if np.linalg.norm(np.cross(br - pa, u_chord), axis=1).max() > min(.32 * gap, 5.5 * p_med):
+                continue
             tv = np.zeros_like(br)
             tv[1:-1] = br[2:] - br[:-2]
             tv[0] = br[1] - br[0]
@@ -742,7 +748,7 @@ def _chain_and_close_g1_boundaries(
 
             batch_pts.append(br)
             batch_tng.append(tu)
-            cand_bridges.append((gap_p + 4.0 * (1.0 - cos_turn), ea, eb, br))
+            cand_bridges.append((gap_p + 4.0 * (1.0 - cos_turn), ea, eb, br, gap_p, cos_turn, cos_chord))
 
         if batch_pts:
             b_pts = np.concatenate(batch_pts, axis=0)
@@ -750,13 +756,19 @@ def _chain_and_close_g1_boundaries(
             q_macro = _query_macro_boundary_support(b_pts, b_tng, evaluator, sil_maps, occ_maps, p_med, has_sil_view)
             q_edge = evaluator.query_points(b_pts, pixel_scale=p_med, tangents_world=b_tng)
             edge_ratio_all = q_edge["tang_edge_support_cnt"] / np.maximum(q_edge["visible_cnt"], 1)
-            for idx_b, (sc_b, ea, eb, br) in enumerate(cand_bridges):
+            for idx_b, (sc_b, ea, eb, br, gap_p, cos_turn, cos_chord) in enumerate(cand_bridges):
                 sl = slice(idx_b * S_gap, (idx_b + 1) * S_gap)
                 if float(np.max(q_macro["hull_bad"][sl])) > 0.08:
                     continue
                 macro_hit = float(np.median(np.maximum(q_macro["sil_frac"][sl], q_macro["occ_frac"][sl])))
                 edge_sup = float(np.median(edge_ratio_all[sl]))
-                if macro_hit >= 0.18 or edge_sup >= 0.22:
+                if gap_p > 8:
+                    supported = macro_hit >= .22 and edge_sup >= .20
+                else:
+                    supported = macro_hit >= .18 or (
+                        cos_turn >= math.cos(math.radians(24)) and cos_chord >= math.cos(math.radians(18))
+                        and edge_sup >= .42 and np.percentile(edge_ratio_all[sl], 25) >= .24)
+                if supported:
                     direct_links.append((sc_b - 2.0 * macro_hit, ea, eb, br))
 
         if not direct_links:
@@ -798,6 +810,7 @@ def _chain_and_close_g1_boundaries(
                 cur_enter_side = 1 - (nxt_ep % 2)
 
             chain_pts_parts: list[np.ndarray] = []
+            chain_bridges = []
             chain_members: list[ParametricCurvePrimitive] = []
             is_cycle = False
             walk_c = cur_c
@@ -808,6 +821,7 @@ def _chain_and_close_g1_boundaries(
                 trk_w = active[walk_c]
                 pts_w = trk_w.pts if enter_side == 0 else trk_w.pts[::-1]
                 chain_pts_parts.append(pts_w)
+                chain_bridges.extend(trk_w.bridges)
                 chain_members.extend(trk_w.members)
                 exit_ep = 2 * walk_c + (1 - enter_side)
                 if exit_ep not in adj:
@@ -815,6 +829,7 @@ def _chain_and_close_g1_boundaries(
                 nxt_ep, br_seg = adj[exit_ep]
                 nxt_c = nxt_ep // 2
                 if len(br_seg) > 2:
+                    chain_bridges.append(br_seg)
                     chain_pts_parts.append(br_seg[1:-1])
                 if nxt_c == cur_c and (nxt_ep % 2) == cur_enter_side:
                     is_cycle = True
@@ -841,6 +856,7 @@ def _chain_and_close_g1_boundaries(
                     bbox_min=p_u.min(axis=0) - 6.0 * p_med,
                     bbox_max=p_u.max(axis=0) + 6.0 * p_med,
                     members=chain_members,
+                    bridges=chain_bridges,
                     tree=cKDTree(p_u),
                     is_closed=is_cycle or active[cur_c].is_closed,
                 )
@@ -857,7 +873,7 @@ def _chain_and_close_g1_boundaries(
         gap_p = gap / p_med
         if gap_p > 26.0:
             continue
-        if gap_p <= 3.0:
+        if gap_p <= 2.6:
             closed_raw = np.vstack([trk.pts, trk.pts[0].copy()])
             trk.pts, trk.tang, trk.arc_len = _resample_polyline_uniform(
                 closed_raw, step=step_s, min_pts=12, max_pts=340
@@ -877,17 +893,23 @@ def _chain_and_close_g1_boundaries(
             continue
         ta_out /= la
         tb_in /= lb
-        if float(np.dot(ta_out, tb_in)) < math.cos(math.radians(74.0)):
+        cos_turn = np.dot(ta_out, tb_in)
+        u_ch = (pb - pa) / gap
+        if cos_turn < math.cos(math.radians(42)) or min(ta_out @ u_ch, tb_in @ u_ch) < math.cos(math.radians(32)):
             continue
 
         br = _surface_guided_hermite_bridge(pa, ta_out, pb, tb_in, 9, surfel_tree, surfel_pts, p_med)
-        u_ch = (pb - pa) / max(gap, 1e-9)
+        if np.linalg.norm(np.cross(br - pa, u_ch), axis=1).max() > min(.32 * gap, 5.5 * p_med):
+            continue
         tu = np.tile(u_ch[None, :], (len(br), 1))
         qm = _query_macro_boundary_support(br, tu, evaluator, sil_maps, occ_maps, p_med, has_sil_view)
         qe = evaluator.query_points(br, pixel_scale=p_med, tangents_world=tu)
         er = qe["tang_edge_support_cnt"] / np.maximum(qe["visible_cnt"], 1)
         macro_h = float(np.median(np.maximum(qm["sil_frac"], qm["occ_frac"])))
-        if float(np.max(qm["hull_bad"])) <= 0.08 and (macro_h >= 0.18 or float(np.median(er)) >= 0.22):
+        if float(np.max(qm["hull_bad"])) <= 0.08 and (macro_h >= .20 or (
+            gap_p <= 8 and cos_turn >= math.cos(math.radians(26)) and np.median(er) >= .42
+        )):
+            trk.bridges.append(br)
             closed_raw = np.vstack([trk.pts, br[1:-1], trk.pts[0].copy()])
             trk.pts, trk.tang, trk.arc_len = _resample_polyline_uniform(closed_raw, step=step_s, min_pts=12, max_pts=340)
             trk.pts[-1] = trk.pts[0].copy()
@@ -965,76 +987,68 @@ def _split_at_localized_sharp_corners(
     if n < 7:
         return [pts], [(False, False)]
 
-    work = pts
+    work = pts[:-1] if is_closed and np.allclose(pts[0], pts[-1], rtol=0, atol=1e-9) else pts
+    n = len(work)
+    step = max(np.linalg.norm(np.diff(pts, axis=0), axis=1).mean(), 1e-9)
+    peaks = np.zeros(n)
+    for radius in (2., 3.):
+        k = max(1, min(n // 6, round(radius * p_scale / step)))
+        before = work - np.roll(work, k, axis=0)
+        after = np.roll(work, -k, axis=0) - work
+        angles = np.degrees(np.arctan2(np.linalg.norm(np.cross(before, after), axis=1),
+                                       (before * after).sum(axis=1)))
+        valid = np.arange(n) if is_closed else np.arange(k, n - k)
+        # Compare only angle peaks with their local curvature baseline.
+        for i in valid[angles[valid] >= corner_deg]:
+            idx = np.arange(i - 3 * k, i + 3 * k + 1)
+            idx = idx % n if is_closed else idx[(idx >= k) & (idx < n - k)]
+            if angles[i] - np.median(angles[idx]) >= min_prominence_deg:
+                peaks[i] = max(peaks[i], angles[i])
+
+    cuts = []
+    separation = max(2, round(2 * p_scale / step))
+    for i in np.argsort(-peaks):
+        if peaks[i] == 0:
+            break
+        distances = np.abs(np.asarray(cuts, dtype=int) - i)
+        if is_closed:
+            distances = np.minimum(distances, n - distances)
+        if np.all(distances >= separation):
+            cuts.append(i)
+    if not cuts:
+        return [pts], [(is_closed, is_closed)]
+    cuts.sort()
     if is_closed:
-        ring = pts[:-1] if float(np.linalg.norm(pts[-1] - pts[0])) < 1e-6 else pts
-        nr = len(ring)
-        if nr < 8:
-            return [pts], [(True, True)]
-        arc_step = max(float(np.linalg.norm(np.diff(pts, axis=0), axis=1).mean()), 1e-6)
-        kw = max(2, min(nr // 6, int(round(3.0 * p_scale / arc_step))))
-        v_in = ring - np.roll(ring, kw, axis=0)
-        v_out = np.roll(ring, -kw, axis=0) - ring
-        li = np.maximum(np.linalg.norm(v_in, axis=1), 1e-9)
-        lo = np.maximum(np.linalg.norm(v_out, axis=1), 1e-9)
-        cos_a = np.clip(np.sum((v_in / li[:, None]) * (v_out / lo[:, None]), axis=1), -1.0, 1.0)
-        ang_deg = np.degrees(np.arccos(cos_a))
-        # Local baseline curvature over +/- 2.5*kw neighborhood
-        pad_ang = np.concatenate([ang_deg[-3 * kw :], ang_deg, ang_deg[: 3 * kw]])
-        base_deg = np.array(
-            [float(np.median(pad_ang[i : i + 6 * kw + 1])) for i in range(nr)],
-            dtype=np.float64,
-        )
-        prom_deg = ang_deg - base_deg
-        best_i = int(np.argmax(ang_deg))
-        if float(ang_deg[best_i]) < corner_deg or float(prom_deg[best_i]) < min_prominence_deg:
-            return [pts], [(True, True)]
-        rolled = np.roll(ring, -best_i, axis=0)
-        work = np.vstack([rolled, rolled[0].copy()])
+        work = np.concatenate([work, work[:cuts[0] + 1]])
+        cuts.append(n + cuts[0])
+    else:
+        cuts = [0, *cuts, n - 1]
+    return [work[a : b + 1] for a, b in zip(cuts, cuts[1:])], [
+        (is_closed or a > 0, is_closed or b < n - 1) for a, b in zip(cuts, cuts[1:])]
 
-    nw = len(work)
-    arc_step = max(float(np.linalg.norm(np.diff(work, axis=0), axis=1).mean()), 1e-6)
-    kw = max(2, min(nw // 5, int(round(3.0 * p_scale / arc_step))))
-    if nw <= 2 * kw + 2:
-        return [work], [(is_closed, is_closed)]
 
-    ang_w = np.zeros(nw, dtype=np.float64)
-    for i in range(kw, nw - kw):
-        v1 = work[i] - work[i - kw]
-        v2 = work[i + kw] - work[i]
-        l1, l2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
-        if l1 > 1e-9 and l2 > 1e-9:
-            c_val = float(np.clip(np.dot(v1 / l1, v2 / l2), -1.0, 1.0))
-            ang_w[i] = math.degrees(math.acos(c_val))
+def _curve_samples(curve: ParametricCurvePrimitive, p_med: float) -> np.ndarray:
+    count = max(12, math.ceil(curve.arc_length() / (.5 * p_med)) + 1)
+    return curve.evaluate(num_samples=count)[1]
 
-    rad_nb = max(4, 3 * kw)
-    corners: list[int] = []
-    i = kw
-    while i < nw - kw:
-        lo_n = max(kw, i - rad_nb)
-        hi_n = min(nw - kw, i + rad_nb + 1)
-        base_loc = float(np.median(ang_w[lo_n:hi_n]))
-        if ang_w[i] >= corner_deg and (ang_w[i] - base_loc) >= min_prominence_deg:
-            hi_pk = min(nw - kw, i + kw + 1)
-            pk = i + int(np.argmax(ang_w[i:hi_pk]))
-            if not corners or (pk - corners[-1]) >= max(3, kw):
-                corners.append(pk)
-            i = pk + max(3, kw)
-        else:
-            i += 1
 
-    if not corners:
-        return [work], [(is_closed, is_closed)]
-
-    cuts = [0] + corners + [nw - 1]
-    out_polys: list[np.ndarray] = []
-    out_pins: list[tuple[bool, bool]] = []
-    for k_c in range(len(cuts) - 1):
-        a, b = cuts[k_c], cuts[k_c + 1]
-        if b - a >= 2:
-            out_polys.append(work[a : b + 1])
-            out_pins.append((is_closed or k_c > 0, is_closed or k_c < len(cuts) - 2))
-    return (out_polys, out_pins) if out_polys else ([work], [(is_closed, is_closed)])
+def _faithful_spline(
+    curve: ParametricCurvePrimitive, support: np.ndarray, p_med: float, closed: bool,
+) -> bool:
+    """Check fitted stations against original members and certified bridge paths."""
+    if curve.primitive_type != "CUBIC_BSPLINE_3D":
+        return True
+    pts = _curve_samples(curve, p_med)
+    distances = cKDTree(support).query(pts)[0]
+    if distances.max() > 3.5 * p_med or np.percentile(distances, 90) > 2 * p_med:
+        return False
+    tangents = np.diff(pts, axis=0)
+    tangents /= np.maximum(np.linalg.norm(tangents, axis=1, keepdims=True), 1e-12)
+    bends = np.cross(tangents[:-1], tangents[1:])
+    angles = np.arctan2(np.linalg.norm(bends, axis=1), (tangents[:-1] * tangents[1:]).sum(axis=1))
+    bends = bends[angles > 1e-5]
+    flips = np.count_nonzero((bends[:-1] * bends[1:]).sum(axis=1) < 0)
+    return closed or flips < 2 or np.degrees(angles.sum()) <= 160
 
 
 def _fit_single_minimal_g1_span(
@@ -1176,14 +1190,15 @@ def _super_merge_degree2_smooth_g1_primitives(
     surfel_tree: cKDTree | None,
     surfel_normals: np.ndarray | None,
     has_ply: bool,
+    member_support: dict[int, np.ndarray] | None = None,
 ) -> tuple[list[ParametricCurvePrimitive], int]:
-    """Fuse open G1 strokes meeting at a degree-2 vertex with turn `< 34 deg` into 1 continuous macro-stroke."""
+    """Fuse open G1 strokes meeting at a degree-2 vertex with turn `<= 24 deg` into 1 continuous macro-stroke."""
     if len(prims) <= 1:
         return prims, 0
 
     work = list(prims)
     merged_total = 0
-    cos_34 = math.cos(math.radians(34.0))
+    support = {} if member_support is None else member_support.copy()
 
     for _it in range(3):
         n_p = len(work)
@@ -1195,18 +1210,18 @@ def _super_merge_degree2_smooth_g1_primitives(
         pts_cache: list[np.ndarray] = []
         for idx, c in enumerate(work):
             n_s = max(10, min(140, int(math.ceil(c.arc_length() / max(0.85 * p_med, 1e-5))) + 1))
-            _, pts_c, _, _ = c.evaluate(num_samples=n_s)
+            _, pts_c, deriv, _ = c.evaluate(num_samples=n_s)
             pts_cache.append(pts_c)
             ep[2 * idx] = pts_c[0]
             ep[2 * idx + 1] = pts_c[-1]
             if float(np.linalg.norm(pts_c[-1] - pts_c[0])) < 1.0 * p_med and len(c.control_points) >= 4:
                 is_loop[idx] = True
-            kw = min(len(pts_c) - 1, max(1, len(pts_c) // 5))
-            v0 = pts_c[0] - pts_c[kw]
-            v1 = pts_c[-1] - pts_c[-1 - kw]
-            l0, l1 = float(np.linalg.norm(v0)), float(np.linalg.norm(v1))
-            out_t[2 * idx] = v0 / l0 if l0 > 1e-9 else np.array([-1.0, 0.0, 0.0])
-            out_t[2 * idx + 1] = v1 / l1 if l1 > 1e-9 else np.array([1.0, 0.0, 0.0])
+            # Use one-sided endpoint derivatives for the local turn. Whole-span
+            # chords are checked separately below to limit recursive drift.
+            for side, tangent in enumerate((-deriv[0], deriv[-1])):
+                norm = np.linalg.norm(tangent)
+                if norm > 1e-9:
+                    out_t[2 * idx + side] = tangent / norm
 
         tr = cKDTree(ep)
         nbrs = tr.query_ball_tree(tr, r=1.85 * p_med)
@@ -1226,7 +1241,12 @@ def _super_merge_degree2_smooth_g1_primitives(
             if len(others_b) != 1:
                 continue
             cos_t = float(np.dot(out_t[ea], -out_t[eb]))
-            if cos_t >= cos_34:
+            chord_a = ep[ea] - ep[ea ^ 1]
+            chord_b = ep[eb ^ 1] - ep[eb]
+            chord_cos = chord_a @ chord_b / max(1e-15, np.linalg.norm(chord_a) * np.linalg.norm(chord_b))
+            both_lines = work[ca].primitive_type == work[eb // 2].primitive_type == "LINE_3D"
+            limit = math.cos(math.radians(16 if both_lines else 24))
+            if min(cos_t, chord_cos) >= limit:
                 cands.append((-cos_t, ea, eb))
 
         if not cands:
@@ -1240,8 +1260,6 @@ def _super_merge_degree2_smooth_g1_primitives(
             ca, cb = ea // 2, eb // 2
             if ca in used_c or cb in used_c:
                 continue
-            used_c.add(ca)
-            used_c.add(cb)
             pa = pts_cache[ca][::-1] if (ea % 2 == 0) else pts_cache[ca]
             pb = pts_cache[cb] if (eb % 2 == 0) else pts_cache[cb][::-1]
             joint = 0.5 * (pa[-1] + pb[0])
@@ -1249,9 +1267,8 @@ def _super_merge_degree2_smooth_g1_primitives(
             dom = work[ca] if work[ca].arc_length() >= work[cb].arc_length() else work[cb]
             assert dom.ribbon is not None
             sup_v = sorted(set(work[ca].supporting_views) | set(work[cb].supporting_views))
-            faired = _bilateral_corner_preserving_fairing(joined, p_scale=dom.pixel_scale, sigma_p=1.2)
             fused = _fit_single_minimal_g1_span(
-                faired,
+                joined,
                 dom.curve_id,
                 dom.pixel_scale,
                 0.5 * (work[ca].width_px + work[cb].width_px),
@@ -1266,6 +1283,11 @@ def _super_merge_degree2_smooth_g1_primitives(
                 pin_end=True,
                 is_closed_loop=False,
             )
+            samples = np.vstack([support.get(work[ca].curve_id, pa), support.get(work[cb].curve_id, pb)])
+            if not _faithful_spline(fused, samples, p_med, False):
+                continue
+            support[fused.curve_id] = samples
+            used_c.update((ca, cb))
             next_work.append(fused)
             merges_round += 1
 
@@ -1637,6 +1659,7 @@ def optimize_g1_outer_boundaries(
     new_g1_prims: list[ParametricCurvePrimitive] = []
     demoted_isolated_short = 0
 
+    member_support: dict[int, np.ndarray] = {}
     for idx_trk, trk in enumerate(chained_tracks):
         len_p_trk = trk.arc_len / p_med
         tot_comp_p = comp_len_p[find_comp(idx_trk)]
@@ -1678,64 +1701,38 @@ def optimize_g1_outer_boundaries(
         opac = float(np.average([m.opacity for m in trk.members], weights=m_lens))
         sup_views = sorted({vw for m in trk.members for vw in m.supporting_views})
 
-        faired = _bilateral_corner_preserving_fairing(
-            trk.pts, p_scale=p_loc, sigma_p=1.20 if trk.is_closed else 1.40
-        )
-        if trk.is_closed:
-            faired[-1] = faired[0].copy()
-        sub_polys, sub_pins = _split_at_localized_sharp_corners(
-            faired,
-            p_loc,
-            is_closed=trk.is_closed,
-            corner_deg=50.0 if trk.is_closed else 48.0,
-            min_prominence_deg=22.0,
-        )
-
-        if trk.is_closed and len(sub_polys) <= 1:
+        sub_polys, _ = _split_at_localized_sharp_corners(
+            trk.pts, p_med, is_closed=trk.is_closed, corner_deg=46.)
+        samples = [_curve_samples(m, p_med) for m in trk.members]
+        # Only links that passed multi-view certification extend the reference cloud.
+        for bridge in trk.bridges:
+            for a, b in zip(bridge, bridge[1:]):
+                stations = max(2, math.ceil(np.linalg.norm(b - a) / (0.5 * p_med)) + 1)
+                samples.append(np.linspace(a, b, stations))
+        support = np.vstack(samples)
+        fitted = []
+        for poly in sub_polys:
+            if len(poly) < 2 or np.linalg.norm(np.diff(poly, axis=0), axis=1).sum() < 1.8 * p_loc:
+                continue
+            closed = trk.is_closed and len(sub_polys) == 1
+            faired = _bilateral_corner_preserving_fairing(poly, p_scale=p_loc, sigma_p=1.)
             prim = _fit_single_minimal_g1_span(
-                sub_polys[0],
-                next_cid,
-                p_loc,
-                w_px,
-                opac,
-                dom.role,
-                sup_views,
-                dom.ribbon,
-                surfel_tree,
-                surfel_normals,
-                has_ply,
-                pin_start=True,
-                pin_end=True,
-                is_closed_loop=True,
-            )
+                faired, next_cid, p_loc, w_px, opac, dom.role, sup_views, dom.ribbon,
+                surfel_tree, surfel_normals, has_ply, pin_start=True, pin_end=True, is_closed_loop=closed)
+            if not _faithful_spline(prim, support, p_med, closed):
+                # Roll back the entire track once, including earlier sub-spans.
+                fitted = [copy.deepcopy(m) for m in trk.members]
+                break
+            fitted.append(prim)
+        for prim in fitted:
+            prim.curve_id = next_cid
+            member_support[next_cid] = support
             new_g1_prims.append(prim)
             next_cid += 1
-        else:
-            for sp_pts, (ps, pe) in zip(sub_polys, sub_pins):
-                if len(sp_pts) < 2 or float(np.linalg.norm(np.diff(sp_pts, axis=0), axis=1).sum()) < 1.8 * p_loc:
-                    continue
-                prim = _fit_single_minimal_g1_span(
-                    sp_pts,
-                    next_cid,
-                    p_loc,
-                    w_px,
-                    opac,
-                    dom.role,
-                    sup_views,
-                    dom.ribbon,
-                    surfel_tree,
-                    surfel_normals,
-                    has_ply,
-                    pin_start=ps or has_corner_neighbor,
-                    pin_end=pe or has_corner_neighbor,
-                    is_closed_loop=False,
-                )
-                new_g1_prims.append(prim)
-                next_cid += 1
 
     # Step 4: Post-Fit Degree-2 Smooth Continuation Super-Merge
     new_g1_prims, super_merged = _super_merge_degree2_smooth_g1_primitives(
-        new_g1_prims, p_med, surfel_tree, surfel_normals, has_ply
+        new_g1_prims, p_med, surfel_tree, surfel_normals, has_ply, member_support
     )
     for idx_r, c_r in enumerate(new_g1_prims):
         c_r.curve_id = next_cid + idx_r
@@ -1758,8 +1755,13 @@ def optimize_g1_outer_boundaries(
             if ra != rb:
                 uf[rb] = ra
 
+        # Snapping both ends of a short line or arc to one node erases its geometry.
+        collapsed = {i for i, c in enumerate(new_g1_prims)
+                     if c.primitive_type in ("LINE_3D", "ARC_3D") and find(2 * i) == find(2 * i + 1)}
         clusters: dict[int, list[int]] = {}
         for ei in range(n_ep):
+            if ei // 2 in collapsed:
+                continue
             clusters.setdefault(find(ei), []).append(ei)
 
         ep_to_nid: dict[int, int] = {}
@@ -1773,6 +1775,8 @@ def optimize_g1_outer_boundaries(
                 ep_to_nid[ei] = nid
 
         for idx_p, c in enumerate(new_g1_prims):
+            if idx_p in collapsed:
+                continue
             nid0 = ep_to_nid[2 * idx_p]
             nid1 = ep_to_nid[2 * idx_p + 1]
             c.start_node_id = nid0
@@ -1809,6 +1813,7 @@ def optimize_g1_outer_boundaries(
                 )
             net.curves[c.curve_id] = c
             net.carriers[kid] = car
+        new_g1_prims = [c for i, c in enumerate(new_g1_prims) if i not in collapsed]
 
     net.rebuild_node_incidence()
     net.sync_endpoints_from_nodes()

@@ -697,6 +697,7 @@ class PersonalizedNPRSceneSession:
         self._is_backbone_lines = []
         self._is_horizons = []
         self._prepared_view = self._prepared_buffers = None
+        foreground_support_net = net if hybrid_image_space else None
         if hybrid_image_space:
             net, self.backbone_prune_stats = prune_network_to_g1_g2_backbone(
                 net, p_med=net.metadata.get("median_pixel_scale"))
@@ -704,14 +705,17 @@ class PersonalizedNPRSceneSession:
             # The renderer owns a network-specific core tree and scale calibration.
             if hor_renderer is not None:
                 hor_renderer = copy(hor_renderer)
-                hor_renderer.bind_network(net)
+                hor_renderer.bind_network(net, foreground_support_net)
         self.net = net
         self.device = device
         self.surface_ply_path = resolve_safe_path(surface_ply_path)
         self.hr = (
             hor_renderer
             if hor_renderer is not None
-            else SurfaceCoupledHorizonRenderer(self.surface_ply_path, net, train_views_for_orientation, device=device)
+            else SurfaceCoupledHorizonRenderer(
+                self.surface_ply_path, net, train_views_for_orientation, device=device,
+                foreground_support_net=foreground_support_net,
+            )
         )
         if hybrid_image_space:
             # Stroke assembly must use the same splinter guard as the weld target bank.

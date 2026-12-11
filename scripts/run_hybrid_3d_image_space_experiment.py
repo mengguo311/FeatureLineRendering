@@ -141,10 +141,14 @@ def _primary_plates(sc, out_dir, art_dir, crop, cam, geom, sh_rgb, res, sess, re
               "[3] Depth-Coupled Image-Space Layer",
               f"[4] Unified Hybrid (snap={res.stats['snapped_endpoints_to_3d']} 3D-IS welds)",
               "[5] Hybrid Arch Pen & Wash", "[6] Hybrid Eastern Baimiao Ink"]
+    panels = [ref, backbone, detail, unified, *styles[:2]]
+    banner = (f"{sc}   |   Slate-teal: soft ink   |   Navy: 3D G1+G2   |   Orange: IS_DEPTH_GEOM"
+              "   |   Green: IS_FLOW_APPEARANCE   |   Purple: IS_SPECULAR_ACCENT")
     figures["decomposition"] = _save_plate(
-        out_dir, art_dir, f"hybrid_decomp_{sc}_full.png", [ref, backbone, detail, unified, *styles[:2]],
-        titles, f"{sc}   |   Slate-teal: soft ink   |   Navy: 3D G1+G2   |   Orange: IS_DEPTH_GEOM   |   Green: IS_FLOW_APPEARANCE"
-                "   |   Purple: IS_SPECULAR_ACCENT")
+        out_dir, art_dir, f"hybrid_decomp_{sc}_full.png", panels, titles, banner)
+    if crop is not None:
+        figures["decomposition_zoom"] = _save_plate(
+            out_dir, art_dir, f"hybrid_decomp_{sc}_zoom.png", panels, titles, banner, crop)
     return figures, svg_info
 
 
@@ -246,11 +250,11 @@ def _turntable(sc, art_dir, sess, camera, train_views):
     return str(dest), summary
 
 
-def _run_scene(sc, device, art_dir, turntable, turntable_only=False, reference_dir=None):
+def _run_scene(sc, device, art_dir, turntable, turntable_only=False, reference_dir=None, graded_root=OUTPUTS):
     bundle, _, crop = _load_scene_and_base_network(sc, device)
     if not bundle.eval_views:
         raise ValueError(f"{sc} has no held-out views")
-    net = CurveNetwork3D.load_package(OUTPUTS / f"cole_2008_graded_{sc}" / "graded_network")
+    net = CurveNetwork3D.load_package(graded_root / f"cole_2008_graded_{sc}" / "graded_network")
     sess = PersonalizedNPRSceneSession(net, bundle.surface_ply_path, bundle.train_views, device,
                                        hybrid_image_space=True)
     if turntable_only:
@@ -297,7 +301,7 @@ def _run_scene(sc, device, art_dir, turntable, turntable_only=False, reference_d
             key: float(np.mean([row[key] for row in scored])) if scored else None for key in METRICS}
         record["held_eval"][variant]["scored_views"] = len(scored)
 
-    baseline = resolve_safe_path(OUTPUTS / "COLE_2008_PURIFIED_GRADING_SUMMARY.json")
+    baseline = resolve_safe_path(graded_root / "COLE_2008_PURIFIED_GRADING_SUMMARY.json")
     if baseline.is_file():
         archived = json.loads(baseline.read_text(encoding="utf-8"))["scenes"].get(sc, {})
         record["full_3d_baseline"] = archived.get("grade_ladder_held_eval", {}).get(COLE_GRADES[-1])
@@ -310,6 +314,7 @@ def _run_scene(sc, device, art_dir, turntable, turntable_only=False, reference_d
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--graded-root", type=Path, default=OUTPUTS)
     parser.add_argument("--scenes", nargs="+", choices=SCENES, default=SCENES)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--artifact-dir", type=Path, default=ARTIFACT_DIR)
@@ -328,7 +333,8 @@ def main():
     art_dir.mkdir(parents=True, exist_ok=True)
     for sc in args.scenes:
         print(f"Running {sc} on {device}", flush=True)
-        _run_scene(sc, device, art_dir, sc in args.turntable_scenes, args.turntable_only, args.reference_png_dir)
+        _run_scene(sc, device, art_dir, sc in args.turntable_scenes, args.turntable_only,
+                   args.reference_png_dir, args.graded_root)
         print(f"Saved {sc} results", flush=True)
 
 

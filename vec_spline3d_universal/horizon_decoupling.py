@@ -220,6 +220,7 @@ class SurfaceCoupledHorizonRenderer:
         net: CurveNetwork3D,
         train_views_for_orientation: list[MultiModalView],
         device: torch.device,
+        foreground_support_net: CurveNetwork3D | None = None,
     ) -> None:
         _validate_training_only_views(train_views_for_orientation)
         self.device = device
@@ -239,9 +240,9 @@ class SurfaceCoupledHorizonRenderer:
         self.surfel_tree = self.rade_model.surfel_tree
         self.surfel_normals = self.rade_model.surfel_normals
 
-        self.bind_network(net)
+        self.bind_network(net, foreground_support_net)
 
-    def bind_network(self, net: CurveNetwork3D) -> None:
+    def bind_network(self, net: CurveNetwork3D, foreground_support_net: CurveNetwork3D | None = None) -> None:
         """Recompute network-specific scale and foreground support for the loaded surface."""
         self.net = net
         self.p_med = max(
@@ -249,7 +250,8 @@ class SurfaceCoupledHorizonRenderer:
             1e-5,
         )
         self.cal = net.stroke_calibration or StrokeCalibrationSpec()
-        _, core_pts, _ = identify_foreground_object_core(net, self.p_med)
+        support = net if foreground_support_net is None else foreground_support_net
+        _, core_pts, _ = identify_foreground_object_core(support, self.p_med)
         self.core_net_tree = cKDTree(core_pts) if len(core_pts) else None
 
         self.core_hull_eq: np.ndarray | None = None

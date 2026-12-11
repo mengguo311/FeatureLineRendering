@@ -950,6 +950,27 @@ class HybridPipelineTests(unittest.TestCase):
             image = renderer.render_personalized_npr_from_plan(paper, plan, .01, supersample=1)
             np.testing.assert_allclose(image[15, 20], color, atol=.02)
 
+    def test_hybrid_session_rebinds_shared_renderer_with_full_foreground_hull(self):
+        net = CurveNetwork3D("hybrid", {i: line(i, COLE_GRADES[0]) for i in range(16)})
+        for cid, offset in ((16, [0., 1., 0.]), (17, [0., 0., 1.])):
+            curve = line(cid, COLE_GRADES[cid - 14])
+            curve.control_points += offset
+            net.curves[cid] = curve
+        for curve in net.curves.values():
+            curve.pixel_scale = .05
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            path = Path(folder) / "surface.ply"
+            write_surface(path)
+            drawable, _ = prune_network_to_g1_g2_backbone(net)
+            device = torch.device("cpu")
+            shared = SurfaceCoupledHorizonRenderer(path, drawable, [], device)
+            session = renderer.PersonalizedNPRSceneSession(
+                net, path, [], device, hor_renderer=shared, hybrid_image_space=True)
+            interior = np.array([[.25, .3, 2.3]])
+            self.assertFalse(shared.is_in_foreground_core(interior, max_dist_p=0., hull_margin_p=0.)[0])
+            self.assertTrue(session.hr.is_in_foreground_core(interior, max_dist_p=0., hull_margin_p=0.)[0])
+            self.assertEqual(set(session.hr.net.curves), set(drawable.curves))
+
     def test_hybrid_session_prunes_g3_g4_g5_caches_is_and_exports_layered_svg(self):
         view, geom, rgb = scene()
         view.w2c = view.c2w = np.eye(4)
@@ -961,6 +982,13 @@ class HybridPipelineTests(unittest.TestCase):
         net = CurveNetwork3D("hybrid", {i: line(i, g) for i, g in enumerate(COLE_GRADES)})
         for c in net.curves.values():
             c.pixel_scale = .05
+        # Connected training detail extends beyond the G1/G2 proximity radius.
+        net.curves[2].control_points[:, 0] = [.5, 3.]
+        net.curves[3].control_points[:, 0] = [3., 5.]
+        net.curves[4].control_points[:, 0] = [10., 11.]
+        detail_roles = {f"DETAIL_{cid}" for cid in (2, 3, 4)}
+        for cid in (2, 3, 4):
+            net.curves[cid].role = f"DETAIL_{cid}"
         style = get_npr_style_preset("ligne_claire_cel")
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
             path = Path(folder) / "surface.ply"
@@ -969,6 +997,10 @@ class HybridPipelineTests(unittest.TestCase):
                 net, path, [], torch.device("cpu"), hybrid_image_space=True, enable_sh_underpainting=False)
             self.assertEqual(set(session.net.curves), {0, 1})
             self.assertIs(session.hr.net, session.net)
+            np.testing.assert_array_equal(
+                session.hr.is_in_foreground_core(np.array([[5., 0., 2.], [11., 0., 2.]])),
+                [True, False])
+            self.assertTrue(all(set(chain.curve_ids) <= {0, 1} for chain in session.chains))
             self.assertEqual(len(net.curves), 5)
             self.assertEqual(session.backbone_prune_stats["dropped_total_curves"], 3)
             self.assertIsNotNone(session.rade_sh_model.shs_t)
@@ -987,6 +1019,10 @@ class HybridPipelineTests(unittest.TestCase):
                 self.assertEqual(other_plan.image_space_ribbon_count, plan.image_space_ribbon_count)
             svg = renderer.export_layered_npr_svg(Path(folder) / "hybrid.svg", plan, style, allowed_root=folder)
             root = ET.parse(svg).getroot()
+            for ribbons in [*plan.ribbons_by_category.values(), plan.xray_ribbons,
+                            plan.glint_ribbons, plan.halo_ribbons]:
+                self.assertTrue(detail_roles.isdisjoint(r.role for r in ribbons))
+            self.assertTrue(detail_roles.isdisjoint(p.get("data-role") for p in root.iter()))
             for name in ("L3_IS_DEPTH_GEOM", "L4_IS_FLOW_APPEARANCE", "L5_IS_SPECULAR_ACCENT"):
                 paths = root.findall(f".//{{*}}g[@id='{name}']/{{*}}path")
                 self.assertTrue(paths, name)

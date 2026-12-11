@@ -19,6 +19,11 @@ from vec_spline3d_universal.cole_line_taxonomy import (
     classify_cole_line_categories,
 )
 from vec_spline3d_universal.g1_boundary_optimizer import (
+    _bundle_g1_boundary_tracks,
+    _chain_and_close_g1_boundaries,
+    _faithful_spline,
+    _split_at_localized_sharp_corners,
+    _super_merge_degree2_smooth_g1_primitives,
     compute_view_dependent_g1_promotions,
     compute_view_dependent_g1_weights,
     identify_foreground_object_core,
@@ -113,15 +118,15 @@ class TestG1BoundaryOptimizer(unittest.TestCase):
             pts_k = np.column_stack([rad * np.cos(ts), rad * np.sin(ts), np.zeros_like(ts)])
             curves[cid] = ParametricCurvePrimitive(
                 curve_id=cid,
-                primitive_type="LINE_3D",
-                control_points=np.vstack([pts_k[0], pts_k[-1]]),
-                knots=clamped_uniform_knots(2, 1),
-                degree=1,
+                primitive_type="ARC_3D",
+                control_points=pts_k[[0, 4, -1]],
+                knots=clamped_uniform_knots(3, 2),
+                degree=2,
                 pixel_scale=p_med,
                 supporting_views=["v0", "v1", "v2"],
                 ribbon=RibbonGeometry(
                     edge_class="SILHOUETTE_CONTOUR",
-                    control_normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                    control_normals=np.tile([0., 0., 1.], (3, 1)),
                     cole_category="EXTERIOR_SILHOUETTE",
                     cole_grade="G1_PRIMARY_CONTOUR",
                     cole_salience=0.90,
@@ -590,17 +595,19 @@ class TestG1BoundaryOptimizer(unittest.TestCase):
         bundle = _make_synthetic_bundle([ring_pts], num_views=5, h=220, w=220)
         _stamp_disk_or_rect_silhouette(bundle, "disk", radius_or_half=rad)
         p_med = bundle.median_pixel_scale
+        controls = np.vstack([ring_pts[::3], ring_pts[-1]])
+        self.assertLess(np.linalg.norm(controls[0] - controls[-1]), 2.6 * p_med)
         c_almost = ParametricCurvePrimitive(
             curve_id=0,
             primitive_type="BSPLINE_3D",
-            control_points=ring_pts[::3],
-            knots=clamped_uniform_knots(len(ring_pts[::3]), 3),
+            control_points=controls,
+            knots=clamped_uniform_knots(len(controls), 3),
             degree=3,
             pixel_scale=p_med,
             supporting_views=["v0", "v1", "v2"],
             ribbon=RibbonGeometry(
                 edge_class="SILHOUETTE_CONTOUR",
-                control_normals=np.tile(np.array([[0.0, 0.0, 1.0]]), (len(ring_pts[::3]), 1)),
+                control_normals=np.tile(np.array([[0.0, 0.0, 1.0]]), (len(controls), 1)),
                 cole_category="EXTERIOR_SILHOUETTE",
                 cole_grade="G1_PRIMARY_CONTOUR",
                 cole_salience=0.95,
@@ -611,6 +618,95 @@ class TestG1BoundaryOptimizer(unittest.TestCase):
         st = optimize_g1_outer_boundaries(net, bundle, ev, self.device)
         self.assertGreaterEqual(st["closed_loop_boundaries"], 1)
         self.assertEqual(st["after_g1_curves"], 1)
+
+    def test_gap_bridging_requires_macro_evidence_for_long_gaps(self):
+        def query(pts, **kwargs):
+            return {"tang_edge_support_cnt": np.full(len(pts), 3), "visible_cnt": np.full(len(pts), 10)}
+
+        for macro, expected_tracks in [(0., 2), (.22, 1)]:
+            curves = [_crease(1, [-20, 0, 0], [0, 0, 0], 1), _crease(2, [12, 0, 0], [32, 0, 0], 1)]
+            tracks, _, _ = _bundle_g1_boundary_tracks(curves, 1.)
+
+            def evidence(pts, *args):
+                return {"hull_bad": np.zeros(len(pts)), "sil_frac": np.full(len(pts), macro),
+                        "occ_frac": np.zeros(len(pts))}
+
+            with patch("vec_spline3d_universal.g1_boundary_optimizer._query_macro_boundary_support", evidence):
+                result, _, _ = _chain_and_close_g1_boundaries(
+                    tracks, 1., SimpleNamespace(query_points=query), None, None, None, None, None)
+            self.assertEqual(len(result), expected_tracks)
+
+    def test_touching_perpendicular_lines_share_corner(self):
+        pts = [np.linspace([-.18, -.18, 0], [.18, -.18, 0], 30),
+               np.linspace([.18, -.18, 0], [.18, .18, 0], 30)]
+        bundle = _make_synthetic_bundle(pts, num_views=6, h=180, w=180)
+        _stamp_disk_or_rect_silhouette(bundle, "rect", .18)
+        curves = {i: _crease(i, seg[0], seg[-1], bundle.median_pixel_scale) for i, seg in enumerate(pts)}
+        for c in curves.values():
+            c.ribbon.cole_grade = "G1_PRIMARY_CONTOUR"
+            c.ribbon.cole_category = "EXTERIOR_SILHOUETTE"
+        net = CurveNetwork3D("corner", curves=curves)
+        optimize_g1_outer_boundaries(net, bundle, GPUViewFieldEvaluator(bundle.train_views, self.device), self.device)
+        a, b = net.curves.values()
+        self.assertTrue(all(c.ribbon.cole_grade == "G1_PRIMARY_CONTOUR" for c in (a, b)))
+        self.assertEqual((a.primitive_type, b.primitive_type), ("LINE_3D", "LINE_3D"))
+        shared = {a.start_node_id, a.end_node_id} & {b.start_node_id, b.end_node_id}
+        self.assertEqual(len(shared), 1)
+        self.assertEqual(net.nodes[shared.pop()].kind, "CORNER")
+
+    def test_multiscale_split_sharp_vertex_and_uniform_ring(self):
+        elbow = np.vstack([np.linspace([-8, 0, 0], [0, 0, 0], 9), np.linspace([0, 1, 0], [0, 8, 0], 8)])
+        pieces, _ = _split_at_localized_sharp_corners(elbow, 1., is_closed=False)
+        self.assertEqual(len(pieces), 2)
+        np.testing.assert_array_equal(pieces[1][0], elbow[8])
+        t = np.linspace(0, 2 * np.pi, 65)
+        ring = np.column_stack([3 * np.cos(t), 3 * np.sin(t), np.zeros_like(t)])
+        pieces, _ = _split_at_localized_sharp_corners(ring, 1., is_closed=True)
+        self.assertEqual(len(pieces), 1)
+
+    def test_gapped_polygon_chords_do_not_become_a_ring(self):
+        # Eight chord directions differ by 45 degrees, with gaps longer than 2.6 pixels.
+        curves = []
+        for i in range(8):
+            t = (i + np.array([0., .72])) * np.pi / 4
+            a, b = np.column_stack([30 * np.cos(t), 30 * np.sin(t), np.zeros_like(t)])
+            curves.append(_crease(i, a, b, 1.))
+        tracks, _, _ = _bundle_g1_boundary_tracks(curves, 1.)
+        result, bridges, closed = _chain_and_close_g1_boundaries(tracks, 1., None, None, None, None, None, None)
+        self.assertEqual((len(result), bridges, closed), (8, 0, 0))
+
+    def test_self_loop_cannot_bridge_a_large_turn(self):
+        # Omitting the final circular sample leaves a seven-pixel gap with
+        # poorly aligned endpoint tangents in this open control polygon.
+        angle = np.linspace(0., 2 * np.pi - .035, 36)[::3]
+        controls = 20 * np.column_stack([np.cos(angle), np.sin(angle), np.zeros_like(angle)])
+        arc = ParametricCurvePrimitive(
+            1, "CUBIC_BSPLINE_3D", controls, clamped_uniform_knots(len(controls), 3), 3)
+        tracks, _, _ = _bundle_g1_boundary_tracks([arc], 1.)
+        result, bridges, closed = _chain_and_close_g1_boundaries(tracks, 1., None, None, None, None, None, None)
+        self.assertEqual((len(result), bridges, closed), (1, 0, 0))
+
+    def test_wide_parallel_tracks_remain_separate(self):
+        for offset, expected in ((2.0, 1), (2.6, 2)):
+            curves = [_crease(0, [0, 0, 0], [20, 0, 0], 1.),
+                      _crease(1, [10, offset, 0], [30, offset, 0], 1.)]
+            tracks, _, _ = _bundle_g1_boundary_tracks(curves, 1.)
+            self.assertEqual(len(tracks), expected)
+
+    def test_super_merge_line_angle_limit(self):
+        for angle in (0, 25, 30, 33):
+            a = math.radians(angle)
+            pair = [_crease(0, [-20, 0, 0], [0, 0, 0], 1.),
+                    _crease(1, [0, 0, 0], [20 * math.cos(a), 20 * math.sin(a), 0], 1.)]
+            curves, _ = _super_merge_degree2_smooth_g1_primitives(pair, 1., None, None, False)
+            self.assertEqual(len(curves), 1 if angle == 0 else 2)
+            self.assertTrue(all(c.primitive_type == "LINE_3D" for c in curves))
+
+    def test_spline_fidelity_checks_curve_interior(self):
+        ctrl = np.array([[0., 0., 0.], [4., 15., 0.], [8., 15., 0.], [12., 0., 0.]])
+        curve = ParametricCurvePrimitive(1, "CUBIC_BSPLINE_3D", ctrl, clamped_uniform_knots(4, 3), 3)
+        self.assertFalse(_faithful_spline(curve, np.linspace(ctrl[0], ctrl[-1], 40), 1., False))
+        self.assertTrue(_faithful_spline(curve, curve.evaluate(100)[1], 1., False))
 
     def test_rejects_held_out_test_views(self) -> None:
         pts = np.linspace([-0.15, 0.0, 0.0], [0.15, 0.0, 0.0], 16)

@@ -672,6 +672,7 @@ def _compose_grid_plate(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Grade purified 3D line networks by Cole et al. (SIGGRAPH 2008).")
+    parser.add_argument("--output-root", type=Path, default=PROJECT_ROOT / "outputs")
     parser.add_argument("--scenes", nargs="+", default=list(DEFAULT_SCENES))
     parser.add_argument(
         "--training-edge-cache",
@@ -691,7 +692,7 @@ def main() -> None:
 
     art_dir = resolve_safe_path(args.artifact_dir)
     art_dir.mkdir(parents=True, exist_ok=True)
-    summary_json = resolve_safe_path(PROJECT_ROOT / "outputs" / "COLE_2008_PURIFIED_GRADING_SUMMARY.json")
+    summary_json = resolve_safe_path(args.output_root / "COLE_2008_PURIFIED_GRADING_SUMMARY.json")
 
     cat_legend = [
         (tuple(int(round(x * 255)) for x in COLE_CATEGORY_COLORS["EXTERIOR_SILHOUETTE"]), "C1 Exterior Silhouette"),
@@ -778,7 +779,7 @@ def main() -> None:
         net.metadata["horizon_decoupling"] = hor_stats
         net.metadata["g1_boundary_optimization"] = g1_opt_stats
 
-        out_dir = resolve_safe_path(PROJECT_ROOT / "outputs" / f"cole_2008_graded_{sc}")
+        out_dir = resolve_safe_path(args.output_root / f"cole_2008_graded_{sc}")
         out_dir.mkdir(parents=True, exist_ok=True)
         net.save_package(out_dir / "graded_network", include_derived=False)
 
