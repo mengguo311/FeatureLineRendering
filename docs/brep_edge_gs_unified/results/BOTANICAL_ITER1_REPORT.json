@@ -1,0 +1,530 @@
+{
+  "ficus": {
+    "raw_v05_count": 6292,
+    "botanical_v07_count": 3840,
+    "short_v05": 3254,
+    "short_v07": 1521,
+    "v05": {
+      "heldout_reproj_chamfer_px": {
+        "mean": 0.977838397026062,
+        "median": 1.0
+      },
+      "heldout_edge_precision_2px": 0.9073280739758802,
+      "heldout_edge_recall_2px": 0.8412098441295852,
+      "heldout_edge_f1_2px": 0.8730188802661245,
+      "heldout_edge_precision_3px": 0.957709592938666,
+      "heldout_edge_recall_3px": 0.9132904802860894,
+      "heldout_edge_f1_3px": 0.9349727630977803
+    },
+    "botanical_v07": {
+      "heldout_reproj_chamfer_px": {
+        "mean": 0.9043306708335876,
+        "median": 1.0
+      },
+      "heldout_edge_precision_2px": 0.9136604152940138,
+      "heldout_edge_recall_2px": 0.8189760535964873,
+      "heldout_edge_f1_2px": 0.8637310996044928,
+      "heldout_edge_precision_3px": 0.9700450343361341,
+      "heldout_edge_recall_3px": 0.8450273867185731,
+      "heldout_edge_f1_3px": 0.903230759120972
+    },
+    "anatomy": {
+      "per_organ": {
+        "Margin / rim": {
+          "count": 1930,
+          "arc_length": 183.96694290541234
+        },
+        "Stem contour": {
+          "count": 16,
+          "arc_length": 15.635203317461333
+        },
+        "Primary midrib": {
+          "count": 207,
+          "arc_length": 28.453382381790764
+        },
+        "Lateral vein": {
+          "count": 1551,
+          "arc_length": 34.65862415959878
+        },
+        "Fold / crease": {
+          "count": 136,
+          "arc_length": 3.2455377343486207
+        }
+      },
+      "perceived_leaves": 207,
+      "residual_blades": 0,
+      "leaves_with_closed_margin_pct": 100.0,
+      "leaves_with_anchored_midrib_pct": 100.0,
+      "petiole_junction_max_gap": 0.0,
+      "lateral_to_midrib_max_gap": 0.0,
+      "vein_margin_overshoot_pct": 0.0,
+      "vein_samples": 22204,
+      "max_exterior_segment_length": 0.0,
+      "nonbarrier_vein_pct": 100.0
+    },
+    "eval_views": [
+      "test_r_1",
+      "test_r_79",
+      "test_r_14",
+      "test_r_99",
+      "test_r_7"
+    ],
+    "reference": "original held-out RGB",
+    "train_views": [
+      "train_r_7",
+      "train_r_96",
+      "train_r_80",
+      "train_r_12",
+      "train_r_14",
+      "train_r_9",
+      "train_r_44",
+      "train_r_97",
+      "train_r_10",
+      "train_r_36",
+      "train_r_6",
+      "train_r_94"
+    ],
+    "short_fragment_reduction": 1733,
+    "detail_entity_id": 88
+  },
+  "brassica": {
+    "raw_v05_count": 8753,
+    "botanical_v07_count": 5053,
+    "short_v05": 4908,
+    "short_v07": 1706,
+    "v05": {
+      "heldout_reproj_chamfer_px": {
+        "mean": 1.0821481943130493,
+        "median": 1.0
+      },
+      "heldout_edge_precision_2px": 0.8861460600591036,
+      "heldout_edge_recall_2px": 0.8515444830610323,
+      "heldout_edge_f1_2px": 0.8685007714603541,
+      "heldout_edge_precision_3px": 0.9310222788483659,
+      "heldout_edge_recall_3px": 0.934802026829506,
+      "heldout_edge_f1_3px": 0.9329083243716045
+    },
+    "botanical_v07": {
+      "heldout_reproj_chamfer_px": {
+        "mean": 1.306747555732727,
+        "median": 1.0
+      },
+      "heldout_edge_precision_2px": 0.8349188203432273,
+      "heldout_edge_recall_2px": 0.8596241920291032,
+      "heldout_edge_f1_2px": 0.8470914117932579,
+      "heldout_edge_precision_3px": 0.900774370908695,
+      "heldout_edge_recall_3px": 0.9330724006886023,
+      "heldout_edge_f1_3px": 0.916638966526597
+    },
+    "anatomy": {
+      "per_organ": {
+        "Margin / rim": {
+          "count": 2804,
+          "arc_length": 207.31500754613327
+        },
+        "Stem contour": {
+          "count": 92,
+          "arc_length": 18.500115542115932
+        },
+        "Primary midrib": {
+          "count": 201,
+          "arc_length": 29.226208353501704
+        },
+        "Lateral vein": {
+          "count": 1498,
+          "arc_length": 54.792104302838375
+        },
+        "Fold / crease": {
+          "count": 458,
+          "arc_length": 13.072950113051737
+        }
+      },
+      "perceived_leaves": 201,
+      "residual_blades": 0,
+      "leaves_with_closed_margin_pct": 100.0,
+      "leaves_with_anchored_midrib_pct": 100.0,
+      "petiole_junction_max_gap": 0.0,
+      "lateral_to_midrib_max_gap": 0.0,
+      "vein_margin_overshoot_pct": 0.0,
+      "vein_samples": 26177,
+      "max_exterior_segment_length": 0.0,
+      "nonbarrier_vein_pct": 100.0
+    },
+    "eval_views": [
+      "test_00",
+      "test_01",
+      "test_02",
+      "test_03",
+      "test_04"
+    ],
+    "reference": "held-out canonical source-model render",
+    "train_views": [
+      "train_00",
+      "train_02",
+      "train_05",
+      "train_08",
+      "train_11",
+      "train_14",
+      "train_16",
+      "train_19",
+      "train_22",
+      "train_25",
+      "train_28",
+      "train_31"
+    ],
+    "short_fragment_reduction": 3202,
+    "detail_entity_id": 4
+  },
+  "cotton_rose": {
+    "raw_v05_count": 0,
+    "botanical_v07_count": 280,
+    "short_v05": 0,
+    "short_v07": 14,
+    "v05": {
+      "heldout_reproj_chamfer_px": {
+        "mean": null,
+        "median": null
+      },
+      "heldout_edge_precision_2px": null,
+      "heldout_edge_recall_2px": 0.0,
+      "heldout_edge_f1_2px": 0.0,
+      "heldout_edge_precision_3px": null,
+      "heldout_edge_recall_3px": 0.0,
+      "heldout_edge_f1_3px": 0.0
+    },
+    "botanical_v07": {
+      "heldout_reproj_chamfer_px": {
+        "mean": 1.7589305639266968,
+        "median": 1.0
+      },
+      "heldout_edge_precision_2px": 0.7903559649721369,
+      "heldout_edge_recall_2px": 0.8589421794089048,
+      "heldout_edge_f1_2px": 0.8232229901850349,
+      "heldout_edge_precision_3px": 0.846605254179461,
+      "heldout_edge_recall_3px": 0.9245189154964611,
+      "heldout_edge_f1_3px": 0.8838483318657652
+    },
+    "anatomy": {
+      "per_organ": {
+        "Margin / rim": {
+          "count": 40,
+          "arc_length": 52.79215649873526
+        },
+        "Stem contour": {
+          "count": 66,
+          "arc_length": 40.36112434402517
+        },
+        "Primary midrib": {
+          "count": 22,
+          "arc_length": 11.019108959909477
+        },
+        "Lateral vein": {
+          "count": 152,
+          "arc_length": 23.00777182993463
+        },
+        "Fold / crease": {
+          "count": 0,
+          "arc_length": 0.0
+        }
+      },
+      "perceived_leaves": 19,
+      "residual_blades": 3,
+      "leaves_with_closed_margin_pct": 100.0,
+      "leaves_with_anchored_midrib_pct": 100.0,
+      "petiole_junction_max_gap": 0.0,
+      "lateral_to_midrib_max_gap": 0.0,
+      "vein_margin_overshoot_pct": 0.0,
+      "vein_samples": 2756,
+      "max_exterior_segment_length": 0.0,
+      "nonbarrier_vein_pct": 100.0
+    },
+    "eval_views": [
+      "test_00",
+      "test_01",
+      "test_02",
+      "test_03",
+      "test_04"
+    ],
+    "reference": "held-out orbit RGB",
+    "train_views": [
+      "train_00",
+      "train_02",
+      "train_05",
+      "train_08",
+      "train_11",
+      "train_14",
+      "train_16",
+      "train_19",
+      "train_22",
+      "train_25",
+      "train_28",
+      "train_31"
+    ],
+    "short_fragment_reduction": -14,
+    "detail_entity_id": 13
+  },
+  "rubber_tree": {
+    "raw_v05_count": 0,
+    "botanical_v07_count": 329,
+    "short_v05": 0,
+    "short_v07": 10,
+    "v05": {
+      "heldout_reproj_chamfer_px": {
+        "mean": null,
+        "median": null
+      },
+      "heldout_edge_precision_2px": null,
+      "heldout_edge_recall_2px": 0.0,
+      "heldout_edge_f1_2px": 0.0,
+      "heldout_edge_precision_3px": null,
+      "heldout_edge_recall_3px": 0.0,
+      "heldout_edge_f1_3px": 0.0
+    },
+    "botanical_v07": {
+      "heldout_reproj_chamfer_px": {
+        "mean": 1.394146203994751,
+        "median": 1.0
+      },
+      "heldout_edge_precision_2px": 0.819245968884961,
+      "heldout_edge_recall_2px": 0.7240751162584047,
+      "heldout_edge_f1_2px": 0.7687261268895358,
+      "heldout_edge_precision_3px": 0.8883960580947458,
+      "heldout_edge_recall_3px": 0.8234649447587453,
+      "heldout_edge_f1_3px": 0.8546990785857482
+    },
+    "anatomy": {
+      "per_organ": {
+        "Margin / rim": {
+          "count": 33,
+          "arc_length": 57.89583410850831
+        },
+        "Stem contour": {
+          "count": 78,
+          "arc_length": 26.367301167149673
+        },
+        "Primary midrib": {
+          "count": 21,
+          "arc_length": 17.216826686657434
+        },
+        "Lateral vein": {
+          "count": 197,
+          "arc_length": 35.935848174571674
+        },
+        "Fold / crease": {
+          "count": 0,
+          "arc_length": 0.0
+        }
+      },
+      "perceived_leaves": 17,
+      "residual_blades": 4,
+      "leaves_with_closed_margin_pct": 100.0,
+      "leaves_with_anchored_midrib_pct": 100.0,
+      "petiole_junction_max_gap": 0.0,
+      "lateral_to_midrib_max_gap": 0.0,
+      "vein_margin_overshoot_pct": 0.0,
+      "vein_samples": 3107,
+      "max_exterior_segment_length": 0.0,
+      "nonbarrier_vein_pct": 100.0
+    },
+    "eval_views": [
+      "test_00",
+      "test_01",
+      "test_02",
+      "test_03",
+      "test_04"
+    ],
+    "reference": "held-out orbit RGB",
+    "train_views": [
+      "train_00",
+      "train_02",
+      "train_05",
+      "train_08",
+      "train_11",
+      "train_14",
+      "train_16",
+      "train_19",
+      "train_22",
+      "train_25",
+      "train_28",
+      "train_31"
+    ],
+    "short_fragment_reduction": -10,
+    "detail_entity_id": 12
+  },
+  "bonsai": {
+    "raw_v05_count": 5078,
+    "botanical_v07_count": 2116,
+    "short_v05": 2942,
+    "short_v07": 783,
+    "v05": {
+      "heldout_reproj_chamfer_px": {
+        "mean": 1.4153555631637573,
+        "median": 1.0
+      },
+      "heldout_edge_precision_2px": 0.8562108462764577,
+      "heldout_edge_recall_2px": 0.8634429326565273,
+      "heldout_edge_f1_2px": 0.8598116820235615,
+      "heldout_edge_precision_3px": 0.9044185787893391,
+      "heldout_edge_recall_3px": 0.9390683739480564,
+      "heldout_edge_f1_3px": 0.9214178412176709
+    },
+    "botanical_v07": {
+      "heldout_reproj_chamfer_px": {
+        "mean": 1.5880742073059082,
+        "median": 1.0
+      },
+      "heldout_edge_precision_2px": 0.8211989289422393,
+      "heldout_edge_recall_2px": 0.7996679579413393,
+      "heldout_edge_f1_2px": 0.8102904388817008,
+      "heldout_edge_precision_3px": 0.8820561394560921,
+      "heldout_edge_recall_3px": 0.8900444631032575,
+      "heldout_edge_f1_3px": 0.8860322962875767
+    },
+    "anatomy": {
+      "per_organ": {
+        "Margin / rim": {
+          "count": 1489,
+          "arc_length": 86.31143799984424
+        },
+        "Stem contour": {
+          "count": 12,
+          "arc_length": 2.801758454678402
+        },
+        "Primary midrib": {
+          "count": 30,
+          "arc_length": 6.570671743736433
+        },
+        "Lateral vein": {
+          "count": 267,
+          "arc_length": 14.1262077563608
+        },
+        "Fold / crease": {
+          "count": 318,
+          "arc_length": 8.820336379393023
+        }
+      },
+      "perceived_leaves": 30,
+      "residual_blades": 0,
+      "leaves_with_closed_margin_pct": 100.0,
+      "leaves_with_anchored_midrib_pct": 100.0,
+      "petiole_junction_max_gap": 0.0,
+      "lateral_to_midrib_max_gap": 0.0,
+      "vein_margin_overshoot_pct": 0.0,
+      "vein_samples": 4521,
+      "max_exterior_segment_length": 0.0,
+      "nonbarrier_vein_pct": 100.0
+    },
+    "eval_views": [
+      "DSCF5805",
+      "DSCF5685",
+      "DSCF5741",
+      "DSCF5621",
+      "DSCF5565"
+    ],
+    "reference": "held-out canonical source-model render",
+    "train_views": [
+      "DSCF5771",
+      "DSCF5582",
+      "DSCF5625",
+      "DSCF5727",
+      "DSCF5610",
+      "DSCF5788",
+      "DSCF5566",
+      "DSCF5705",
+      "DSCF5680",
+      "DSCF5700",
+      "DSCF5856",
+      "DSCF5758"
+    ],
+    "short_fragment_reduction": 2159,
+    "detail_entity_id": 8
+  },
+  "flowers": {
+    "raw_v05_count": 14871,
+    "botanical_v07_count": 5003,
+    "short_v05": 8850,
+    "short_v07": 1867,
+    "v05": {
+      "heldout_reproj_chamfer_px": {
+        "mean": 3.252192497253418,
+        "median": 1.0
+      },
+      "heldout_edge_precision_2px": 0.8536146964142455,
+      "heldout_edge_recall_2px": 0.8351083084074759,
+      "heldout_edge_f1_2px": 0.844260098451751,
+      "heldout_edge_precision_3px": 0.8849735460481554,
+      "heldout_edge_recall_3px": 0.9227361923450628,
+      "heldout_edge_f1_3px": 0.903460442639884
+    },
+    "botanical_v07": {
+      "heldout_reproj_chamfer_px": {
+        "mean": 1.024186372756958,
+        "median": 1.0
+      },
+      "heldout_edge_precision_2px": 0.8958170328016852,
+      "heldout_edge_recall_2px": 0.7299529425212902,
+      "heldout_edge_f1_2px": 0.8044241054757783,
+      "heldout_edge_precision_3px": 0.9423894071622029,
+      "heldout_edge_recall_3px": 0.8366229114671645,
+      "heldout_edge_f1_3px": 0.8863621249832555
+    },
+    "anatomy": {
+      "per_organ": {
+        "Margin / rim": {
+          "count": 2872,
+          "arc_length": 180.2833216641658
+        },
+        "Stem contour": {
+          "count": 10,
+          "arc_length": 2.115188016037657
+        },
+        "Primary midrib": {
+          "count": 155,
+          "arc_length": 22.43155658852676
+        },
+        "Lateral vein": {
+          "count": 1164,
+          "arc_length": 42.43600422400929
+        },
+        "Fold / crease": {
+          "count": 802,
+          "arc_length": 20.753628999841553
+        }
+      },
+      "perceived_leaves": 155,
+      "residual_blades": 0,
+      "leaves_with_closed_margin_pct": 100.0,
+      "leaves_with_anchored_midrib_pct": 100.0,
+      "petiole_junction_max_gap": 0.0,
+      "lateral_to_midrib_max_gap": 0.0,
+      "vein_margin_overshoot_pct": 0.0,
+      "vein_samples": 20018,
+      "max_exterior_segment_length": 0.0,
+      "nonbarrier_vein_pct": 100.0
+    },
+    "eval_views": [
+      "_DSC9160",
+      "_DSC9096",
+      "_DSC9048",
+      "_DSC9064",
+      "_DSC9112"
+    ],
+    "reference": "held-out canonical source-model render",
+    "train_views": [
+      "_DSC9077",
+      "_DSC9130",
+      "_DSC9045",
+      "_DSC9211",
+      "_DSC9186",
+      "_DSC9210",
+      "_DSC9110",
+      "_DSC9166",
+      "_DSC9178",
+      "_DSC9201",
+      "_DSC9174",
+      "_DSC9091"
+    ],
+    "short_fragment_reduction": 6983,
+    "detail_entity_id": 139
+  }
+}
