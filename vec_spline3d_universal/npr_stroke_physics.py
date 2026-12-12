@@ -24,6 +24,7 @@ from .horizon_decoupling import SurfaceCoupledHorizonRenderer
 from .image_space_line_layer import ImageSpaceStroke2D, ImageSpaceLineLayerResult
 from .image_space_selection import SpanOrigin
 from .multimodal_data import MultiModalView
+from .soft_ink_vectorizer import vectorize_soft_detail_ink
 from .npr_style_spec import LevelStrokeRule, PersonalizedNPRStyleSpec
 from .radegs_backend import RaDeGeometryBuffer
 from . render_eval import render_gaussian_bank
@@ -105,8 +106,8 @@ class VisibleStrokeRibbon:
     rasterize: bool = True
     origin: SpanOrigin | None = None
     snapped_3d_endpoints: tuple[bool, bool] = (False, False)
-    # A standalone vector drawing contains no soft ink to supply missing opacity.
     soft_ink_gain: np.ndarray | None = None
+    halo_paths: list[str] | None = field(default=None, init=False, repr=False)
 
     @property
     def raster_alpha(self) -> np.ndarray:
@@ -149,6 +150,9 @@ class ViewStrokePlan:
     soft_detail_style_rgb: tuple[float, float, float] = (.14, .14, .16)
     soft_detail_opacity: float = 0.
     soft_detail_paper_tint: bool = False
+    soft_detail_ribbons: list[VisibleStrokeRibbon] = field(default_factory=list)
+    supersample: int = 3
+    pixel_scale: float = 0.
 
 
 def _deterministic_phase(chain_id: int, pts: np.ndarray) -> float:
@@ -985,6 +989,7 @@ def evaluate_view_stroke_plan(
     """
     plan = ViewStrokePlan(
         scene_name=net.scene_name,
+        pixel_scale=cues.p_med,
         view_name=view.view_name,
         style_name=style_spec.name,
         width=int(view.width),
@@ -1007,6 +1012,10 @@ def evaluate_view_stroke_plan(
             if style_spec.underpaint_mode == "blueprint_dark":
                 plan.soft_detail_style_rgb = (.58, .86, 1.)
                 plan.soft_detail_opacity = .88
+            plan.soft_detail_ribbons = vectorize_soft_detail_ink(
+                plan.soft_detail_ink, plan.soft_detail_depth, plan.soft_detail_dark_rgb,
+                style_rgb=plan.soft_detail_style_rgb, opacity=plan.soft_detail_opacity,
+                paper_tint=plan.soft_detail_paper_tint)
     is_dense_net = len(chains) >= 1200
     p_med = cues.p_med
     R, t = view.w2c[:3, :3], view.w2c[:3, 3]

@@ -152,12 +152,22 @@ def _path_exists_safe(p: Any) -> bool:
         return False
 
 
+def _footprint_samples(net, lengths):
+    points = [
+        c.evaluate(num_samples=14)[1]
+        for cid, c in net.curves.items()
+        if lengths[cid] >= 4.5 and (c.ribbon is None or c.ribbon.cole_grade != "G5_SHADING_MICRODETAIL")
+    ]
+    return np.asarray(points).reshape(-1, 14, 3)
+
+
 def _stamp_network_outer_footprint_contour(
     net: CurveNetwork3D,
     vw: MultiModalView,
     p_med: float,
     d_map: np.ndarray | None,
     border_pad: int = 4,
+    *, samples: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
     """Extract non-border 2D outer envelope contour of visible structural 3D curves (`G1..G4`) in `vw`.
 
@@ -172,36 +182,21 @@ def _stamp_network_outer_footprint_contour(
 
     R, t = vw.w2c[:3, :3], vw.w2c[:3, 3]
     canvas = np.zeros((h, w), dtype=np.uint8)
-    drawn = 0
-
-    for c in net.curves.values():
-        rib = c.ribbon
-        if rib is not None and rib.cole_grade == "G5_SHADING_MICRODETAIL":
-            continue
-        if (c.arc_length() / p_med) < 4.5:
-            continue
-        _, pts, _, _ = c.evaluate(num_samples=14)
-        Xc = pts @ R.T + t[None, :]
-        z = Xc[:, 2]
-        in_z = z > 0.18
-        if int(in_z.sum()) < 2:
-            continue
-        u = vw.fx * (Xc[:, 0] / np.maximum(z, 1e-4)) + vw.cx
-        v = vw.fy * (Xc[:, 1] / np.maximum(z, 1e-4)) + vw.cy
-        vis = in_z & (u >= -8.0) & (u <= w + 7.0) & (v >= -8.0) & (v <= h + 7.0)
-        if d_map is not None:
-            ui = np.clip(np.rint(u).astype(np.int32), 0, w - 1)
-            vi = np.clip(np.rint(v).astype(np.int32), 0, h - 1)
-            dz_bg = d_map[vi, ui]
-            vis = vis & ((dz_bg <= 0.15) | (z <= dz_bg + 6.0 * p_med))
-        if int(vis.sum()) < 2:
-            continue
-        uv = np.column_stack([u[vis], v[vis]])
-        cv2.polylines(canvas, [np.round(uv).astype(np.int32).reshape((-1, 1, 2))], False, 255, 3)
-        drawn += 1
-
-    if drawn < 10:
+    if samples is None:
+        samples = _footprint_samples(net, {i: c.arc_length() / p_med for i, c in net.curves.items()})
+    X = samples @ R.T + t
+    z = X[..., 2]
+    u = vw.fx * (X[..., 0] / np.maximum(z, 1e-4)) + vw.cx
+    v = vw.fy * (X[..., 1] / np.maximum(z, 1e-4)) + vw.cy
+    vis = (z > .18) & (u >= -8.) & (u <= w + 7.) & (v >= -8.) & (v <= h + 7.)
+    uv = np.rint(np.stack((u, v), axis=-1)).astype(np.int32)
+    if d_map is not None:
+        bg = d_map[uv[..., 1].clip(0, h-1), uv[..., 0].clip(0, w-1)]
+        vis &= (bg <= .15) | (z <= bg + 6. * p_med)
+    rows = np.flatnonzero(vis.sum(axis=1) >= 2)
+    if len(rows) < 10:
         return empty_m, empty_f, empty_f, False
+    cv2.polylines(canvas, [uv[i, vis[i]] for i in rows], False, 255, 3)
 
     r_env = max(14, int(round(0.036 * min(h, w))))
     k_env = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_env + 1, 2 * r_env + 1))
@@ -1840,8 +1835,69 @@ def optimize_g1_outer_boundaries(
     }
 
 
-def _smoothstep(edge0: float, edge1: float, x: float) -> float:
-    t = min(1.0, max(0.0, (x - edge0) / (edge1 - edge0)))
+@dataclass(frozen=True)
+class G1ViewSamples:
+    """Static samples for a fixed network and its drawable subset."""
+
+    p_med: float
+    footprint: np.ndarray
+    ids: np.ndarray
+    points: np.ndarray
+    tangents: np.ndarray
+    normals: np.ndarray
+    support: np.ndarray
+    tolerance: np.ndarray
+
+
+def prepare_g1_view_samples(net: CurveNetwork3D, drawable: CurveNetwork3D | None = None) -> G1ViewSamples:
+    curves = net.curves
+    p = max(float(np.median([c.pixel_scale for c in curves.values()])), 1e-6) if curves else 1e-6
+    lengths = {i: c.arc_length() / p for i, c in curves.items()}
+    footprint = _footprint_samples(net, lengths) if len(curves) >= 16 else np.empty((0, 14, 3))
+    excluded = {"CANONICAL_WINDOW_MUNTIN", "CANONICAL_RECTANGLE_EDGE", "CANONICAL_COAXIAL_ARC"}
+    ids, points, tangents, normals, support, tolerance = [], [], [], [], [], []
+    for cid in sorted(curves if drawable is None else drawable.curves):
+        c = curves[cid]
+        r = c.ribbon
+        if r is None or c.role in excluded:
+            continue
+        g2 = r.cole_grade == "G2_STRUCTURAL_CREASE"
+        if g2:
+            if lengths[cid] < (6.0 if r.is_support_contact else 6.5):
+                continue
+        elif not (
+            r.cole_grade == "G4_MATERIAL_ALBEDO" and r.photometric_stationarity >= 0.34 and lengths[cid] >= 8
+        ):
+            continue
+        _, pts, tangent, _, _ = c.evaluate_darboux_frame(num_samples=11)
+        ids.append(c.curve_id)
+        points.append(pts)
+        tangents.append(tangent)
+        support.append(g2 and r.is_support_contact)
+        tolerance.append(4.8 if g2 else 3.8)
+        if (
+            g2
+            and r.face_normal_pos is not None
+            and r.face_normal_neg is not None
+            and max(r.planar_dihedral_deg, r.dihedral_deg) >= 30
+        ):
+            normals.append((r.face_normal_pos, r.face_normal_neg))
+        else:
+            normals.append(np.zeros((2, 3)))
+    return G1ViewSamples(
+        p,
+        footprint,
+        np.asarray(ids),
+        np.asarray(points),
+        np.asarray(tangents),
+        np.asarray(normals, float),
+        np.asarray(support, float),
+        np.asarray(tolerance),
+    )
+
+
+def _smoothstep(edge0, edge1, x):
+    t = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
 
 
@@ -1850,159 +1906,105 @@ def compute_view_dependent_g1_weights(
     view: MultiModalView,
     geom_b: Any | None = None,
     hr: Any | None = None,
+    *,
+    samples: G1ViewSamples | None = None,
 ) -> dict[int, float]:
-    """Weight visible creases and material boundaries using camera pose, projected geometry, depth and alpha."""
-    if not net.curves:
+    """Evaluate all camera-dependent probes in curve × sample arrays."""
+    s = samples if samples is not None else prepare_g1_view_samples(net)
+    if not len(s.ids):
         return {}
-
-    p_med = max(float(np.median([c.pixel_scale for c in net.curves.values()])), 1e-6)
-    excluded_roles = ("CANONICAL_WINDOW_MUNTIN", "CANONICAL_RECTANGLE_EDGE", "CANONICAL_COAXIAL_ARC")
-
-    cand_curves: list[ParametricCurvePrimitive] = []
-    pts_chunks: list[np.ndarray] = []
-    tng_chunks: list[np.ndarray] = []
-    slices: list[tuple[int, int]] = []
-    off = 0
-    S_v = 11
-
-    for cid in sorted(net.curves.keys()):
-        c = net.curves[cid]
-        rib = c.ribbon
-        if rib is None or c.role in excluded_roles:
-            continue
-        len_p = c.arc_length() / p_med
-        if rib.cole_grade == "G2_STRUCTURAL_CREASE" and len_p >= (6.0 if rib.is_support_contact else 6.5):
-            pass
-        elif rib.cole_grade == "G4_MATERIAL_ALBEDO" and rib.photometric_stationarity >= 0.34 and len_p >= 8.0:
-            pass
-        else:
-            continue
-        _, pts_c, tng_c, _, _ = c.evaluate_darboux_frame(num_samples=S_v)
-        cand_curves.append(c)
-        pts_chunks.append(pts_c)
-        tng_chunks.append(tng_c)
-        slices.append((off, off + len(pts_c)))
-        off += len(pts_c)
-
-    if not cand_curves:
-        return {}
-
-    pts_all = np.concatenate(pts_chunks, axis=0)
+    p = s.p_med
     h, w = int(view.height), int(view.width)
     R, t = view.w2c[:3, :3], view.w2c[:3, 3]
-    depth_map = geom_b.depth if geom_b is not None else view.depth
-    alpha_map = geom_b.alpha if geom_b is not None else view.alpha
-
+    depth = geom_b.depth if geom_b is not None else view.depth
+    alpha = geom_b.alpha if geom_b is not None else view.alpha
+    X = s.points @ R.T + t
+    z = X[..., 2]
+    u = view.fx * (X[..., 0] / np.maximum(z, 1e-4)) + view.cx
+    v = view.fy * (X[..., 1] / np.maximum(z, 1e-4)) + view.cy
+    ui = np.clip(np.rint(u).astype(int), 0, w - 1)
+    vi = np.clip(np.rint(v).astype(int), 0, h - 1)
+    valid = (z > 0.18) & (u >= 2) & (u <= w - 3) & (v >= 2) & (v <= h - 3)
     if hr is not None and geom_b is not None:
-        is_occ_all, _ = hr.compute_point_occlusion_and_ndotv(pts_all, view, geom_b)
-    else:
-        Xc_all = pts_all @ R.T + t[None, :]
-        z_all = Xc_all[:, 2]
-        is_occ_all = z_all <= 0.18
-        if depth_map is not None:
-            u_a = np.clip(np.rint(view.fx * Xc_all[:, 0] / np.maximum(z_all, 1e-4) + view.cx).astype(np.int32), 0, w - 1)
-            v_a = np.clip(np.rint(view.fy * Xc_all[:, 1] / np.maximum(z_all, 1e-4) + view.cy).astype(np.int32), 0, h - 1)
-            d_at = np.asarray(depth_map, dtype=np.float32)[v_a, u_a]
-            is_occ_all = is_occ_all | ((d_at > 0.15) & (z_all > d_at + 6.0 * p_med))
+        occ, _ = hr.compute_point_occlusion_and_ndotv(s.points.reshape(-1, 3), view, geom_b)
+        valid &= ~occ.reshape(valid.shape)
+    elif depth is not None:
+        d = np.asarray(depth, np.float32)[vi, ui]
+        valid &= ~((d > 0.15) & (z > d + 6.0 * p))
+    keep = valid.sum(axis=1) >= 3
+    if not keep.any():
+        return {}
 
-    env_m, env_tx, env_ty, has_env = _stamp_network_outer_footprint_contour(net, view, p_med, depth_map)
-    if has_env:
-        dt_env, near_env = distance_transform_edt(~env_m, return_indices=True)
-        tx_env = env_tx[near_env[0], near_env[1]]
-        ty_env = env_ty[near_env[0], near_env[1]]
-    else:
-        dt_env = tx_env = ty_env = None
+    # Sort the short rows once per statistic. Invisible samples sort last.
+    count = valid.sum(axis=1).clip(min=1)
+    rows = np.arange(len(count))
 
-    cos_32 = math.cos(math.radians(32.0))
-    cos_18 = math.cos(math.radians(18.0))
-    weights: dict[int, float] = {}
-    d_arr = np.asarray(depth_map, dtype=np.float32) if depth_map is not None else None
-    a_arr = np.asarray(alpha_map, dtype=np.float32) if alpha_map is not None else None
+    def quantile(values, q=0.5):
+        ordered = np.sort(np.where(valid, values, np.inf), axis=1)
+        pos = (count - 1) * q
+        lo = pos.astype(int)
+        a, b = ordered[rows, lo], ordered[rows, np.ceil(pos).astype(int)]
+        return np.where(keep, a, 0.0) * (1.0 - (pos - lo)) + np.where(keep, b, 0.0) * (pos - lo)
 
-    for idx, c in enumerate(cand_curves):
-        rib = c.ribbon
-        assert rib is not None
-        s0, s1 = slices[idx]
-        pts_c = pts_chunks[idx]
-        tng_c = tng_chunks[idx]
-        Xc = pts_c @ R.T + t[None, :]
-        z = Xc[:, 2]
-        u = view.fx * (Xc[:, 0] / np.maximum(z, 1e-4)) + view.cx
-        v = view.fy * (Xc[:, 1] / np.maximum(z, 1e-4)) + view.cy
-        in_f = (~is_occ_all[s0:s1]) & (z > 0.18) & (u >= 2.0) & (u <= w - 3.0) & (v >= 2.0) & (v <= h - 3.0)
-        if int(in_f.sum()) < 3:
-            continue
+    def probe(field, x, y):
+        # OpenCV limits each output dimension to SHRT_MAX.
+        def block(i):
+            return cv2.remap(
+                field,
+                x[i : i + 16000].astype(np.float32),
+                y[i : i + 16000].astype(np.float32),
+                cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
 
-        pts_v = pts_c[in_f]
-        tng_v = tng_c[in_f]
-        xv = Xc[in_f]
-        zv = z[in_f]
-        uv_x = u[in_f]
-        uv_y = v[in_f]
+        if len(x) <= 16000:
+            return block(0)
+        return np.concatenate([block(i) for i in range(0, len(x), 16000)])
 
-        Tc = tng_v @ R.T
-        du = view.fx * (Tc[:, 0] / zv - xv[:, 0] * Tc[:, 2] / (zv * zv))
-        dv = view.fy * (Tc[:, 1] / zv - xv[:, 1] * Tc[:, 2] / (zv * zv))
-        tn2 = np.hypot(du, dv)
-        tu_x = np.where(tn2 > 1e-6, du / np.maximum(tn2, 1e-6), 1.0)
-        tu_y = np.where(tn2 > 1e-6, dv / np.maximum(tn2, 1e-6), 0.0)
+    T = s.tangents @ R.T
+    zv = np.maximum(z, 0.18)
+    du = view.fx * (T[..., 0] / zv - X[..., 0] * T[..., 2] / (zv * zv))
+    dv = view.fy * (T[..., 1] / zv - X[..., 1] * T[..., 2] / (zv * zv))
+    length = np.hypot(du, dv)
+    tx = np.where(length > 1e-6, du / np.maximum(length, 1e-6), 1.0)
+    ty = np.where(length > 1e-6, dv / np.maximum(length, 1e-6), 0.0)
+    weights = s.support
+    env, ex, ey, present = _stamp_network_outer_footprint_contour(net, view, p, depth, samples=s.footprint)
+    if present:
+        dt, near = distance_transform_edt(~env, return_indices=True)
+        ij = tuple(near[:, vi, ui])
+        alignment = np.abs(tx * ex[ij] + ty * ey[ij])
+        perimeter = _smoothstep(s.tolerance + 2.2, s.tolerance - 1.2, quantile(probe(dt, u, v), 0.65))
+        perimeter *= _smoothstep(math.cos(math.radians(32)), math.cos(math.radians(18)), quantile(alignment))
+        weights = np.maximum(weights, perimeter)
 
-        # Criterion A: Lies directly on the 2D outer object footprint perimeter in `view`
-        w_env = 0.0
-        if dt_env is not None and tx_env is not None and ty_env is not None:
-            ui = np.clip(np.rint(uv_x).astype(np.int32), 0, w - 1)
-            vi = np.clip(np.rint(uv_y).astype(np.int32), 0, h - 1)
-            d_e = cv2.remap(dt_env, uv_x.astype(np.float32)[:, None], uv_y.astype(np.float32)[:, None],
-                             cv2.INTER_LINEAR).ravel()
-            dot_e = np.abs(tu_x * tx_env[vi, ui] + tu_y * ty_env[vi, ui])
-            tol_px = 3.8 if rib.cole_grade == "G4_MATERIAL_ALBEDO" else 4.8
-            w_env = _smoothstep(tol_px + 2.2, max(0.5, tol_px - 1.2), float(np.percentile(d_e, 65)))
-            w_env *= _smoothstep(cos_32, cos_18, float(np.median(dot_e)))
+    rays = view.cam_center - s.points
+    rays /= np.maximum(np.linalg.norm(rays, axis=2, keepdims=True), 1e-9)
+    dots = rays @ s.normals.transpose(0, 2, 1)
+    a, b = quantile(dots[..., 0]), quantile(dots[..., 1])
+    facing = _smoothstep(0.06, 0.22, np.maximum(a, b)) * _smoothstep(0.16, -0.02, np.minimum(a, b))
+    if np.any(facing > 0):
+        dx, dy = -5.2 * ty, 5.2 * tx
+        x, y = np.c_[u + dx, u - dx], np.c_[v + dy, v - dy]
 
-        is_g2 = rib.cole_grade == "G2_STRUCTURAL_CREASE"
-        w_sup = float(is_g2 and rib.is_support_contact)
-        w_poly = 0.0
-        if is_g2 and (
-            rib.face_normal_pos is not None
-            and rib.face_normal_neg is not None
-            and max(float(rib.planar_dihedral_deg), float(rib.dihedral_deg)) >= 30.0
-        ):
-            n1 = np.asarray(rib.face_normal_pos, dtype=np.float64)
-            n2 = np.asarray(rib.face_normal_neg, dtype=np.float64)
-            v_ray = view.cam_center[None, :] - pts_v
-            v_ray /= np.maximum(np.linalg.norm(v_ray, axis=1, keepdims=True), 1e-9)
-            d1 = float(np.median(v_ray @ n1))
-            d2 = float(np.median(v_ray @ n2))
-            w_norm = _smoothstep(0.06, 0.22, max(d1, d2)) * _smoothstep(0.16, -0.02, min(d1, d2))
-            if w_norm > 0:
-                # Bilinear probes avoid pixel-boundary jumps as the camera orbits.
-                dx, dy = -5.2 * tu_y, 5.2 * tu_x
+        def sides(field):
+            left, right = np.hsplit(probe(np.asarray(field, np.float32), x, y), 2)
+            return np.minimum(left, right), np.maximum(left, right)
 
-                def sides(field: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-                    xy = np.stack([uv_x + dx, uv_x - dx]).astype(np.float32)
-                    yy = np.stack([uv_y + dy, uv_y - dy]).astype(np.float32)
-                    values = cv2.remap(field, xy, yy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                    return np.minimum(*values), np.maximum(*values)
-
-                w_step = float(d_arr is None and a_arr is None)
-                if a_arr is not None:
-                    low, high = sides(a_arr)
-                    w_step = _smoothstep(0.16, 0.65, float(np.median(high - low)))
-                if d_arr is not None:
-                    near, far = sides(d_arr)
-                    near_fit = _smoothstep(7.0, 2.0, float(np.median((near - zv) / p_med)))
-                    depth_step = _smoothstep(1.0, 4.0, float(np.median((far - zv) / p_med)))
-                    # Zero-depth void may be the near sample. Confirm that its
-                    # opposite side actually agrees with the curve's depth.
-                    void = _smoothstep(2.0, 0.0, float(np.median(near / p_med)))
-                    far_fit = _smoothstep(7.0, 2.0, float(np.median(np.abs(far - zv) / p_med)))
-                    gap = _smoothstep(1.0, 4.0, float(np.median((far - near) / p_med)))
-                    w_step = max(w_step, near_fit * depth_step * gap, void * far_fit)
-                w_poly = w_norm * w_step
-        weight = max(w_env, w_sup, w_poly)
-        if weight > 0.01:
-            weights[int(c.curve_id)] = round(weight, 4)
-    return weights
+        step = float(depth is None and alpha is None)
+        if alpha is not None:
+            low, high = sides(alpha)
+            step = _smoothstep(0.16, 0.65, quantile(high - low))
+        if depth is not None:
+            near, far = sides(depth)
+            near_fit = _smoothstep(7.0, 2.0, quantile((near - z) / p))
+            depth_step = _smoothstep(1.0, 4.0, quantile((far - z) / p))
+            void = _smoothstep(2.0, 0.0, quantile(near / p))
+            far_fit = _smoothstep(7.0, 2.0, quantile(np.abs(far - z) / p))
+            gap = _smoothstep(1.0, 4.0, quantile((far - near) / p))
+            step = np.maximum(step, np.maximum(near_fit * depth_step * gap, void * far_fit))
+        weights = np.maximum(weights, facing * step)
+    return {int(s.ids[i]): round(float(weights[i]), 4) for i in np.flatnonzero(keep & (weights > 0.01))}
 
 
 def compute_view_dependent_g1_promotions(

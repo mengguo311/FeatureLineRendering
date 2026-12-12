@@ -36,7 +36,9 @@ from vec_spline3d_universal.image_space_line_layer import (
     ImageSpaceLineConfig, _get_c2l50_boundary, rasterize_image_space_strokes_mask,
 )
 from vec_spline3d_universal.image_space_selection import SELECTION_MODES
-from vec_spline3d_universal.npr_layered_renderer import PersonalizedNPRSceneSession, export_layered_npr_svg
+from vec_spline3d_universal.npr_layered_renderer import (
+    PersonalizedNPRSceneSession, export_layered_npr_svg, plan_ink_mask, render_plan_ink,
+)
 from vec_spline3d_universal.npr_style_spec import SIGNATURE_NPR_PRESET_ORDER, get_npr_style_preset
 from vec_spline3d_universal.render_eval import score_projected_edges
 from vec_spline3d_universal.schema import COLE_GRADES, CurveNetwork3D, _atomic_output, resolve_safe_path
@@ -61,6 +63,7 @@ def _u8(image):
 
 
 def _predictions(res):
+    """Style-independent extraction diagnostics retained for paired H7 comparisons."""
     backbone = res.backbone_cov_mask
     geom_flow = [s for s in res.strokes if s.layer != "IS_SPECULAR_ACCENT"]
     hybrid = backbone | rasterize_image_space_strokes_mask(geom_flow, *backbone.shape)
@@ -100,14 +103,14 @@ def _save_plate(out_dir, art_dir, filename, images, titles, banner, crop=None):
     return str(dest)
 
 
-def _primary_plates(sc, out_dir, art_dir, crop, cam, geom, sh_rgb, res, sess, ref_rgb):
+def _primary_plates(sc, out_dir, art_dir, crop, cam, geom, sh_rgb, res, sess, ref_rgb, arch_render):
     buffers = dict(geom_buf=geom, sh_rgb_buf=sh_rgb, supersample=3)
     baseline, _ = sess.render_view(cam, _build_equal_width_baseline_spec(), **buffers)
     styles = []
     svg_info = {}
     for name in SIGNATURE_NPR_PRESET_ORDER:
         spec = get_npr_style_preset(name)
-        image, plan = sess.render_view(cam, spec, **buffers)
+        image, plan = arch_render if name == "arch_pen_wash" else sess.render_view(cam, spec, **buffers)
         styles.append(_u8(image))
         if name == "arch_pen_wash":
             svg = export_layered_npr_svg(out_dir / f"{sc}_{cam.view_name}_hybrid_arch.svg",
@@ -279,6 +282,11 @@ def _run_scene(sc, device, art_dir, turntable, turntable_only=False, reference_d
         geom, sh_rgb = sess.prepare_view_buffers(cam, bg_val=.97)
         res = sess.get_image_space_layer(cam, geom, sh_rgb)
         predictions = _predictions(res)
+        # Evaluate the exact plan exported below, including its visibility,
+        # soft gain and depth-gated knockouts. Keep H7 extraction metrics separate.
+        arch_render = sess.render_view(cam, get_npr_style_preset("arch_pen_wash"),
+                                       geom_buf=geom, sh_rgb_buf=sh_rgb, supersample=3)
+        predictions["arch_pen_wash_ink"] = plan_ink_mask(_u8(render_plan_ink(arch_render[1])))
         distant = distance_transform_edt(~res.fg_core_mask) > 4.
         record.setdefault("foreground_audit", {})[cam.view_name] = {
             "distant_pixels": int(distant.sum()),
@@ -290,6 +298,8 @@ def _run_scene(sc, device, art_dir, turntable, turntable_only=False, reference_d
             target = _original_png_reference(reference_dir, cam, sess.image_space_config)
             row = score_projected_edges(predictions["hybrid_all_layers"], target)
             scores["original_png_hybrid_all_layers"].append(row)
+            scores["original_png_arch_pen_wash_ink"].append(score_projected_edges(
+                predictions["arch_pen_wash_ink"], target))
             record.setdefault("original_png_views", {})[cam.view_name] = row
         for variant, mask in predictions.items():
             scores[variant].append(score_projected_edges(mask, vw.edge_mask, vw.edge_dt))
@@ -297,7 +307,7 @@ def _run_scene(sc, device, art_dir, turntable, turntable_only=False, reference_d
             extraction[key].append(value)
         if idx == 0:
             record["figures"], record["layered_svg"] = _primary_plates(
-                sc, out_dir, art_dir, crop, cam, geom, sh_rgb, res, sess, vw.rgb)
+                sc, out_dir, art_dir, crop, cam, geom, sh_rgb, res, sess, vw.rgb, arch_render)
     record["mean_extraction"] = {key: float(np.mean(values)) for key, values in extraction.items()}
     record["held_eval"] = {}
     for variant, rows in scores.items():

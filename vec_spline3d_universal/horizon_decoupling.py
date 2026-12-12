@@ -318,9 +318,11 @@ class SurfaceCoupledHorizonRenderer:
         p = self.p_med
         depth_map = geom.depth
         alpha_map = geom.alpha
-        max_d_5 = maximum_filter(depth_map, size=5)
-        min_d_5 = minimum_filter(np.where(depth_map > 0.15, depth_map, 1e6), size=5)
-        min_a_5 = minimum_filter(alpha_map, size=5)
+        # Flat rectangular extrema, with the same half-sample reflection as ndimage.
+        kernel = np.ones((5, 5), np.uint8)
+        max_d_5 = cv2.dilate(depth_map, kernel, borderType=cv2.BORDER_REFLECT)
+        min_d_5 = cv2.erode(np.where(depth_map > 0.15, depth_map, 1e6), kernel, borderType=cv2.BORDER_REFLECT)
+        min_a_5 = cv2.erode(alpha_map, kernel, borderType=cv2.BORDER_REFLECT)
         smooth_solid = (min_a_5 > 0.94) & (max_d_5 > 0.2) & ((max_d_5 - min_d_5) < 6.5 * p)
 
         R, t = view.w2c[:3, :3], view.w2c[:3, 3]
@@ -340,7 +342,7 @@ class SurfaceCoupledHorizonRenderer:
         v_vec /= np.maximum(np.linalg.norm(v_vec, axis=1, keepdims=True), 1e-9)
         ndotv = np.sum(g_nrm * v_vec, axis=1)
 
-        max_a_5 = maximum_filter(alpha_map, size=5)
+        max_a_5 = cv2.dilate(alpha_map, kernel, borderType=cv2.BORDER_REFLECT)
         is_occ = np.zeros(n_pts, dtype=bool)
         idx_f = np.flatnonzero(in_f)
         if len(idx_f) > 0:

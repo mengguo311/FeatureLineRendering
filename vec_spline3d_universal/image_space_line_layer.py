@@ -9,7 +9,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from functools import lru_cache, wraps
+from functools import lru_cache
 from inspect import getattr_static
 from types import SimpleNamespace
 from typing import Any
@@ -20,6 +20,7 @@ from scipy.ndimage import distance_transform_edt, label, maximum_filter, minimum
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
+from .c2l50_boundary import _parallel_profile_fitter
 from .g2_wireframe_optimizer import promote_and_regularize_architectural_g2_frames
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
 from .image_space_selection import (
@@ -98,7 +99,7 @@ class ImageSpaceLineConfig:
     enable_clutter_indication: bool = True
     enable_macro_backbone_mode: bool = True
     enable_soft_c2l50_detail: bool = True
-    c2l_code_dir: str = "/home/u00134/3dgs_line/gaer_rade_depth_lift_v01/reproduction/radegs_c2l50_multiview05_v01"
+    c2l_code_dir: str = ""
     soft_detail_eval_thresh: float = 0.24
     enable_backbone_dedup_purify: bool = True
     selection_mode: str = "h7"
@@ -153,34 +154,12 @@ class ImageSpaceLineLayerResult:
     soft_detail_dark_rgb: np.ndarray | None = None
 
 
-def _parallel_profile_fitter(fit_profiles):
-    """Batch independent C2L50 ridge fits while retaining full-frame sampling coordinates."""
-    @wraps(fit_profiles)
-    def fit(rgb, field, ridge, cfg):
-        if ridge.size < 262144 or np.count_nonzero(ridge) < 8192:
-            return fit_profiles(rgb, field, ridge, cfg)
-
-        # Only partition the ownership of ridge centers. Every fit still samples the
-        # original RGB and tensor field, including neighbors across partition edges.
-        def fit_rows(bounds):
-            start, stop = bounds
-            owned = np.zeros_like(ridge)
-            owned[start:stop] = ridge[start:stop]
-            return fit_profiles(rgb, field, owned, cfg)
-
-        edges = np.linspace(0, len(ridge), 5, dtype=int)
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            pieces = list(pool.map(fit_rows, zip(edges[:-1], edges[1:])))
-        # offsets is the common 1-D sampling stencil. All other profile arrays
-        # have one row per ridge, in the detector's original row-major order.
-        return {key: value if key == "offsets" else np.concatenate([part[key] for part in pieces])
-                for key, value in pieces[0].items()}
-    return fit
-
-
 @lru_cache(maxsize=8)
 def _get_c2l50_boundary(c2l_code_dir: str):
     """Load the configured detector without changing the process module search path."""
+    if c2l_code_dir == "":
+        from . import c2l50_boundary
+        return c2l50_boundary
     try:
         source = resolve_safe_path(resolve_safe_path(c2l_code_dir) / "boundary.py")
         if not source.is_file():
@@ -717,13 +696,17 @@ def background_creases_in_view(centers, hr, view, geom, cfg):
     return set(ids[valid][~near])
 
 
-def project_3d_backbone_polylines(net, hr, view, geom_buf, device, config=None, *, horizon_prims=None, stabilize_horizons=None, selected_backbone=None):
+def project_3d_backbone_polylines(net, hr, view, geom_buf, device, config=None, *,
+                                    horizon_prims=None, stabilize_horizons=None, selected_backbone=None,
+                                    static_bank=None):
     """Project ordered samples on CPU, breaking paths at each culled sample."""
     view = _camera(view, geom_buf.depth.shape)
     cfg = config or ImageSpaceLineConfig()
     backbone = drawable_backbone(net, hr, cfg) if selected_backbone is None else selected_backbone
-    bank = backbone.to_line_gaussians(color_mode="ink")
-    bank["sample_index"] = np.arange(len(bank["means"]))
+    bank = static_bank
+    if bank is None:
+        bank = backbone.to_line_gaussians(color_mode="ink")
+        bank["sample_index"] = np.arange(len(bank["means"]))
     visible = hr.filter_static_bank_for_view(bank, view, geom_buf)
     uv, z, inside = _project(visible["means"], view)
     lines = []

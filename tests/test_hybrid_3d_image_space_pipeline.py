@@ -993,8 +993,10 @@ class HybridPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
             path = Path(folder) / "surface.ply"
             write_surface(path)
+            # Exercise all discrete IS layers in the absence of continuous surface ink.
             session = renderer.PersonalizedNPRSceneSession(
-                net, path, [], torch.device("cpu"), hybrid_image_space=True, enable_sh_underpainting=False)
+                net, path, [], torch.device("cpu"), hybrid_image_space=True, enable_sh_underpainting=False,
+                image_space_config=ImageSpaceLineConfig(enable_soft_c2l50_detail=False))
             self.assertEqual(set(session.net.curves), {0, 1})
             self.assertIs(session.hr.net, session.net)
             np.testing.assert_array_equal(
