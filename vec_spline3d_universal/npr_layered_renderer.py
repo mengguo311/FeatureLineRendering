@@ -323,10 +323,11 @@ def _rasterize_ribbon_onto_canvas(
     left_pts = pts_loc + rad_ss[:, None] * n2d
     right_pts = pts_loc - rad_ss[:, None] * n2d
 
+    raster_alpha = rib.raster_alpha
     for s_i in range(0, m - 1, span_step):
         e_i = min(m - 1, s_i + span_step)
         sl = slice(s_i, e_i + 1)
-        a_mean = float(np.mean(rib.alpha[sl]))
+        a_mean = float(np.mean(raster_alpha[sl]))
         if a_mean <= 0.02:
             continue
         c_mean = np.mean(rib.rgb[sl], axis=0).astype(np.float32)
@@ -547,8 +548,15 @@ def export_layered_npr_svg(
     halo_ids = {id(rib) for rib in stroke_plan.halo_ribbons}
 
     def provenance(rib):
-        return {"data-source": "image_space_depth" if str(rib.role).startswith("IMAGE_SPACE_") else "3d_vector",
-                "data-depth-med": f"{float(np.median(rib.depth)):.4f}"}
+        attributes = {"data-source": "image_space_depth" if str(rib.role).startswith("IMAGE_SPACE_") else "3d_vector",
+                      "data-depth-med": f"{float(np.median(rib.depth)):.4f}"}
+        if rib.origin is not None:
+            origin = rib.origin
+            attributes.update({"data-kind": origin.source, "data-parent": str(origin.parent),
+                               "data-span": f"{origin.start} {origin.stop}", "data-selection": origin.decision,
+                               "data-welded": " ".join(str(int(x)) for x in rib.snapped_3d_endpoints),
+                               "data-rasterized": str(int(rib.rasterize))})
+        return attributes
 
     def _emit_ribbon_group(group_id: str, ribbons: list[VisibleStrokeRibbon], emit_halo: bool = False) -> None:
         g_el = ET.SubElement(svg_el, "g", attrib={"id": group_id})
@@ -827,7 +835,7 @@ class PersonalizedNPRSceneSession:
         """Reuse the projection and extraction across styles sharing the rendered buffers."""
         key = self._is_cache_key
         same_geometry = key is not None and key[0] is geom_buf and key[1] is view
-        if same_geometry and key[2] is sh_rgb_buf:
+        if same_geometry and key[2] is sh_rgb_buf and key[3] == self.image_space_config.selection_mode:
             return self._is_cache_result
         if not same_geometry:
             horizons = []
@@ -853,7 +861,8 @@ class PersonalizedNPRSceneSession:
             view, geom_buf, sh_rgb_buf, lines, self.hr, config=self.image_space_config,
             temporal_state=self._temporal_state)
         self._is_backbone_lines, self._is_horizons = lines, horizons
-        self._is_cache_key, self._is_cache_result = (geom_buf, view, sh_rgb_buf), result
+        self._is_cache_key = (geom_buf, view, sh_rgb_buf, self.image_space_config.selection_mode)
+        self._is_cache_result = result
         return result
 
     def prepare_view_buffers(

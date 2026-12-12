@@ -32,7 +32,10 @@ from scripts.run_personalized_npr_showcase import (
     _crop_and_resize_u8, _make_split_ref_vs_baseline,
 )
 from scripts.run_three_directions_experiment import _atomic_merge_summary_json
-from vec_spline3d_universal.image_space_line_layer import _get_c2l50_boundary, rasterize_image_space_strokes_mask
+from vec_spline3d_universal.image_space_line_layer import (
+    ImageSpaceLineConfig, _get_c2l50_boundary, rasterize_image_space_strokes_mask,
+)
+from vec_spline3d_universal.image_space_selection import SELECTION_MODES
 from vec_spline3d_universal.npr_layered_renderer import PersonalizedNPRSceneSession, export_layered_npr_svg
 from vec_spline3d_universal.npr_style_spec import SIGNATURE_NPR_PRESET_ORDER, get_npr_style_preset
 from vec_spline3d_universal.render_eval import score_projected_edges
@@ -250,24 +253,26 @@ def _turntable(sc, art_dir, sess, camera, train_views):
     return str(dest), summary
 
 
-def _run_scene(sc, device, art_dir, turntable, turntable_only=False, reference_dir=None, graded_root=OUTPUTS):
+def _run_scene(sc, device, art_dir, turntable, turntable_only=False, reference_dir=None, graded_root=OUTPUTS,
+               selection_mode="h7"):
     bundle, _, crop = _load_scene_and_base_network(sc, device)
     if not bundle.eval_views:
         raise ValueError(f"{sc} has no held-out views")
     net = CurveNetwork3D.load_package(graded_root / f"cole_2008_graded_{sc}" / "graded_network")
     sess = PersonalizedNPRSceneSession(net, bundle.surface_ply_path, bundle.train_views, device,
-                                       hybrid_image_space=True)
+                                       hybrid_image_space=True, image_space_config=ImageSpaceLineConfig(
+                                           selection_mode=selection_mode))
     if turntable_only:
         path, stability = _turntable(sc, art_dir, sess, _render_camera(bundle.eval_views[0]), bundle.train_views)
         _atomic_merge_summary_json(art_dir / "turntable_stability.json", sc,
-                                   {"turntable": path, "turntable_stability": stability})
+                                   {"turntable": path, "turntable_stability": stability, "selection_mode": selection_mode})
         return
     run_root = OUTPUTS if art_dir == ARTIFACT_DIR else art_dir
     out_dir = resolve_safe_path(run_root / f"hybrid_3d_is_{sc}")
     out_dir.mkdir(parents=True, exist_ok=True)
     scores = defaultdict(list)
     extraction = defaultdict(list)
-    record = {"held_views_in_extraction": 0, "held_view_count": len(bundle.eval_views),
+    record = {"selection_mode": selection_mode, "held_views_in_extraction": 0, "held_view_count": len(bundle.eval_views),
               "primary_view": bundle.eval_views[0].view_name, "backbone_pruning": sess.backbone_prune_stats}
     for idx, vw in enumerate(bundle.eval_views):
         cam = _render_camera(vw)
@@ -318,6 +323,8 @@ def main():
     parser.add_argument("--scenes", nargs="+", choices=SCENES, default=SCENES)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--artifact-dir", type=Path, default=ARTIFACT_DIR)
+    parser.add_argument("--selection-mode", choices=SELECTION_MODES, default="h7",
+                        help="H7 baseline, no_suggestive control, or H8-A competitive / verified / expressive")
     parser.add_argument("--turntable-scenes", nargs="*", choices=SCENES, default=[])
     parser.add_argument("--reference-png-dir", type=Path, help="Score a single scene against original test PNGs")
     parser.add_argument("--turntable-only", action="store_true", help="Skip held-out scores and reference plates")
@@ -330,11 +337,13 @@ def main():
     if device.type == "cuda":
         torch.cuda.set_device(device)
     art_dir = resolve_safe_path(args.artifact_dir)
+    if art_dir == ARTIFACT_DIR and args.selection_mode != "h7":
+        art_dir = resolve_safe_path(OUTPUTS / ("hybrid_" + args.selection_mode))
     art_dir.mkdir(parents=True, exist_ok=True)
     for sc in args.scenes:
         print(f"Running {sc} on {device}", flush=True)
         _run_scene(sc, device, art_dir, sc in args.turntable_scenes, args.turntable_only,
-                   args.reference_png_dir, args.graded_root)
+                   args.reference_png_dir, args.graded_root, args.selection_mode)
         print(f"Saved {sc} results", flush=True)
 
 

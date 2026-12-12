@@ -22,6 +22,9 @@ from skimage.morphology import skeletonize
 
 from .g2_wireframe_optimizer import promote_and_regularize_architectural_g2_frames
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
+from .image_space_selection import (
+    SELECTION_MODES, SEGMENT_MODES, SpanOrigin, StrokePath as _StrokePath, select_line_spans,
+)
 from .multimodal_data import MultiModalView, trace_2d_skeleton_chains
 from .progressive_level_consolidator import _bilateral_corner_preserving_fairing
 from .radegs_backend import RaDeGeometryBuffer
@@ -98,6 +101,11 @@ class ImageSpaceLineConfig:
     c2l_code_dir: str = "/home/u00134/3dgs_line/gaer_rade_depth_lift_v01/reproduction/radegs_c2l50_multiview05_v01"
     soft_detail_eval_thresh: float = 0.24
     enable_backbone_dedup_purify: bool = True
+    selection_mode: str = "h7"
+
+    def __post_init__(self):
+        if self.selection_mode not in SELECTION_MODES:
+            raise ValueError(f"Unknown line selection mode {self.selection_mode!r}")
 
 
 @dataclass
@@ -129,6 +137,8 @@ class ImageSpaceStroke2D:
     salience: float
     phase_seed: float
     snapped_3d_endpoints: tuple[bool, bool] = (False, False)
+    origin: SpanOrigin | None = None
+    geometry_support: np.ndarray | None = None
 
 
 @dataclass
@@ -256,16 +266,6 @@ def _raster_depth(polylines, shape):
         x, y = np.rint(uv).astype(int).T
         np.minimum.at(buf, (y, x), depth)
     return np.isfinite(buf), buf
-
-
-@dataclass
-class _StrokePath:
-    uv: np.ndarray
-    depth: np.ndarray
-    direction: np.ndarray
-    layer: str
-    salience: float
-    is_depth_cliff: bool = False
 
 
 def rasterize_image_space_strokes_mask(
@@ -801,7 +801,8 @@ def _stroke(view, geom, rgb, paths: list[_StrokePath], p) -> list[ImageSpaceStro
         phase = (int.from_bytes(digest, "little") >> 11) / 2**53
         strokes.append(ImageSpaceStroke2D(index, path.layer, _CATEGORIES[path.layer], path.uv,
                                           depth[span], xyz[span], normals[span], dark[span],
-                                          float(np.clip(path.salience, 0., 1.)), phase))
+                                          float(np.clip(path.salience, 0., 1.)), phase, origin=path.origin,
+                                          geometry_support=path.geometry_support))
         start = end
     return strokes
 
@@ -864,6 +865,12 @@ def fuse_image_space_endpoints_to_3d_backbone(
         flags = list(st.snapped_3d_endpoints)
         for side, tip, inner in ((0, 0, min(3, len(original)-1)),
                                  (1, -1, max(0, len(original)-4))):
+            if st.origin is not None:
+                # A clipped endpoint terminates a rejected span. A nearest-neighbor
+                # weld must not grow it back, even at a compatible depth.
+                clipped = st.origin.start > 0 if not side else st.origin.stop < st.origin.size
+                if clipped or st.origin.source == "suggestive":
+                    continue
             if flags[side]:
                 continue
             uv, z = original[tip], st.depth[tip]
@@ -876,6 +883,11 @@ def fuse_image_space_endpoints_to_3d_backbone(
             dist = np.linalg.norm(delta, axis=1)
             valid = ((dist > .25) & (delta @ tangent >= min_alignment * dist)
                      & (np.abs(z_bb[indices] - z) <= config.snap_3d_rel_dz * max(z, .25)))
+            if st.origin is not None:
+                # A long extension must continue the observed tangent, not cut
+                # diagonally across an adjacent edge or into another depth sheet.
+                valid &= (dist <= 2.2) | ((delta @ tangent >= .90 * dist)
+                                         & (np.abs(z_bb[indices] - z) <= .012 * max(z, .25)))
             if not valid.any():
                 continue
             i = indices[np.argmin(np.where(valid, dist, np.inf))]
@@ -886,6 +898,8 @@ def fuse_image_space_endpoints_to_3d_backbone(
                 old = getattr(st, name)
                 row = np.asarray(value)[None]
                 setattr(st, name, np.concatenate((old, row) if side else (row, old)))
+            if st.geometry_support is not None:
+                st.geometry_support = np.pad(st.geometry_support, (0, 1) if side else (1, 0))
             flags[side] = True
             snapped += 1
         st.snapped_3d_endpoints = tuple(flags)
@@ -940,6 +954,7 @@ def _track_strokes(state, strokes, view, lifted, eligible, p, cliff, fold, energ
             carried = replace(st, stroke_id=len(strokes), uv=uv[run], depth=z[run],
                               pts_3d=st.pts_3d[run], normals_3d=st.normals_3d[run],
                               darker_rgb=st.darker_rgb[run], salience=st.salience * (.70 if accent else .76),
+                              geometry_support=(None if st.geometry_support is None else st.geometry_support[run]),
                               snapped_3d_endpoints=(False, False))
             strokes.append(carried)
             if missed < max_missed:
@@ -1000,6 +1015,7 @@ def extract_depth_coupled_image_space_lines(
     """Extract surface-coupled strokes using only camera calibration and rendered buffers."""
     cfg = config or ImageSpaceLineConfig()
     start = time.perf_counter()
+    select_spans = cfg.selection_mode in SEGMENT_MODES
     geom = geom_buf
     shape = geom.depth.shape
     view = _camera(view, shape)
@@ -1013,6 +1029,10 @@ def extract_depth_coupled_image_space_lines(
     stats = {layer.lower() + "_count": 0 for layer in _CATEGORIES}
     stats.update(stroke_count=0, snapped_endpoints_to_3d=0, soft_detail_active=0,
                  soft_detail_eval_thresh=cfg.soft_detail_eval_thresh, soft_detail_px=0)
+    if select_spans:
+        stats.update(candidate_paths=0, split_paths=0, rejected_paths=0, duplicate_samples=0,
+                     unsupported_samples=0, kept_cliff=0, kept_fold=0, kept_suggestive=0,
+                     kept_appearance=0, kept_specular=0, reinforced_samples=0)
     result = ImageSpaceLineLayerResult([], core, coverage, backbone_z, stats)
     raw_cliff = raw_fold = raw_energy = np.zeros_like(depth) if temporal_state is not None else None
     if not core.any():
@@ -1109,8 +1129,10 @@ def extract_depth_coupled_image_space_lines(
                 salience = _path_salience(.65 * np.median(strength), margin, chain[i], minimum,
                                           prior[pixels] if prior is not None else None)
                 paths.append(_StrokePath(_fair_uv(chain[i]), z[i], np.column_stack((gx[pixels], gy[pixels])),
-                                         "IS_DEPTH_GEOM", salience, is_cliff))
-        if hr is not None and hr.core_net_tree is not None:
+                                         "IS_DEPTH_GEOM", salience, is_cliff,
+                                         "cliff" if is_cliff else "fold"))
+        if (cfg.selection_mode in ("h7", "expressive")
+                and hr is not None and hr.core_net_tree is not None):
             covered = rasterize_image_space_strokes_mask(paths, *shape)
             curves = hr.extract_dynamic_suggestive_contours(view, geom, coverage | covered)
             for curve in curves:
@@ -1130,12 +1152,14 @@ def extract_depth_coupled_image_space_lines(
                         x, y = np.rint(uv[i]).astype(int).T
                         salience = _path_salience(curve.ribbon.cole_salience, curve.confidence, uv[i], minimum,
                                                   prior[y, x] if prior is not None else None)
-                        paths.append(_StrokePath(uv[i], z[i], direction, "IS_DEPTH_GEOM", salience))
+                        paths.append(_StrokePath(uv[i], z[i], direction, "IS_DEPTH_GEOM", salience,
+                                                 source="suggestive"))
     backbone_eligible = eligible
     if cfg.enable_flow_appearance and rgb is not None:
-        geom_mask = rasterize_image_space_strokes_mask(paths, *shape)
-        if geom_mask.any():
-            eligible = eligible & (distance_transform_edt(~geom_mask) > 2.2)
+        if not select_spans:
+            geom_mask = rasterize_image_space_strokes_mask(paths, *shape)
+            if geom_mask.any():
+                eligible = eligible & (distance_transform_edt(~geom_mask) > 2.2)
         gx, gy = app_gx, app_gy
         energy = _nms(raw_energy, u, v, gx, gy)
         weak = eligible & (energy >= cfg.lab_grad_weak)
@@ -1162,7 +1186,7 @@ def extract_depth_coupled_image_space_lines(
                     salience *= .62
                 layer = "IS_SPECULAR_ACCENT" if accent else "IS_FLOW_APPEARANCE"
                 paths.append(_StrokePath(_fair_uv(chain[i]), z[i], np.column_stack((gx[pixels], gy[pixels])),
-                                         layer, salience))
+                                         layer, salience, source="specular" if accent else "appearance"))
     if cfg.enable_clutter_indication and paths:
         major = [p for p in paths if p.is_depth_cliff or len(p.uv) >= 18 or p.salience >= .72]
         major_mask = coverage | rasterize_image_space_strokes_mask(major, *shape)
@@ -1179,6 +1203,8 @@ def extract_depth_coupled_image_space_lines(
                     path.salience *= float(np.clip(1. - .55 * (d_loc - .14) / .10, .45, 1.))
             indicated.append(path)
         paths = indicated
+    if select_spans:
+        paths = select_line_spans(paths, geom, rgb, raw_energy, cfg, stats)
     strokes = result.strokes = _stroke(view, geom, rgb, paths, p)
     if (hr is not None and getattr_static(hr, "is_in_foreground_core", None) is not None
             and len(hr.net.curves) >= 16):
@@ -1215,6 +1241,10 @@ def extract_depth_coupled_image_space_lines(
         _remember_frame(temporal_state, view, np.where(valid, lifted, 0.), raw_cliff, raw_fold, raw_energy, strokes, raw_soft_ink)
     for st in strokes:
         stats[st.layer.lower() + "_count"] += 1
+        if select_spans and st.origin is not None:
+            stats["kept_" + st.origin.source] += 1
+            if st.geometry_support is not None:
+                stats["reinforced_samples"] += int(np.count_nonzero(st.geometry_support))
     stats["stroke_count"] = len(strokes)
     stats["extract_ms"] = 1000 * (time.perf_counter() - start)
     return result

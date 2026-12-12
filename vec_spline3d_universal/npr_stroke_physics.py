@@ -22,6 +22,7 @@ from scipy.special import expit
 
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
 from .image_space_line_layer import ImageSpaceStroke2D, ImageSpaceLineLayerResult
+from .image_space_selection import SpanOrigin
 from .multimodal_data import MultiModalView
 from .npr_style_spec import LevelStrokeRule, PersonalizedNPRStyleSpec
 from .radegs_backend import RaDeGeometryBuffer
@@ -102,6 +103,14 @@ class VisibleStrokeRibbon:
     is_closed: bool = False
     view_silhouette: bool = False
     rasterize: bool = True
+    origin: SpanOrigin | None = None
+    snapped_3d_endpoints: tuple[bool, bool] = (False, False)
+    # A standalone vector drawing contains no soft ink to supply missing opacity.
+    soft_ink_gain: np.ndarray | None = None
+
+    @property
+    def raster_alpha(self) -> np.ndarray:
+        return self.alpha if self.soft_ink_gain is None else self.alpha * self.soft_ink_gain
 
 
 @dataclass
@@ -878,11 +887,36 @@ def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewp
             alpha *= _self_similar_paper_modulation(
                 arc / cues.p_med, st.depth, z_ref, st.phase_seed,
                 rule.dry_brush_strength if rule.stroke_mode == "dry_brush" else 0.)
-        ribbon = VisibleStrokeRibbon(st.stroke_id, cat, role, st.layer, st.uv, width, rgb, alpha, st.depth)
+        ribbon = VisibleStrokeRibbon(st.stroke_id, cat, role, st.layer, st.uv, width, rgb, alpha, st.depth,
+                                     origin=st.origin, snapped_3d_endpoints=st.snapped_3d_endpoints)
         if plan.soft_detail_ink is not None:
             ribbon.rasterize = (glint or (enabled and st.layer == "IS_DEPTH_GEOM" and st.salience >= .70))
             if glint and not enabled:
                 ribbon.rgb[:] = (.99, .99, 1.)
+        if st.origin is not None and not glint:
+            if st.origin.source == "suggestive":
+                ribbon.alpha *= .38
+                ribbon.rasterize = enabled
+            elif plan.soft_detail_ink is not None and plan.soft_detail_depth is not None:
+                # Let verified material edges fill gaps in the soft detail pass.
+                # A coincident soft stroke on the same sheet already supplies ink.
+                x, y = np.clip(np.rint(st.uv).astype(int), 0, [plan.width - 1, plan.height - 1]).T
+                contact = np.abs(plan.soft_detail_depth[y, x] - st.depth) <= .012 * np.maximum(st.depth, .25)
+                overlap = np.where(contact, plan.soft_detail_ink[y, x], 0.)
+                if st.layer == "IS_FLOW_APPEARANCE":
+                    # Fill residual gaps continuously. A shared geometric
+                    # interval inherits the stronger weight of the two lines.
+                    gain = .75 * _smoothstep(.16, .65, st.salience)
+                    if st.geometry_support is not None:
+                        weight = np.convolve(np.pad(st.geometry_support, 1), [.25, .5, .25], mode="valid")
+                        gain = np.maximum(gain, _smoothstep(.20, .75, weight))
+                        ribbon.width_px *= 1. + .25 * weight
+                    ribbon.rasterize = enabled and bool(np.any(gain > .02))
+                elif st.layer == "IS_DEPTH_GEOM":
+                    gain = _smoothstep(.30, .80, st.salience)
+                    ribbon.rasterize = enabled and gain > .02
+                if ribbon.rasterize:
+                    ribbon.soft_ink_gain = np.asarray(gain, np.float64) * (1. - .48 * np.clip(overlap, 0., 1.))
         target = plan.glint_ribbons if glint else plan.ribbons_by_category[cat]
         target.append(ribbon)
         plan.image_space_ribbon_count += 1
