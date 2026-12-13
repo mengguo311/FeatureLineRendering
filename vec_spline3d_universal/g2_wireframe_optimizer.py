@@ -9,6 +9,7 @@ import torch
 from scipy.interpolate import BSpline
 from scipy.spatial import cKDTree
 
+from .canonical_contract import is_certified_structural_anchor
 from .cole_line_taxonomy import _validate_training_only_views
 from .multimodal_data import MultiModalSceneBundle
 from .progressive_level_consolidator import (
@@ -23,13 +24,11 @@ from .stage1_epipolar_triangulate import GPUViewFieldEvaluator
 G1 = "G1_PRIMARY_CONTOUR"
 G2 = "G2_STRUCTURAL_CREASE"
 G3 = "G3_SCULPTURAL_SUGGESTIVE"
-CANONICAL_ANCHOR_ROLES = ("CANONICAL_RECTANGLE_EDGE", "CANONICAL_WINDOW_MUNTIN",
-                          "CANONICAL_COAXIAL_ARC", "CANONICAL_CIRCLE_ARC")
 COS = np.cos(np.deg2rad(np.arange(181)))
 
 
 def _anchor(c):
-    return c.role in CANONICAL_ANCHOR_ROLES or c.role.startswith("CANONICAL_")
+    return is_certified_structural_anchor(c)
 
 
 def _unit(a):

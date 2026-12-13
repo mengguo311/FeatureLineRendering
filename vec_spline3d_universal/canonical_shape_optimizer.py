@@ -31,6 +31,7 @@ native CUDA RaDe-GS equations (zero scene-specific branches, zero test-view acce
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
 from collections import Counter
 from typing import Any
@@ -38,6 +39,10 @@ from typing import Any
 import numpy as np
 from scipy.signal import find_peaks
 
+from .canonical_contract import (
+    ARCHITECTURAL_APERTURE, COAXIAL_REVOLUTION_RIM, PLANAR_FRAME, STANDALONE_CIRCLE_ARC,
+    is_certified_structural_anchor, validate_canonical_integrity,
+)
 from .multimodal_data import MultiModalSceneBundle
 from .schema import (
     CurveNetwork3D,
@@ -85,6 +90,7 @@ def _make_arc_primitive(
     width_px: float = 0.26,
     opacity: float = 0.36,
 ) -> ParametricCurvePrimitive:
+    kind = COAXIAL_REVOLUTION_RIM if coaxial_family_id >= 0 else STANDALONE_CIRCLE_ARC
     thm = 0.5 * (th0 + th1)
     r0 = math.cos(th0) * e1 + math.sin(th0) * e2
     rm = math.cos(thm) * e1 + math.sin(thm) * e2
@@ -123,6 +129,8 @@ def _make_arc_primitive(
         pixel_scale=pixel_scale,
         width_px=width_px,
         opacity=opacity,
+        canonical_subtype=kind,
+        metadata={"canonical_subtype": kind, "canonical_family_id": coaxial_family_id},
         role="CANONICAL_COAXIAL_ARC" if coaxial_family_id >= 0 else "CANONICAL_CIRCLE_ARC",
         supporting_views=["canonical_multiview_radegs"],
         confidence=4.0,
@@ -852,6 +860,8 @@ def _optimize_coaxial_revolution_rings(
                 is_closed_loop=is_closed,
                 member_curve_ids=carrier_cids,
             )
+            for cid in carrier_cids:
+                net.curves[cid].metadata["ring_seed_ids"] = [int(s["cid"]) for s in cl_segs]
             ring_curve_ids_fam.extend(carrier_cids)
             coaxial_arcs_emitted += len(carrier_cids)
             coaxial_rings_built += 1
@@ -1040,6 +1050,7 @@ def _optimize_planar_rectangles_and_grids(
     bundle: MultiModalSceneBundle,
     evaluator: GPUViewFieldEvaluator,
     p_med: float,
+    validated_faces: list | None = None,
 ) -> dict[str, Any]:
     """Discover planar & window scaffolds, then fit ACTUAL observed segments onto exact orthogonal/arch rails."""
     max_fsv = max(1, int(0.10 * evaluator.num_depth_views))
@@ -1617,6 +1628,12 @@ def _optimize_planar_rectangles_and_grids(
         def _rect_area(r: dict[str, Any]) -> float:
             return float((r["u1"] - r["u0"]) * (r["v1"] - r["v0"]))
 
+        if validated_faces is not None:
+            for r in validated_rects:
+                validated_faces.append(np.array([
+                    _pt_uvw(r[a], r[b], r["w"]) for a, b in
+                    (("u0", "v0"), ("u1", "v0"), ("u1", "v1"), ("u0", "v1"))
+                ]) / p_med)
         validated_rects.sort(key=lambda r: r["mean_tcost"])
         suppressed = [False] * len(validated_rects)
         # Suppress narrow sill/transom/half-pane sub-boxes when >= 2 bay/row siblings are >= 1.75x taller/wider
@@ -1762,6 +1779,11 @@ def _optimize_planar_rectangles_and_grids(
             elif (is_vertical_wall and len(slab_peers) >= 3 and aligned_peers >= 2) or is_ultra_clean_single:
                 accepted_rects.append(ra)
 
+        if validated_faces is not None and (not is_vertical_wall or len(accepted_rects)<2):
+            # Standalone faces are reconsidered by the local detector without
+            # any of the architectural retirement or sash operations.
+            continue
+
         # Row-Height Top Expansion: if a window latched onto its upper transom (`3p..14p` below row peers' `v1`),
         # expand its scaffold top `v1` to match the row peers when multi-view/observed top arches exist!
         for i_a, ra in enumerate(accepted_rects):
@@ -1836,7 +1858,9 @@ def _optimize_planar_rectangles_and_grids(
         row_fitted_muntins: list[dict[str, Any]] = []
         window_fit_records: list[dict[str, Any]] = []
 
+        plane_first_id = next_cid
         for rc in accepted_rects:
+            frame_first_id = next_cid
             u0_r, u1_r, v0_r, v1_r, w_r = rc["u0"], rc["u1"], rc["v0"], rc["v1"], rc["w"]
             W_r, H_r = u1_r - u0_r, v1_r - v0_r
             if W_r < 5.5 * p_med or H_r < 8.0 * p_med:
@@ -2135,6 +2159,7 @@ def _optimize_planar_rectangles_and_grids(
                     next_cid, kid_a, na_arch, nb_arch, c_arch_3d, e_u, e_v, n_w, rad_a, th_r_f, th_l_f,
                     p_med, "SHARP_CREASE", 0.88, coaxial_family_id=-1, axial_crest_normal=True,
                 )
+                arc_p.role = "CANONICAL_ARCH"
                 net.curves[next_cid] = arc_p
                 net.carriers[kid_a] = GeometricCarrierSpec(
                     carrier_id=kid_a,
@@ -2289,6 +2314,9 @@ def _optimize_planar_rectangles_and_grids(
                         next_cid += 1
 
             next_nid = next_nid_box[0]
+            for i in range(frame_first_id, next_cid):
+                net.curves[i].metadata["canonical_family_id"] = frame_first_id
+            first_bar_id = next_cid
             if border_emitted >= 3:
                 total_rects += 1
                 global_fitted_windows.append(
@@ -2471,8 +2499,11 @@ def _optimize_planar_rectangles_and_grids(
                             {"orient": "V", "rel": (u_opt_m - u0_f) / max(W_f, 1e-6), "v0": v0_f, "H": v1_ceil - v0_f, "W": W_f, "w": w_frame}
                         )
 
+            for i in range(first_bar_id, next_cid):
+                net.curves[i].metadata["canonical_family_id"] = frame_first_id
             window_fit_records.append(
                 {
+                    "family_id": frame_first_id,
                     "u0": u0_f,
                     "u1": u1_f,
                     "v0": v0_f,
@@ -2486,6 +2517,7 @@ def _optimize_planar_rectangles_and_grids(
         # Row-Consistent Sash Bar Rescue: ONLY when >= 2 same-row sister windows observed a bar at `rel` AND the
         # missing window's 2D training views strongly corroborate that exact bar (`tcost <= 1.78`, `tratio >= 0.35`)!
         for wrec in window_fit_records:
+            rescue_first_id = next_cid
             W_w = wrec["u1"] - wrec["u0"]
             H_w = wrec["v1"] - wrec["v0"]
             peer_h_rels = [
@@ -2574,10 +2606,21 @@ def _optimize_planar_rectangles_and_grids(
                         total_muntins += 1
                         wrec["v_bars"].append(ut_cand)
 
+            for i in range(rescue_first_id, next_cid):
+                net.curves[i].metadata["canonical_family_id"] = wrec["family_id"]
+
         # ============================================================================================================
         # STAGE C: ORTHOGONAL SCAFFOLD ALIGNMENT, COLLINEAR MERGING & 90-DEG CORNER SNAPPING FOR EXTERIOR WALL LINES
         # (Preserves & sharpens protruding windowsills, twin narrow slit windows, stepped gables, dormers & cornices!)
         # ============================================================================================================
+        plane_end_id = next_cid
+        verified = is_vertical_wall and len(window_fit_records) >= 2
+        for i in range(plane_first_id, next_cid):
+            c = net.curves[i]
+            c.canonical_subtype = ARCHITECTURAL_APERTURE if verified else PLANAR_FRAME
+            c.metadata.update(canonical_subtype=c.canonical_subtype, plane_id=pl_idx)
+        if not verified:
+            continue
         surv_h: list[int] = []
         surv_v: list[int] = []
         cos_9_5 = math.cos(math.radians(9.5))
@@ -2784,6 +2827,9 @@ def _optimize_planar_rectangles_and_grids(
         net.planar_patches.append(
             {
                 "plane_id": pl_idx,
+                "member_curve_ids": list(range(plane_first_id, plane_end_id)),
+                "is_vertical_wall": True,
+                "window_fit_records": len(window_fit_records),
                 "normal": [float(x) for x in n_w],
                 "axis_u": [float(x) for x in e_u],
                 "axis_v": [float(x) for x in e_v],
@@ -2820,6 +2866,7 @@ def optimize_canonical_standard_shapes(
     soft_scaffold_track_partial: bool = False,
     balanced_shapes: bool = False,
     purified_shapes: bool = False,
+    generalized_shapes: bool = True,
     pre_g1_save_dir: Any | None = None,
 ) -> tuple[CurveNetwork3D, dict[str, Any]]:
     """Fit canonical scaffolds, optionally keeping supported detail outside their finite 3D coverage."""
@@ -2827,17 +2874,44 @@ def optimize_canonical_standard_shapes(
     soft_scaffold_track_partial = soft_scaffold_track_partial or balanced_shapes or purified_shapes
     soft_scaffold_track_first = soft_scaffold_track_first or soft_scaffold_track_partial
     preserve_supported_fine_details = preserve_supported_fine_details or soft_scaffold_shapes or soft_scaffold_track_first
+    if getattr(bundle, "eval_views", []):
+        raise ValueError("Canonical optimization requires training cameras only and eval_views=[].")
     training = {view.view_name: view for view in bundle.train_views}
-    if preserve_supported_fine_details:
-        if detail_evaluator is None:
-            detail_evaluator = evaluator
-        for view in detail_evaluator.views:
+    if len(training) != len(bundle.train_views) or any(v.split != "train" for v in training.values()):
+        raise ValueError("Expected unique training cameras.")
+    if detail_evaluator is None:
+        detail_evaluator = evaluator
+    for ev in (evaluator, detail_evaluator):
+        if len(ev.views) != len({v.view_name for v in ev.views}):
+            raise ValueError("Duplicate training cameras.")
+        for view in ev.views:
             original = training.get(view.view_name)
-            if (original is None or getattr(view, "split", "train") != "train"
+            if (original is None or getattr(view, "split", None) != "train"
                     or not np.array_equal(original.w2c, view.w2c)
                     or any(getattr(original, key) != getattr(view, key)
                            for key in ("width", "height", "fx", "fy", "cx", "cy"))):
-                raise ValueError("Detail preservation requires the calibrated training cameras.")
+                raise ValueError("Expected the calibrated training cameras.")
+    split = hashlib.sha256()
+    for view in sorted(training.values(), key=lambda v: v.view_name):
+        split.update(view.view_name.encode() + b"\0")
+        split.update(np.asarray(view.w2c, dtype="<f8").tobytes())
+        split.update(np.asarray([view.width, view.height, view.fx, view.fy, view.cx, view.cy], dtype="<f8").tobytes())
+
+    def finish(result, stats):
+        audit = validate_canonical_integrity(result)
+        audit["source_intervals_preserved"] = stats.get("guide_installation", {}).get("source_intervals_preserved", 0)
+        audit.update(camera_split_hash=split.hexdigest(), training_camera_count=len(training), eval_camera_count=0)
+        if audit["stale_family_ids"]:
+            raise ValueError("Stale canonical family membership after optimization.")
+        stats["canonical_audit"] = audit
+        if "h10_proposal_audit" in stats:
+            from .canonical_generalized_proposals import structure_counts
+            families, types = structure_counts(result)
+            stats["h10_proposal_audit"].update(audit, unique_structures=families,
+                                               unique_subtypes=types, rigid_fallbacks=audit["preserved_count"])
+        result.metadata["canonical_shape_optimization"] = stats
+        return result, stats
+
     net = copy.deepcopy(net_in)
     p_med = bundle.median_pixel_scale
     before_curves = len(net.curves)
@@ -2854,14 +2928,25 @@ def optimize_canonical_standard_shapes(
 
         _validate_training_only_views(bundle, evaluator)
         _validate_training_only_views(bundle, detail_evaluator)
+        if generalized_shapes and detail_evaluator is evaluator and not all(
+                getattr(v, "is_original_c2l_build", False) for v in evaluator.views):
+            raise ValueError("Generalized fitting requires original training RGB edges in detail_evaluator.")
         evidence = CanonicalDetailEvidence(detail_evaluator, pixel_scale=p_med)
         guides = copy.deepcopy(net_in)
         rev_stats = _optimize_coaxial_revolution_rings(guides, bundle, evaluator, p_med=p_med)
-        rect_stats = _optimize_planar_rectangles_and_grids(guides, bundle, evaluator, p_med=p_med)
+        validated = [] if generalized_shapes else None
+        rect_stats = _optimize_planar_rectangles_and_grids(
+            guides, bundle, evaluator, p_med=p_med, validated_faces=validated)
+        if generalized_shapes:
+            from .canonical_generalized_proposals import build_generalized_guides
+            guides, competition = build_generalized_guides(net_in, guides, evidence, p_med, validated)
+            if competition["rolled_back_legacy"]:
+                for key in ("corners_snapped_90deg", "collinear_merged", "retired_window_fragments"):
+                    rect_stats[key] = 0
 
         # Build clean non-canonical context network (superseded window/pot fragment clouds already retired)
         context_net = copy.deepcopy(guides)
-        for g_cid in [k for k, c in context_net.curves.items() if c.role.startswith("CANONICAL_")]:
+        for g_cid in [k for k, c in context_net.curves.items() if is_certified_structural_anchor(c)]:
             del context_net.curves[g_cid]
         context_net.rebuild_node_incidence()
         for nid_o in [k for k, nd in context_net.nodes.items() if len(nd.incident) == 0]:
@@ -2869,10 +2954,11 @@ def optimize_canonical_standard_shapes(
 
         tracks = refine_observation_tracks(context_net, evidence, p_med, allow_partial=True)
         guide_fit_stats = _install_observation_fitted_guides(
-            context_net, guides, evidence, p_med, source_net_for_lanes=net_in
+            context_net, guides, evidence, p_med, source_net_for_lanes=net_in,
+            geometry_evidence=CanonicalDetailEvidence(evaluator, pixel_scale=p_med),
         )
         purified_net, purify_stats = purify_fragmented_curve_network(
-            context_net, evidence, p_med, guides=guides
+            context_net, evidence, p_med, guides=context_net
         )
         cole_stats = classify_cole_line_categories(
             purified_net,
@@ -2923,8 +3009,9 @@ def optimize_canonical_standard_shapes(
             "g3_sculptural_optimization": g3_opt_stats,
             "g4_g5_detail_optimization": detail_stats,
         }
-        purified_net.metadata["canonical_shape_optimization"] = stats
-        return purified_net, stats
+        if generalized_shapes:
+            stats["h10_proposal_audit"] = competition
+        return finish(purified_net, stats)
 
     if soft_scaffold_track_first:
         from .canonical_detail_evidence import CanonicalDetailEvidence
@@ -2941,8 +3028,7 @@ def optimize_canonical_standard_shapes(
             _optimize_planar_rectangles_and_grids(guides, bundle, evaluator, p_med=p_med)
             stats["balanced_refinement"] = refine_balanced_shapes(net, guides, evidence, p_med)
             stats["after_curves"] = len(net.curves)
-        net.metadata["canonical_shape_optimization"] = stats
-        return net, stats
+        return finish(net, stats)
 
     rev_stats = _optimize_coaxial_revolution_rings(net, bundle, evaluator, p_med=p_med)
     rect_stats = _optimize_planar_rectangles_and_grids(net, bundle, evaluator, p_med=p_med)
@@ -2971,5 +3057,4 @@ def optimize_canonical_standard_shapes(
         stats["detail_preservation"] = detail_stats
     if soft_stats is not None:
         stats["soft_scaffold_refinement"] = soft_stats
-    net.metadata["canonical_shape_optimization"] = stats
-    return net, stats
+    return finish(net, stats)

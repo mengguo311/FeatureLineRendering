@@ -574,6 +574,15 @@ class ParametricCurvePrimitive:
     source_parent_ids: list[int] = field(default_factory=list)
     confidence: float = 1.0
     ribbon: RibbonGeometry | None = None
+    canonical_subtype: str = ""
+    canonical_fit_mode: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.canonical_subtype:
+            self.metadata["canonical_subtype"] = self.canonical_subtype
+        elif "canonical_subtype" in self.metadata:
+            self.canonical_subtype = self.metadata["canonical_subtype"]
 
     def evaluate(self, num_samples: int = 32) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Evaluate (u, points, d1, d2) at uniform parameter samples on [0, 1]."""
@@ -697,6 +706,10 @@ class CurveNetwork3D:
         orphan_ids = [nid for nid, node in self.nodes.items() if len(node.incident) == 0]
         for nid in orphan_ids:
             del self.nodes[nid]
+
+        for node in self.nodes.values():
+            if node.kind == "JUNCTION_T" and node.degree < 3:
+                node.kind = "ENDPOINT" if node.degree == 1 else "CORNER"
 
         # Sync carrier membership
         for car in self.carriers.values():
@@ -1015,6 +1028,7 @@ class CurveNetwork3D:
                     chroma_contrast=float(c.get("chroma_contrast", 0.0)),
                     luma_contrast=float(c.get("luma_contrast", 0.0)),
                     albedo_contrast=float(c.get("albedo_contrast", 0.0)),
+                    coaxial_family_id=int(c.get("coaxial_family_id", -1)),
                     detail_subrole=str(c.get("detail_subrole", "")),
                     face_normal_pos=fn_pos,
                     face_normal_neg=fn_neg,
@@ -1033,6 +1047,9 @@ class CurveNetwork3D:
                 width_px=float(c["width_px"]),
                 opacity=float(c["opacity"]),
                 role=c.get("role", "PRIMARY"),
+                canonical_subtype=c.get("canonical_subtype", c.get("metadata", {}).get("canonical_subtype", "")),
+                canonical_fit_mode=c.get("canonical_fit_mode", ""),
+                metadata=dict(c.get("metadata", {})),
                 supporting_views=list(c.get("supporting_views", [])),
                 source_parent_ids=[int(x) for x in c.get("source_parent_ids", [])],
                 confidence=float(c.get("confidence", 1.0)),
@@ -1113,6 +1130,10 @@ class CurveNetwork3D:
                 "width_px": float(c.width_px),
                 "opacity": float(c.opacity),
                 "role": c.role,
+                "canonical_subtype": c.canonical_subtype,
+                "canonical_fit_mode": c.canonical_fit_mode,
+                "metadata": c.metadata,
+                "coaxial_family_id": int(c.ribbon.coaxial_family_id) if c.ribbon else -1,
                 "supporting_views": list(c.supporting_views),
                 "source_parent_ids": [int(x) for x in c.source_parent_ids],
                 "confidence": float(c.confidence),

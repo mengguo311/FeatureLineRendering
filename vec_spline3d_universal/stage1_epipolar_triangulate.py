@@ -109,6 +109,7 @@ class GPUViewFieldEvaluator:
         pixel_scale: float,
         tangents_world: np.ndarray | torch.Tensor | None = None,
         chunk_size: int = 24000,
+        *, return_tangent_mask: bool = False,
     ) -> dict[str, np.ndarray]:
         """Evaluate visual-hull, free-space, occlusion count, and isotropic + tangent-aligned 2D edge support."""
         pts_t = torch.as_tensor(pts_world, dtype=torch.float32, device=self.device)
@@ -125,6 +126,8 @@ class GPUViewFieldEvaluator:
         visible_cnt = np.zeros(n, dtype=np.int32)
         edge_support_cnt = np.zeros(n, dtype=np.int32)
         tang_edge_support_cnt = np.zeros(n, dtype=np.int32)
+        mask = np.zeros((self.num_views, n), bool) if return_tangent_mask else None
+        edge_mask = np.zeros_like(mask) if mask is not None else None
         edge_cost_mean = np.zeros(n, dtype=np.float32)
         tang_edge_cost_mean = np.zeros(n, dtype=np.float32)
         depth_jump_mean = np.zeros(n, dtype=np.float32)
@@ -195,6 +198,9 @@ class GPUViewFieldEvaluator:
                 )
                 agree = (proj_t * tgt_t).sum(dim=-1).abs()
                 tsup = vis & (edt <= 2.35) & (agree >= cos_32)
+                if mask is not None:
+                    mask[:, s:e] = tsup.cpu().numpy()
+                    edge_mask[:, s:e] = sup.cpu().numpy()
                 tang_edge_support_cnt[s:e] = tsup.sum(dim=0).cpu().numpy()
                 t_cost = trunc_edt + 1.15 * (1.0 - agree)
                 tang_edge_cost_mean[s:e] = ((t_cost * vis_f).sum(dim=0) / denom).cpu().numpy()
@@ -207,6 +213,7 @@ class GPUViewFieldEvaluator:
             depth_jump_mean[s:e] = ((d_jump * d_vis).sum(dim=0) / d_denom).cpu().numpy()
 
         return {
+            **({"tangent_mask": mask, "edge_mask": edge_mask} if mask is not None else {}),
             "hull_viol_rate": hull_viol_rate,
             "outside_dt_mean": outside_dt_mean,
             "free_space_viol": free_space_viol,

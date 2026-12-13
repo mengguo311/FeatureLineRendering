@@ -24,7 +24,8 @@ def _local_tangents(points, u, length, at):
     return _normalize(after - before)
 
 
-def _within_observed_tube(controls, knots, u, observed, tolerance):
+def _within_observed_tube(controls, knots, u, observed, tolerance, *,
+                          pinned=(False, False), metrics=None):
     # On each span the spline minus the piecewise-linear observation is a
     # cubic. All four Bernstein controls bound the displacement over the span.
     breaks = np.union1d(u, knots)
@@ -36,8 +37,17 @@ def _within_observed_tube(controls, knots, u, observed, tolerance):
     direction = derivative @ controls
     inner_start = error[:-1] + (spans * direction[:-1] - observed_steps) / 3.
     inner_end = error[1:] - (spans * direction[1:] - observed_steps) / 3.
-    hull = np.vstack((error, inner_start, inner_end))
-    return np.linalg.norm(hull, axis=1).max() <= tolerance
+    hull = np.stack((error[:-1], inner_start, inner_end, error[1:]))
+    bounds = np.linalg.norm(hull, axis=2).max(axis=0)
+    # Weight bounds by station length. Even with irregular knots, at least
+    # 95% of the continuous parameter domain lies below this upper bound.
+    order = np.argsort(bounds)
+    p95 = bounds[order[np.searchsorted(np.cumsum(spans.ravel()[order]), .95)]]
+    if metrics is not None:
+        metrics.update(max_disp_p=float(bounds.max()), p95_disp_p=float(p95))
+    return bool(bounds.max() <= min(tolerance, 1.) and p95 <= .65
+                and (not pinned[0] or bounds[0] <= .65)
+                and (not pinned[1] or bounds[-1] <= .65))
 
 
 def fit_balanced_shape(
@@ -46,6 +56,12 @@ def fit_balanced_shape(
     *,
     scale: float,
     weights: np.ndarray | None = None,
+    obs_weights: np.ndarray | None = None,
+    prior_weights: np.ndarray | None = None,
+    bevel_mask: np.ndarray | None = None,
+    pin_start: np.ndarray | None = None,
+    pin_end: np.ndarray | None = None,
+    metrics: dict[str, float] | None = None,
     stations: np.ndarray | None = None,
     endpoint_tangents: tuple[np.ndarray | None, np.ndarray | None] = (None, None),
     max_displacement: float = 1.,
@@ -55,7 +71,7 @@ def fit_balanced_shape(
     Points and optional guide samples share the same ordered stations. The
     parameter is normalized chord length unless explicit stations are given,
     in which case their endpoints map to zero and one. Scale is world units
-    per scene pixel. Both observed endpoints are fixed. Optional endpoint
+    per scene pixel. Endpoints are fixed at observations or explicit world pins. Optional endpoint
     tangents are forward directions even at the start. A zero weight marks
     a break in support, so it requires separate calls for the adjacent spans.
     Displacement is measured from the observed polyline in scene pixels.
@@ -82,6 +98,20 @@ def fit_balanced_shape(
         if u.shape != (len(points),) or not np.isfinite(u).all() or np.any(np.diff(u) <= 0.):
             raise ValueError("Stations must increase strictly along the world path.")
         u = (u - u[0]) / (u[-1] - u[0])
+    if obs_weights is not None:
+        if weights is not None:
+            raise ValueError("Supply only one of weights and obs_weights.")
+        weights = obs_weights
+    pull = np.ones(len(points))
+    if prior_weights is not None:
+        pull = np.asarray(prior_weights, dtype=float).copy()
+        if pull.shape != u.shape or not np.isfinite(pull).all() or np.any(pull < 0):
+            raise ValueError("Expected nonnegative finite prior weights per station.")
+    if bevel_mask is not None:
+        mask = np.asarray(bevel_mask, dtype=bool)
+        if mask.shape != u.shape:
+            raise ValueError("Expected one bevel flag per station.")
+        pull[mask] *= .1
     confidence = np.ones(len(points))
     if weights is not None:
         weights = np.asarray(weights, dtype=np.float64)
@@ -99,7 +129,7 @@ def fit_balanced_shape(
             raise ValueError("Guide must provide a finite world point at each station.")
         prior = (guide - points[:1]) / scale
         difference = np.linalg.norm(prior - observed, axis=1)
-        guide_weight = .035 / (1. + (difference / .65)**2)
+        guide_weight = .035 * pull / (1. + (difference / .65)**2)
 
     if len(endpoint_tangents) != 2:
         raise ValueError("Expected a start direction and an end direction.")
@@ -124,7 +154,13 @@ def fit_balanced_shape(
     n_controls = min(len(points), 12, max(4 + lock_count, 3 + int(np.ceil(length / 5.5))))
     basis, _, _, knots, degree = bspline_basis_matrices(n_controls, u, degree=3)
     controls = np.zeros((n_controls, 3))
-    controls[[0, -1]] = observed[[0, -1]]
+    endpoints = points[[0, -1]].copy()
+    for i, pin in enumerate((pin_start, pin_end)):
+        if pin is not None:
+            if np.shape(pin) != (3,) or not np.isfinite(pin).all():
+                raise ValueError("Expected finite 3D endpoint pins.")
+            endpoints[i] = pin
+    controls[[0, -1]] = (endpoints - points[0]) / scale
     fixed = np.zeros(n_controls, dtype=bool)
     fixed[[0, -1]] = True
     if endpoint_tangents[0] is not None:
@@ -144,7 +180,13 @@ def fit_balanced_shape(
     slope *= np.sqrt(.22) / length
     penalty = np.vstack((curvature, slope))
     slope_target = np.sqrt(.22) * (end_speeds / length)[:, None] * end_directions
-    target = np.vstack((np.zeros((len(centers), 3)), slope_target))
+    # Smooth the residual from the guide's spline projection. This retains
+    # arc curvature and avoids differencing noisy/nonuniform input stations.
+    reference_curvature = np.zeros((len(centers), 3))
+    if guide is not None:
+        reference_curvature = curvature @ np.linalg.lstsq(basis, prior, rcond=None)[0]
+        reference_curvature *= np.minimum(1., np.interp(centers, u, pull))[:, None]
+    target = np.vstack((reference_curvature, slope_target))
     free = ~fixed
     fixed_basis = basis @ controls
     reduced = basis[:, free]
@@ -160,10 +202,17 @@ def fit_balanced_shape(
         rhs = mass[:, None] * (data_weight[:, None] * observed + guide_weight[:, None] * prior)
         rhs -= station_weight[:, None] * fixed_basis
         lhs = reduced.T @ (station_weight[:, None] * reduced) + regularizer
-        controls[free] = np.linalg.solve(lhs, reduced.T @ rhs + regularizer_rhs)
+        try:
+            controls[free] = np.linalg.solve(lhs, reduced.T @ rhs + regularizer_rhs)
+        except np.linalg.LinAlgError:
+            return None
         residual = np.linalg.norm(basis @ controls - observed, axis=1)
 
-    if not _within_observed_tube(controls, knots, u, observed, max_displacement):
+    # Convert the solved fixed variables back exactly before certification.
+    result = np.vstack((endpoints[0], points[0] + scale * controls[1:-1], endpoints[1]))
+    controls = (result - points[0]) / scale
+    if not _within_observed_tube(controls, knots, u, observed, max_displacement,
+                                 pinned=(pin_start is not None, pin_end is not None), metrics=metrics):
         return None
     probe = np.sort(np.r_[u, .5 * (u[:-1] + u[1:])])
     _, derivative, _, _, _ = bspline_basis_matrices(n_controls, probe, degree, knots)
@@ -171,6 +220,4 @@ def fit_balanced_shape(
     observed_direction = _local_tangents(observed, u, length, probe)
     if np.min(np.sum(direction * observed_direction, axis=1)) < .45:
         return None
-    result = points[0] + scale * controls
-    result[[0, -1]] = points[[0, -1]]
     return result, knots, degree

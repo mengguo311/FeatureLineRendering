@@ -20,6 +20,7 @@ from scipy.ndimage import distance_transform_edt, label, maximum_filter, minimum
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
+from .canonical_contract import is_certified_structural_anchor
 from .c2l50_boundary import _parallel_profile_fitter
 from .g2_wireframe_optimizer import promote_and_regularize_architectural_g2_frames
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
@@ -56,15 +57,17 @@ def prune_network_to_g1_g2_backbone(
     pruned = deepcopy(net)
     rescue = (promote_and_regularize_architectural_g2_frames(pruned, p_med)
               if promote_architectural_frames and len(pruned.curves) >= 64 else None)
-    counts = Counter(_grade(c) for c in pruned.curves.values())
-    kept = {k: c for k, c in pruned.curves.items() if _grade(c) in G1_G2_BACKBONE_GRADES}
+    kept = {k: c for k, c in pruned.curves.items()
+            if _grade(c) in G1_G2_BACKBONE_GRADES or is_certified_structural_anchor(c)}
+    counts = Counter(_grade(c) for c in kept.values())
+    removed = Counter(_grade(c) for k, c in pruned.curves.items() if k not in kept)
     pruned.curves = kept
     pruned.rebuild_node_incidence()
     dropped = len(net.curves) - len(kept)
     stats = dict(before_curves=len(net.curves), after_g1_g2_curves=len(kept),
                  kept_g1_curves=counts[COLE_GRADES[0]], kept_g2_curves=counts[COLE_GRADES[1]],
-                 dropped_g3_curves=counts[COLE_GRADES[2]], dropped_g4_curves=counts[COLE_GRADES[3]],
-                 dropped_g5_curves=counts[COLE_GRADES[4]], dropped_total_curves=dropped,
+                 dropped_g3_curves=removed[COLE_GRADES[2]], dropped_g4_curves=removed[COLE_GRADES[3]],
+                 dropped_g5_curves=removed[COLE_GRADES[4]], dropped_total_curves=dropped,
                  dropped_total_pct=100.0 * dropped / max(len(net.curves), 1))
     if rescue is not None:
         stats["architectural_g2_rescue"] = rescue
@@ -485,7 +488,7 @@ def _isolated_micro_confetti(net, p):
     dropped = set()
     for idx, (curve, length) in enumerate(zip(curves, lengths)):
         if (length >= 5.2 * p or _grade(curve) != COLE_GRADES[1]
-                or curve.role.startswith("CANONICAL_") or curve.role == "CLOSED_CIRCLE_ARC"
+                or is_certified_structural_anchor(curve) or curve.role == "CLOSED_CIRCLE_ARC"
                 or (curve.ribbon is not None and curve.ribbon.planar_dihedral_deg >= 52.)):
             continue
         neighbors = endpoint_tree.query_ball_point(endpoints[idx], 2.2 * p)
@@ -529,7 +532,7 @@ def _backbone_shape(curve, p):
     length = sizes.sum() / p
     return _BackboneShape(points, tangents, length, length / max(distance / p, 1e-6),
                           turn, flips, deviation.max() / p,
-                          curve.role.startswith("CANONICAL_") or curve.role == "CLOSED_CIRCLE_ARC",
+                          is_certified_structural_anchor(curve) or curve.role == "CLOSED_CIRCLE_ARC",
                           _grade(curve) == COLE_GRADES[0])
 
 
@@ -638,7 +641,7 @@ def _macro_backbone(net, hr, cfg):
         kept = {}
         for k, curve in net.curves.items():
             grade = _grade(curve)
-            if grade == COLE_GRADES[0] or curve.role.startswith("CANONICAL_") or curve.role == "CLOSED_CIRCLE_ARC":
+            if grade == COLE_GRADES[0] or is_certified_structural_anchor(curve) or curve.role == "CLOSED_CIRCLE_ARC":
                 kept[k] = curve
             elif grade == COLE_GRADES[1]:
                 length = curve.arc_length()
@@ -652,9 +655,12 @@ def _macro_backbone(net, hr, cfg):
     kept = {}
     for k, curve in net.curves.items():
         grade = _grade(curve)
+        if is_certified_structural_anchor(curve):
+            kept[k] = curve
+            continue
         if grade not in G1_G2_BACKBONE_GRADES or k in confetti:
             continue
-        if (grade == COLE_GRADES[1] and not curve.role.startswith("CANONICAL_")
+        if (grade == COLE_GRADES[1] and not is_certified_structural_anchor(curve)
                 and curve.role != "CLOSED_CIRCLE_ARC"
                 and hr is not None and hr.core_net_tree is not None and curve.arc_length() < 4.5 * hr.p_med
                 and len(hr.net.curves) >= 16):
@@ -670,7 +676,7 @@ def remote_crease_centers(net, hr, cfg):
     if hr.core_net_tree is None or getattr(hr, "core_hull_eq", None) is None:
         return {}
     candidates = {k: c.evaluate(num_samples=3)[1][1] for k, c in net.curves.items()
-                  if _grade(c) == COLE_GRADES[1] and not c.role.startswith("CANONICAL_")
+                  if _grade(c) == COLE_GRADES[1] and not is_certified_structural_anchor(c)
                   and c.role != "CLOSED_CIRCLE_ARC" and c.arc_length() < 9.5 * hr.p_med}
     if not candidates:
         return {}

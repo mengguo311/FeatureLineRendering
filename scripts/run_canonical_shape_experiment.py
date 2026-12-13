@@ -339,10 +339,10 @@ def save_canonical_spotlight_plate(
     return dest
 
 
-def _load_scene_and_base_network(sc: str, device: torch.device) -> tuple[MultiModalSceneBundle, Path, tuple[int, int, int, int] | None]:
+def _load_scene_and_base_network(sc: str, device: torch.device, *, training_only: bool = False) -> tuple[MultiModalSceneBundle, Path, tuple[int, int, int, int] | None]:
     if sc in ("scan24", "ficus", "scan65"):
         n_b = 36 if sc == "ficus" else 32
-        bundle = load_direct_radegs_scene_bundle(sc, num_build_views=n_b, device=device)
+        bundle = load_direct_radegs_scene_bundle(sc, num_build_views=n_b, device=device, training_only=training_only)
         pkg_dir = resolve_safe_path(PROJECT_ROOT / "outputs" / f"hybrid_ab_{sc}" / "parametric_consolidated")
         crop = ZOOM_CROPS.get(sc)
         return bundle, pkg_dir, crop
@@ -354,7 +354,7 @@ def _load_scene_and_base_network(sc: str, device: torch.device) -> tuple[MultiMo
             ply_path=cfg["ply"],
             data_dir=cfg["data_dir"],
             num_build_views=int(cfg["num_build_views"]),
-            bg_val=float(cfg["bg_val"]),
+            bg_val=float(cfg["bg_val"]), training_only=training_only,
             device=device,
         )
     else:
@@ -363,7 +363,7 @@ def _load_scene_and_base_network(sc: str, device: torch.device) -> tuple[MultiMo
             ply_path=cfg["ply"],
             cameras_json_path=cfg["cameras_json"],
             num_build_views=int(cfg["num_build_views"]),
-            bg_val=float(cfg["bg_val"]),
+            bg_val=float(cfg["bg_val"]), training_only=training_only,
             device=device,
         )
     pkg_dir = resolve_safe_path(PROJECT_ROOT / "outputs" / f"unseen_radegs_{sc}" / "parametric_consolidated")
@@ -478,9 +478,10 @@ def _load_cached_training_rgb_edges(
                 _build_single_training_rgb_c2l50_cache(local_path, scene, view, boundary_mod)
             path = local_path
         shape = (view.height, view.width)
-        with np.load(path, allow_pickle=False) as cached:
+        with np.load(resolve_safe_path(path), allow_pickle=False) as cached:
             entry = json.loads(str(cached["entry"]))
-            if (entry.get("scene") != scene or entry.get("view_name") != view.view_name
+            if (entry.get("split", "train") != "train" or entry.get("scene") != scene
+                    or entry.get("view_name") != view.view_name
                     or entry.get("pixel_grid_wh") != list(shape[::-1])):
                 raise ValueError(f"RGB edge cache camera or pixel grid mismatch for {path}.")
             if entry.get("detector") != "C2L50 (RGB only)":
@@ -496,7 +497,7 @@ def _load_cached_training_rgb_edges(
         if fields["rgb"].dtype != np.uint8:
             raise ValueError(f"RGB edge cache field rgb must use uint8 pixels in {path}.")
         fields["rgb"] = fields["rgb"].astype(np.float32) / 255.
-        views.append(replace(view, **fields))
+        views.append(replace(view, is_original_c2l_build=True, **fields))
     return views
 
 
@@ -562,7 +563,7 @@ def main() -> None:
 
         t_opt0 = time.time()
         net_after, canon_stats = optimize_canonical_standard_shapes(
-            net_before, bundle, evaluator, preserve_supported_fine_details=args.preserve_supported_fine_details,
+            net_before, replace(bundle, eval_views=[]), evaluator, preserve_supported_fine_details=args.preserve_supported_fine_details,
             detail_evaluator=detail_evaluator,
             soft_scaffold_shapes=args.soft_scaffold_shapes,
             soft_scaffold_rgbd_offsets=args.soft_scaffold_rgbd_offsets,

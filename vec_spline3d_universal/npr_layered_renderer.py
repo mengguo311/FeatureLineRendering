@@ -26,6 +26,7 @@ import torch
 from scipy.ndimage import maximum_filter
 from scipy.spatial import cKDTree
 
+from .canonical_contract import is_certified_structural_anchor
 from .soft_ink_vectorizer import detail_color
 from .g1_boundary_optimizer import compute_view_dependent_g1_weights, prepare_g1_view_samples
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
@@ -859,6 +860,8 @@ class PersonalizedNPRSceneSession:
                                     if self.image_space_config.enable_macro_backbone_mode else {})
             self._hidden_creases = set()
             self.backbone_prune_stats["drawable_curves"] = len(net.curves)
+            self.backbone_prune_stats["drawable_canonical_curves"] = sum(
+                is_certified_structural_anchor(c) for c in net.curves.values())
         self._weight_samples = prepare_g1_view_samples(self.net, net) if hybrid_image_space else None
         self.chains: list[StrokeChain3D] = assemble_stroke_chains(net)
         self.cues: NetworkSurfaceCues = precompute_network_surface_cues(

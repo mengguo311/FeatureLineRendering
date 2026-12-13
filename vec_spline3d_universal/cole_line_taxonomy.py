@@ -37,6 +37,7 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 from scipy.special import expit
 
+from .canonical_contract import is_certified_structural_anchor
 from .multimodal_data import MultiModalSceneBundle, MultiModalView
 from .schema import (
     COLE_CATEGORIES,
@@ -628,7 +629,7 @@ def classify_cole_line_categories(
 
         d0 = net.nodes[c.start_node_id].degree if c.start_node_id in net.nodes else 1
         d1 = net.nodes[c.end_node_id].degree if c.end_node_id in net.nodes else 1
-        is_anchored = (d0 >= 2) or (d1 >= 2) or c.role.startswith("CANONICAL_")
+        is_anchored = (d0 >= 2) or (d1 >= 2) or is_certified_structural_anchor(c)
         topo_anchor_arr[idx] = 0.20 if is_anchored else 0.0
 
     pts_cat = np.concatenate(pts_l, axis=0)
@@ -651,8 +652,7 @@ def classify_cole_line_categories(
     pos_vf = [vf for vf in void_fracs_tr if vf >= 0.012]
     is_isolated_void_scene = (float(np.median(pos_vf)) if pos_vf else 0.0) >= 0.45
 
-    excluded_roles = ("CANONICAL_WINDOW_MUNTIN", "CANONICAL_RECTANGLE_EDGE", "CANONICAL_COAXIAL_ARC")
-    eligible_contact = (len_p_arr >= 6.0) & np.array([net.curves[cid].role not in excluded_roles for cid in cids])
+    eligible_contact = (len_p_arr >= 6.0) & np.array([not is_certified_structural_anchor(net.curves[cid]) for cid in cids])
     if tree is not None and xyz_d is not None and nrm_d is not None and area_w is not None:
         nrm_d = _orient_disk_normals_by_visible_rays(xyz_d, nrm_d, evaluator, p_med)
         support_planes = []
@@ -936,7 +936,7 @@ def classify_cole_line_categories(
         ef = float(np.median(ext_frac_all[sl]))
         bevel_cf = float(np.percentile(bevel_cliff_frac_all[sl], 65.0))
         dz75 = max(float(np.median(dz_p75_all[sl])), float(rib.depth_jump_rel) if ply_str is None else 0.0)
-        is_non_window = c.role not in excluded_roles
+        is_non_window = not is_certified_structural_anchor(c)
         if is_non_window and bevel_cf >= 0.24:
             dz75 = max(dz75, 0.026)
         cd50 = float(rib.albedo_contrast)
@@ -972,7 +972,7 @@ def classify_cole_line_categories(
         elif dih >= 34.0:
             cat = "SHARP_CREASE"
         elif rib.view_mode == "HORIZON_CONTOUR" or (dih >= 15.0 and (
-            c.role.startswith("CANONICAL_") or macro_dih_arr[idx] >= 12.5
+            is_certified_structural_anchor(c) or macro_dih_arr[idx] >= 12.5
             or (len_p >= 14.0 and macro_dih_arr[idx] >= 9.0)
         )):
             cat = "RIDGE_VALLEY_SUGGESTIVE"

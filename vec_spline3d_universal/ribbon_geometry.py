@@ -14,6 +14,7 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 from scipy.special import expit
 
+from .canonical_contract import is_certified_structural_anchor
 from .multimodal_data import MultiModalSceneBundle
 from .schema import CurveNetwork3D, RibbonGeometry, resolve_safe_path
 from .stage1_epipolar_triangulate import GPUViewFieldEvaluator
@@ -353,6 +354,12 @@ class SurfaceRibbonEstimator:
             else:
                 edge_cls = "SURFACE_STRIPE"
 
+            if is_certified_structural_anchor(c) and c.canonical_fit_mode == "observation_fitted" and c.ribbon:
+                c.ribbon.dihedral_deg = dih_deg
+                c.ribbon.depth_jump_rel = dj_val
+                c.ribbon.albedo_contrast = alb_val
+                c.ribbon.edge_class = edge_cls
+                continue
             if is_k_cal and cal is not None:
                 # Preserve baseline's sub-pixel kernel stroke width & isotropic cross-section; zero 2D detector shift!
                 rel_mod = np.clip((raw_hw - 0.40) / 0.10, -1.0, 1.0)

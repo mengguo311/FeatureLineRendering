@@ -35,6 +35,7 @@ from scipy.ndimage import distance_transform_edt, minimum_filter
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
+from .canonical_contract import is_certified_structural_anchor
 from .cole_line_taxonomy import _build_planar_disk_surfel_field, _validate_training_only_views
 from .multimodal_data import MultiModalSceneBundle, MultiModalView, trace_2d_skeleton_chains
 from .progressive_level_consolidator import (
@@ -1423,6 +1424,7 @@ def optimize_g1_outer_boundaries(
 
     p_med = max(float(bundle.median_pixel_scale), 1e-6)
     _, _, background_ids = identify_foreground_object_core(net, p_med)
+    background_ids = [i for i in background_ids if not is_certified_structural_anchor(net.curves[i])]
     retired_g1 = sum(net.curves[cid].ribbon.cole_grade == "G1_PRIMARY_CONTOUR" for cid in background_ids)
     if len(background_ids):
         for cid in background_ids:
@@ -1437,14 +1439,14 @@ def optimize_g1_outer_boundaries(
     g1_cids = [
         cid
         for cid in sorted(net.curves.keys())
-        if net.curves[cid].ribbon is not None and net.curves[cid].ribbon.cole_grade == "G1_PRIMARY_CONTOUR"
+        if not is_certified_structural_anchor(net.curves[cid])
+        and net.curves[cid].ribbon is not None and net.curves[cid].ribbon.cole_grade == "G1_PRIMARY_CONTOUR"
     ]
-    excluded_roles = ("CANONICAL_WINDOW_MUNTIN", "CANONICAL_RECTANGLE_EDGE", "CANONICAL_COAXIAL_ARC")
     g2_cand_cids = [
         cid
         for cid in sorted(net.curves.keys())
         if net.curves[cid].ribbon is not None
-        and net.curves[cid].role not in excluded_roles
+        and not is_certified_structural_anchor(net.curves[cid])
         and (
             (
                 net.curves[cid].ribbon.cole_grade == "G2_STRUCTURAL_CREASE"
@@ -1854,12 +1856,11 @@ def prepare_g1_view_samples(net: CurveNetwork3D, drawable: CurveNetwork3D | None
     p = max(float(np.median([c.pixel_scale for c in curves.values()])), 1e-6) if curves else 1e-6
     lengths = {i: c.arc_length() / p for i, c in curves.items()}
     footprint = _footprint_samples(net, lengths) if len(curves) >= 16 else np.empty((0, 14, 3))
-    excluded = {"CANONICAL_WINDOW_MUNTIN", "CANONICAL_RECTANGLE_EDGE", "CANONICAL_COAXIAL_ARC"}
     ids, points, tangents, normals, support, tolerance = [], [], [], [], [], []
     for cid in sorted(curves if drawable is None else drawable.curves):
         c = curves[cid]
         r = c.ribbon
-        if r is None or c.role in excluded:
+        if r is None or is_certified_structural_anchor(c):
             continue
         g2 = r.cole_grade == "G2_STRUCTURAL_CREASE"
         if g2:

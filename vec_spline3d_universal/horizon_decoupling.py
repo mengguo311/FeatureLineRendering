@@ -15,6 +15,7 @@ from scipy.ndimage import distance_transform_edt, label, maximum_filter, median_
 from scipy.spatial import ConvexHull, QhullError, cKDTree
 from skimage.morphology import skeletonize
 
+from .canonical_contract import is_certified_structural_anchor
 from .cole_line_taxonomy import _validate_training_only_views
 from .g1_boundary_optimizer import identify_foreground_object_core
 from .multimodal_data import MultiModalSceneBundle, MultiModalView, trace_2d_skeleton_chains
@@ -184,7 +185,7 @@ def decouple_static_vs_horizon_curves(
         c.ribbon.front_blank_contradiction_ratio = round(fb_ratio, 4)
 
         is_baked_horizon = (
-            c.role not in ("BRIDGE", "CLOSED_CIRCLE_ARC")
+            not is_certified_structural_anchor(c) and c.role not in ("BRIDGE", "CLOSED_CIRCLE_ARC")
             and c.ribbon.dihedral_deg < 25.0
             and gr_ratio >= 0.55
             and f_cnt >= 3.0

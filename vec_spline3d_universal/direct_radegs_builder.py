@@ -137,6 +137,7 @@ def load_direct_radegs_scene_bundle(
     c2l_root: str | Path = "/mnt/hdd1/u00134/radegs_paper_reproduction_v01/c2l50_multiview05_v01",
     c2l_code_dir: str | Path = "/home/u00134/3dgs_line/gaer_rade_depth_lift_v01/reproduction/radegs_c2l50_multiview05_v01",
     cache_root: str | Path = DEFAULT_RADEGS_CACHE_ROOT,
+    training_only: bool = False,
 ) -> MultiModalSceneBundle:
     """Load `num_build_views` pure CUDA RaDe-GS training views + frozen held-out eval views (zero v05 / c2l50-8build)."""
     c2l = resolve_safe_path(c2l_root)
@@ -257,7 +258,7 @@ def load_direct_radegs_scene_bundle(
 
     # Load frozen benchmark eval_views strictly for downstream held-out scoring (never touched during build!)
     eval_views: list[MultiModalView] = []
-    for vname in eval_list:
+    for vname in (() if training_only else eval_list):
         npz_file = inp_dir / f"{vname}.npz"
         det_file = det_dir / f"{vname}.npz"
         if not (vname in cam_lookup and npz_file.is_file() and det_file.is_file()):
@@ -455,6 +456,7 @@ def load_nerf_synthetic_radegs_bundle(
     device: torch.device | None = None,
     c2l_code_dir: str | Path = "/home/u00134/3dgs_line/gaer_rade_depth_lift_v01/reproduction/radegs_c2l50_multiview05_v01",
     cache_root: str | Path = DEFAULT_RADEGS_CACHE_ROOT,
+    training_only: bool = False,
 ) -> MultiModalSceneBundle:
     """Universal zero-v05 loader for any NeRF-Synthetic / Blender 3DGS model (`transforms_train.json` + `transforms_test.json`)."""
     ply_safe = resolve_safe_path(ply_path)
@@ -493,7 +495,7 @@ def load_nerf_synthetic_radegs_bundle(
         return lookup
 
     train_lookup = _parse_transforms(data_safe / "transforms_train.json", "train")
-    test_lookup = _parse_transforms(data_safe / "transforms_test.json", "test")
+    test_lookup = {} if training_only else _parse_transforms(data_safe / "transforms_test.json", "test")
     chosen_train = select_coverage_aware_build_views(train_lookup, holdout_set=set(), num_views=num_build_views)
 
     renderer_box: list[Surface3DGSRendererAndDetector | None] = [None]
@@ -508,7 +510,7 @@ def load_nerf_synthetic_radegs_bundle(
             fg_scales.append(p_v)
 
     eval_views: list[MultiModalView] = []
-    for ev_name in eval_view_names:
+    for ev_name in (() if training_only else eval_view_names):
         if ev_name not in test_lookup:
             continue
         mv_ev, _ = _render_or_load_cached_view(
@@ -553,6 +555,7 @@ def load_dtu_model_radegs_bundle(
     device: torch.device | None = None,
     c2l_code_dir: str | Path = "/home/u00134/3dgs_line/gaer_rade_depth_lift_v01/reproduction/radegs_c2l50_multiview05_v01",
     cache_root: str | Path = DEFAULT_RADEGS_CACHE_ROOT,
+    training_only: bool = False,
 ) -> MultiModalSceneBundle:
     """Universal zero-v05 loader for any COLMAP / DTU native RaDe-GS checkpoint (`point_cloud.ply` + `cameras.json`)."""
     ply_safe = resolve_safe_path(ply_path)
@@ -603,7 +606,7 @@ def load_dtu_model_radegs_bundle(
             fg_scales.append(p_v)
 
     eval_views: list[MultiModalView] = []
-    for ev_name in eval_view_names:
+    for ev_name in (() if training_only else eval_view_names):
         if ev_name not in cam_lookup:
             continue
         mv_ev, _ = _render_or_load_cached_view(
