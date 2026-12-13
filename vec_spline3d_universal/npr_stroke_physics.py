@@ -1078,7 +1078,7 @@ def _extension_length(chain, rule, p_med):
 
 def _signed_creases(ribbons, style, signs, near_shadow, scale):
     """Route each visible signed span, including subspans of traced soft folds."""
-    pool = style.surface_paint_mode in ("noir_shadow_mass", "sumi_soft_wash")
+    pool = style.surface_paint_mode in ("noir_shadow_mass", "sumi_soft_wash", "comic_halftone")
     ridge = style.effective_detail_kind_rule("geom_ridge", "SHARP_CREASE")
     reverse = ridge.action == "CONVERT_TO_HIGHLIGHT"
     for r in ribbons:
@@ -1103,6 +1103,10 @@ def _signed_creases(ribbons, style, signs, near_shadow, scale):
         convex = (sign > .2) & ~valley
         black = ~convex & ((r.physical_kind != "geom_ridge") | valley)
         white = convex & near_shadow[y, x] if near_shadow is not None and ridge.enabled else np.zeros_like(black)
+        if style.surface_paint_mode == "comic_halftone":
+            # Keep lit ridge accents outside the spotted blacks.
+            r.width_px = np.where(convex, ridge.width_px*scale, r.width_px)
+            black = ~white
         for mask, highlight in ((black, False), (white, True)):
             for a, b in np.flatnonzero(np.diff(np.r_[False, mask, False])).reshape(-1, 2):
                 if b-a < 2:
@@ -1183,14 +1187,16 @@ def evaluate_view_stroke_plan(
             paint_rgb = getattr(geom_buf, "dc_rgb", None)
             if paint_rgb is None:
                 paint_rgb = sh_rgb_buf
-        owner = boundary_ownership(view, geom_buf, hr, net, core=core, paint_rgb=paint_rgb)
+        owner = boundary_ownership(view, geom_buf, hr, net, core=core, paint_rgb=paint_rgb,
+                                   curve_mask=getattr(image_space_result, "backbone_cov_mask", None),
+                                   detail=getattr(image_space_result, "soft_detail_ink", None))
         if style_spec.surface_paint_mode != "none":
-            lighting = surface_lighting(geom_buf, owner.fg, light_dir, viewport_scale)
+            lighting = surface_lighting(geom_buf, owner.paint_fg, light_dir, viewport_scale)
             plan.surface_paint_plan = build_surface_paint_plan(
                 style_spec, geom_buf, owner, lighting, viewport_scale, sh_rgb_buf=sh_rgb_buf,
                 image_space_result=image_space_result)
         if not owner.isolated:
-            bg_dt = owner.bg_dt
+            bg_dt = owner.paint_bg_dt
         plan.ribbons_by_category["EXTERIOR_SILHOUETTE"].extend(
             boundary_ribbons(owner, geom_buf.depth, style_spec, viewport_scale))
         # The verified mask owns C1 exclusively. Projected horizons away from
@@ -1708,7 +1714,7 @@ def evaluate_view_stroke_plan(
         if expressive and ch.cole_category in ("OCCLUDING_CONTOUR", "SHARP_CREASE"):
             active_mask &= ~occupied[vi, ui]
             if owner.isolated:
-                active_mask &= owner.fg[vi, ui]
+                active_mask &= owner.paint_fg[vi, ui]
             elif core is not None:
                 active_mask &= core[vi, ui]
         idx_vis = np.flatnonzero(active_mask)

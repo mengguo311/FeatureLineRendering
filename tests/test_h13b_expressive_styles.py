@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -16,6 +17,7 @@ if __package__:
     from .test_h13a_semantic_styling import camera, detail_layer, geometry, plan
 else:
     from test_h13a_semantic_styling import camera, detail_layer, geometry, plan
+from vec_spline3d_universal.boundary_ownership import boundary_ownership
 from vec_spline3d_universal.calligraphy_brush import (
     apply_calligraphy_brush, merge_perceptual_ribbons, split_flying_white_bristles)
 from vec_spline3d_universal.npr_layered_renderer import (
@@ -25,7 +27,7 @@ from vec_spline3d_universal.npr_stroke_physics import (
 from vec_spline3d_universal.npr_style_spec import (
     H13_PORTFOLIO_PRESET_ORDER, PersonalizedNPRStyleSpec, get_npr_style_preset as preset)
 from vec_spline3d_universal.surface_paint_plan import (
-    build_surface_paint_plan, polygon_regions, NPRCompositionPlan, surface_lighting)
+    _absorb_tiny_labels, _edge_safe_rgb, build_surface_paint_plan, polygon_regions, NPRCompositionPlan, surface_lighting)
 
 
 def fixture():
@@ -50,7 +52,7 @@ def line(start=0, end=100, depth=2., vertical=False):
 class GraphicSurfaces(unittest.TestCase):
     def test_schema_and_order(self):
         self.assertEqual(H13_PORTFOLIO_PRESET_ORDER, (
-            "minimal_graphic", "noir_ink", "sumi_e_brush", "ligne_claire_flat",
+            "minimal_graphic", "noir_ink", "american_comic_halftone", "ligne_claire_flat",
             "swiss_risograph", "technical_cad_xray", "arch_pen_wash_v2"))
         for name in H13_PORTFOLIO_PRESET_ORDER:
             style = preset(name)
@@ -69,6 +71,80 @@ class GraphicSurfaces(unittest.TestCase):
         for k, v in (("light_space", "bad"), ("cel_palette_colors", 0), ("riso_offset_px", [1.])):
             with self.assertRaises(ValueError):
                 PersonalizedNPRStyleSpec.from_dict({"name": "invalid", k: v})
+
+    def test_low_relief_and_thin_paint_support(self):
+        geom = geometry()
+        geom.alpha.fill(1.)
+        geom.depth[30:76, 36:84] = 1.5
+        geom.depth[76:94, 36:84] = 1.98
+        geom.depth[88, 84:115] = 1.98
+        subject = geom.depth < 2.
+        geom.dc_rgb = np.ones((*subject.shape, 3), np.float32)
+        geom.dc_rgb[subject] = (.54, .24, .18)
+        owner = boundary_ownership(camera(), geom, core=np.ones_like(subject))
+        self.assertFalse(owner.fg[88, 108])
+        self.assertTrue(owner.paint_fg[subject].all())
+        self.assertFalse(owner.paint_fg[:24].any())
+        self.assertEqual(owner.paint_bg_dt[88, 108], 0.)
+        self.assertGreater(owner.paint_bg_dt[0, 0], 20.)
+        geom.alpha[:] = subject
+        geom.alpha[88, 84:115] = .43
+        geom.alpha[50, 60] = 0.
+        isolated = boundary_ownership(camera(), geom)
+        self.assertTrue(isolated.paint_fg[subject].all())
+
+    def test_local_island_majority_and_no_bleed(self):
+        labels = np.zeros((80, 80), np.int32)
+        labels[12:28, 12:28] = 1
+        labels[19, 19] = 2
+        labels[15:18, 15:18] = 3
+        fg = np.zeros_like(labels, bool)
+        fg[5:-5, 5:-5] = True
+        voted = _absorb_tiny_labels(labels, fg, 6)
+        self.assertEqual(voted[19, 19], 1)
+        self.assertTrue((voted[15:18, 15:18] == 3).all())
+        rgb = np.full((80, 80, 3), .1, np.float32)
+        rgb[15:19, 15:19] = (.96, .04, .04)
+        rgb[~fg] = 1.
+        filtered = _edge_safe_rgb(rgb, fg)
+        rgb[~fg] = -2.
+        np.testing.assert_array_equal(filtered[fg], _edge_safe_rgb(rgb, fg)[fg])
+        np.testing.assert_allclose(filtered[5, 5:-5], .1, atol=1e-6)
+        geom = SimpleNamespace(dc_rgb=rgb, depth=np.ones_like(labels, np.float32))
+        for name in ("ligne_claire_flat", "american_comic"):
+            surface = build_surface_paint_plan(preset(name), geom, SimpleNamespace(fg=fg), geom.depth)
+            self.assertTrue(any(p.fill_rgb[0] > .72 and p.fill_rgb[1] < .4 and
+                                cv2.pointPolygonTest(p.rings[0], (17., 17.), False) >= 0
+                                for p in surface.shapes if p.layer_id in ("CEL_COLOR", "COMIC_COLOR")))
+
+    def test_indigo_transition(self):
+        owner, geom, light = fixture()
+        style = preset("swiss_risograph")
+        surface = build_surface_paint_plan(style, geom, owner, light)
+        self.assertTrue(all(s.clip_to_fg for s in surface.shapes))
+        covered = np.zeros(light.shape, np.uint8)
+        for rings in ([s.rings for s in surface.shapes if s.layer_id == "INDIGO"] +
+                      [s.rings for s in surface.halftones]):
+            cv2.fillPoly(covered, [np.rint(r).astype(np.int32) for r in rings], 1)
+        transition = (light >= .08) & (light <= .12) & (cv2.erode(owner.fg.astype(np.uint8), None) > 0)
+        self.assertTrue(transition.any())
+        self.assertTrue(covered[transition].all())
+
+    def test_comic_layers_and_registration(self):
+        owner, geom, light = fixture()
+        spec = preset("comic_halftone")
+        self.assertEqual(spec.name, preset("american_comic").name)
+        self.assertEqual(spec.surface_paint_mode, "comic_halftone")
+        surface = build_surface_paint_plan(spec, geom, owner, light)
+        self.assertEqual(surface.halftone_count, 2)
+        mid, deep = surface.halftones
+        self.assertEqual((mid.dot_radius_px, deep.dot_radius_px), (1.45, 2.25))
+        for screen in (mid, deep):
+            self.assertEqual((screen.angle_deg, screen.dot_spacing_px, screen.offset_xy), (45., 6.2, (0., 0.)))
+        self.assertTrue(.10 <= surface.shadow_fg_fraction <= .22)
+        self.assertTrue({"COMIC_BLACK_CORE", "COMIC_COLOR", "COMIC_HIGHLIGHT"} <=
+                        {s.layer_id for s in surface.shapes})
+        self.assertGreater(len({s.fill_rgb for s in surface.shapes if s.layer_id == "COMIC_COLOR"}), 3)
 
     def test_holes_and_filtering(self):
         mask = np.zeros((128, 128), bool)
@@ -202,6 +278,15 @@ class GraphicSurfaces(unittest.TestCase):
                 self.assertGreaterEqual(metrics["png_svg_fg_region_iou"], .98)
                 self.assertGreaterEqual(metrics["png_svg_ink_f1_1_5px"], .98)
                 self.assertLess(metrics["png_svg_rgb_mae"], .025)
+                if name == "american_comic_halftone":
+                    self.assertLessEqual(metrics["png_svg_rgb_mae"], .005)
+                    self.assertGreaterEqual(metrics["png_svg_fg_region_iou"], .985)
+                    self.assertGreaterEqual(metrics["png_svg_ink_f1_1_5px"], .99)
+                    dots = [{(d.get("cx"), d.get("cy")) for d in group}
+                            for group in tree.findall(".//{*}g[@data-layer]")
+                            if group.get("data-layer").startswith("COMIC_HALFTONE_")]
+                    self.assertEqual(len(dots), 2)
+                    self.assertGreater(len(dots[0] & dots[1]), 100)
 
     def test_screen_only_and_exported_palette(self):
         owner, geom, light = fixture()

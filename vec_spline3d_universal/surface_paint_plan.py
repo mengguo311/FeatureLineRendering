@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter1d
+from scipy.ndimage import gaussian_filter1d, distance_transform_edt
 
 if TYPE_CHECKING:
     from .npr_stroke_physics import ViewStrokePlan
@@ -35,6 +35,7 @@ class VectorHalftoneSpec:
     dot_radius_px: float
     angle_deg: float
     offset_xy: tuple[float, float] = (0., 0.)
+    layer_id: str = "HALFTONE"
 
 
 @dataclass
@@ -82,7 +83,8 @@ def polygon_regions(mask, scale=1., min_area_px=24., smooth=1., *, pixel_edges=F
 
     def ring(c):
         points = gaussian_filter1d(c[:, 0].astype(np.float32), max(.35, smooth*scale), axis=0, mode="wrap")
-        return cv2.approxPolyDP(points, .85*scale, True)[:, 0] + (0. if pixel_edges else .5)
+        tolerance = min(.4, .45*scale) if pixel_edges else .85*scale
+        return cv2.approxPolyDP(points, tolerance, True)[:, 0] + (0. if pixel_edges else .5)
 
     for i, (_, _, child, parent) in enumerate(tree[0]):
         if parent >= 0 or cv2.contourArea(contours[i]) < min_area_px:
@@ -128,38 +130,78 @@ def _palette(rgb, fg, k):
     ids = np.flatnonzero(fg)
     pixels = np.take(lab.reshape(-1, 3), ids, axis=0).astype(np.float32)
     samples = pixels[::max(1, int(np.ceil(len(pixels)/4096)))].copy()
+    # Sparse, high-chroma materials can otherwise lose every centre to
+    # the tonal range of a much larger neutral surface.
+    chroma = np.hypot(pixels[:, 1]-128., pixels[:, 2]-128.)
+    accents = pixels[chroma >= 32.]
+    if len(accents):
+        samples = np.vstack((samples, accents[::max(1, int(np.ceil(len(accents)/512)))]))
+    elif len(samples) == 1:
+        samples = np.repeat(samples, 2, axis=0)
     cv2.setRNGSeed(139)
     _, _, centers = cv2.kmeans(samples, min(len(samples), k), None,
                               (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 16, .3),
-                              1, cv2.KMEANS_PP_CENTERS)
+                              4, cv2.KMEANS_PP_CENTERS)
     centers = centers[centers[:, 0].argsort()]
     # Batch distance avoids allocating an H x W x K x 3 tensor.
     _, nearest = cv2.batchDistance(pixels, centers, cv2.CV_32F, normType=cv2.NORM_L2SQR, K=1)
     labels = np.zeros(fg.shape, np.uint8)
     labels.ravel()[ids] = nearest[:, 0]
-    median = cv2.medianBlur(labels, 5)
-    interior = cv2.erode(fg.astype(np.uint8), np.ones((5, 5), np.uint8))
-    cv2.copyTo(median, interior, labels)
     colors = cv2.cvtColor(centers.round().astype(np.uint8)[None], cv2.COLOR_Lab2RGB)[0]/255.
     return labels, colors
+
+
+def _absorb_tiny_labels(labels, fg, min_px):
+    """Vote on the immediate foreground perimeter, including diagonal contacts."""
+    result = labels.copy()
+    for color in np.unique(labels[fg]):
+        _, ids, stats, _ = cv2.connectedComponentsWithStats((fg & (result == color)).astype(np.uint8))
+        for i in np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] < min_px)+1:
+            x, y, w, h, _ = stats[i]
+            box = np.s_[max(0, y-1):y+h+1, max(0, x-1):x+w+1]
+            island = ids[box] == i
+            edge = cv2.dilate(island.astype(np.uint8), None).astype(bool) & fg[box] & ~island
+            if edge.any():
+                result[box][island] = np.bincount(result[box][edge]).argmax()
+    return result
+
+
+def _edge_safe_rgb(dc, fg):
+    """Extend foreground by the radius of the bilateral kernel before filtering."""
+    rgb = np.nan_to_num(dc).clip(0., 1.).astype(np.float32)
+    if not fg.all():
+        band = cv2.dilate(fg.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool) & ~fg
+        nearest = distance_transform_edt(~fg, return_distances=False, return_indices=True)
+        rgb[band] = rgb[tuple(nearest[:, band])]
+    return cv2.bilateralFilter(rgb, 9, .22, 5.).clip(0., 1.)
+
+
+def _clean_zone(mask, fg, scale, minimum):
+    size = 2*max(1, round(2*scale))+1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    zone = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, kernel)
+    zone = cv2.morphologyEx(zone, cv2.MORPH_CLOSE, kernel).astype(bool) & fg
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(zone.astype(np.uint8))
+    return zone & (stats[:, cv2.CC_STAT_AREA] >= minimum*scale**2)[labels]
 
 
 def build_surface_paint_plan(style, geom, owner, ndotl, scale=1., *, sh_rgb_buf=None, image_space_result=None):
     mode = style.surface_paint_mode
     plan = SurfacePaintPlan(mode)
-    if mode == "none" or not owner.fg.any():
+    fg = getattr(owner, "paint_fg", None)
+    fg = np.asarray(owner.fg if fg is None else fg, bool)
+    if mode == "none" or not fg.any():
         return plan
     dc = getattr(geom, "dc_rgb", None)
     if dc is None:
         dc = sh_rgb_buf
     if dc is None:
         dc = np.full((*owner.fg.shape, 3), .5, np.float32)
-    fg = np.asarray(owner.fg, dtype=bool)
     plan.fg_mask = fg
     area = scale**2
-    plan.fg_clip_rings = [r for rings in polygon_regions(fg, scale, 6*area) for r in rings]
-    rgb = np.where(fg[..., None], np.nan_to_num(dc).clip(0., 1.), -2.).astype(np.float32)
-    rgb = cv2.bilateralFilter(rgb, 9, .22, 5.).clip(0., 1.)
+    plan.fg_clip_rings = [r for rings in polygon_regions(fg, scale, 2*area, .45, pixel_edges=True)
+                          for r in rings]
+    rgb = _edge_safe_rgb(dc, fg)
     lum = rgb @ np.array([.299, .587, .114], np.float32)
 
     def add(mask, color, opacity, layer, minimum=26, smooth=1., offset=(0., 0.), clip=True):
@@ -172,62 +214,90 @@ def build_surface_paint_plan(style, geom, owner, ndotl, scale=1., *, sh_rgb_buf=
         ranked = score.astype(float) + .0001*(x/fg.shape[1]+.3*y/fg.shape[0])
         return fg & (ranked >= np.quantile(ranked[fg], 1.-fraction))
 
-    if mode in ("noir_shadow_mass", "sumi_soft_wash"):
+    def screen(zone, ink, opacity, spacing, radius, name, minimum):
+        rings = [r for region in polygon_regions(zone, scale, minimum*area, .6, pixel_edges=True)
+                 for r in region]
+        if rings:
+            plan.halftones.append(VectorHalftoneSpec(rings, ink, opacity, spacing*scale, radius*scale,
+                                                     45., layer_id=name))
+
+    if mode in ("noir_shadow_mass", "sumi_soft_wash", "comic_halftone", "risograph_duotone"):
         z = geom.depth
         cavity = ((z-_smooth(z, fg, 6*scale))/np.maximum(.012*z, 1e-5)).clip(0., 1.)
         for source, key in (("detail_kind", "geom_valley"), ("surfel_channels", "valley")):
             cue = (getattr(image_space_result, source, None) or {}).get(key)
             if cue is not None:
                 cavity = np.maximum(cavity, cv2.dilate(cue.astype(np.float32), None))
-        if mode == "noir_shadow_mass":
-            score = _smooth(1.-ndotl + .58*cavity + .18*(1.-lum), fg, 1.5*scale)
-            size = 2*max(1, round(2*scale))+1
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
-            target = style.noir_shadow_target_frac
-            mask = cv2.morphologyEx(top(score, target).astype(np.uint8), cv2.MORPH_OPEN, kernel)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel).astype(bool) & fg
-            _, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
-            mask &= (stats[:, cv2.CC_STAT_AREA] >= 36*area)[labels]
-            plan.shadow_mask = mask
-            plan.shadow_fg_fraction = float(mask[fg].mean())
-            add(mask, (.04, .04, .05), 1., "NOIR_MASS", 30)
-        else:
-            score = _smooth(1.-ndotl + .35*cavity + .68*(1.-lum), fg, 10.*scale)
-            # Reserve extra paper for ink where narrow forms are mostly edges.
-            distance = getattr(owner, "fg_dt", None)
-            if distance is None:
-                distance = cv2.distanceTransform(fg.astype(np.uint8), cv2.DIST_L2, 5)
-            pool = .37 * max(.33, np.mean(distance[fg] > 5.*scale))
-            for j, (frac, opacity) in enumerate(((pool, .14), (.5*pool, .32))):
-                add(top(score, frac), (.10, .10, .11), opacity, f"SUMI_{j}", 260, 3.)
+    if mode == "noir_shadow_mass":
+        score = _smooth(1.-ndotl + .58*cavity + .18*(1.-lum), fg, 1.5*scale)
+        mask = _clean_zone(top(score, style.noir_shadow_target_frac), fg, scale, 36)
+        plan.shadow_mask = mask
+        plan.shadow_fg_fraction = float(mask[fg].mean())
+        add(mask, (.04, .04, .05), 1., "NOIR_MASS", 30)
+    elif mode == "sumi_soft_wash":
+        score = _smooth(1.-ndotl + .35*cavity + .68*(1.-lum), fg, 10.*scale)
+        # Reserve extra paper for ink where narrow forms are mostly edges.
+        distance = getattr(owner, "fg_dt", None)
+        if distance is None:
+            distance = cv2.distanceTransform(fg.astype(np.uint8), cv2.DIST_L2, 5)
+        pool = .37 * max(.33, np.mean(distance[fg] > 5.*scale))
+        for j, (frac, opacity) in enumerate(((pool, .14), (.5*pool, .32))):
+            add(top(score, frac), (.10, .10, .11), opacity, f"SUMI_{j}", 260, 3.)
     elif mode == "risograph_duotone":
-        warm = _smooth(.65*(rgb[..., 0]-rgb[..., 2]) + .48*lum + .35*ndotl, fg, 3.*scale)
-        add(top(warm, .51), style.riso_ink_a_rgb, 1., "VERMILION", 35, 1.6,
-            tuple(v*scale for v in style.riso_offset_px), False)
-        add(ndotl < .08, style.riso_ink_b_rgb, .88, "INDIGO")
-        mid = fg & (ndotl >= .12) & (ndotl <= .52)
-        rings = [r for region in polygon_regions(mid, scale, 20*area) for r in region]
-        if rings:
-            plan.halftones.append(VectorHalftoneSpec(rings, style.riso_ink_b_rgb, .62, 6.5*scale, 1.8*scale, 45.))
+        warm = _smooth(.65*(rgb[..., 0]-rgb[..., 2]) + .48*lum + .35*ndotl, fg, 4.2*scale)
+        red = _clean_zone(top(warm, .55), fg, scale, 35)
+        # Extend the colour plate over the contact edge before registration.
+        # Its final clip is stationary, so the shift cannot stain the paper.
+        shift = tuple(v*scale for v in style.riso_offset_px)
+        margin = int(np.ceil(max(map(abs, shift))))
+        plate = cv2.dilate(red.astype(np.uint8), None, iterations=margin)
+        plate &= (~fg | red).astype(np.uint8)
+        for rings in polygon_regions(plate, scale, 35*area, 1., pixel_edges=True):
+            plan.shapes.append(VectorPolygonShape(rings, style.riso_ink_a_rgb, 1., "VERMILION", shift, True))
+        score = _smooth(1.-ndotl + .35*cavity, fg, 2.4*scale)
+        # Limit the spot ink on views where a whole face turns away from the key.
+        solid = _clean_zone(top(score, .20) | (top(score, .23) & (ndotl < .16)), fg, scale, 20)
+        add(solid, style.riso_ink_b_rgb, .88, "INDIGO", 12, .6)
+        # Reserve paper only for coherent bright, cool crests. Extend the
+        # screen into the solid by .06 and cover any cracks left by cleanup.
+        registration = np.float32([[1., 0., shift[0]], [0., 1., shift[1]]])
+        registered = cv2.warpAffine(plate, registration, fg.shape[::-1], flags=cv2.INTER_NEAREST).astype(bool)
+        lit = _clean_zone((ndotl > .56) & fg & (lum > .55) & ~registered, fg, scale, 35)
+        transition = (ndotl >= .10) & (ndotl <= .56)
+        mid = fg & ~lit & (transition | (~solid & (~registered | (ndotl <= .56))))
+        screen(mid, style.riso_ink_b_rgb, .62, 6.5, 1.8, "INDIGO_HALFTONE", 2)
     else:
-        cel = mode == "cel_flat_islands"
-        lift, saturation = (.18, 1.18) if cel else (.26, style.wash_saturation)
+        comic = mode == "comic_halftone"
+        flat = comic or mode == "cel_flat_islands"
+        lift, saturation = (.22, 1.28) if comic else ((.18, 1.18) if flat else (.26, style.wash_saturation))
         tint = (lum[..., None] + saturation*(rgb-lum[..., None])).clip(0., 1.)
-        palette_input = _smooth(lift+(1.-lift)*tint, fg, (1.6 if cel else 4.)*scale)
-        labels, colors = _palette(palette_input.clip(0., 1.), fg, style.cel_palette_colors if cel else 5)
-        opacity = 1. if cel else style.wash_opacity
+        palette_input = _smooth(lift+(1.-lift)*tint, fg, (1. if flat else 2.4)*scale)
+        labels, colors = _palette(palette_input.clip(0., 1.), fg, style.cel_palette_colors if flat else 5)
+        labels = _absorb_tiny_labels(labels, fg, (6 if flat else 14)*area)
+        opacity = 1. if flat else style.wash_opacity
         dominant = colors[np.bincount(labels[fg]).argmax()]
         plan.shapes.append(VectorPolygonShape(plan.fg_clip_rings, tuple(dominant), opacity,
                                               "PALETTE_BASE", clip_to_fg=True))
+        layer = "COMIC_COLOR" if comic else ("CEL_COLOR" if flat else "ARCH_WASH")
+        minimum = max(3., 4.*area) if flat else max(6., 10.*area)
         for i, color in enumerate(colors):
-            for rings in polygon_regions(fg & (labels == i), scale, (24 if cel else 60)*area,
-                                         1. if cel else 2., pixel_edges=True):
-                plan.shapes.append(VectorPolygonShape(rings, tuple(color), opacity,
-                                                      "CEL_COLOR" if cel else "ARCH_WASH",
+            for rings in polygon_regions(fg & (labels == i), scale, minimum, .45, pixel_edges=True):
+                plan.shapes.append(VectorPolygonShape(rings, tuple(color), opacity, layer,
                                                       clip_to_fg=True, stroke_width_px=.9*scale))
-        add(ndotl < .22, (.14, .18, .34), .20 if cel else .14, "COOL_SHADE")
-        if cel:
-            add(ndotl > .72, (1., .99, .94), .16, "WARM_LIGHT")
+        if comic:
+            score = _smooth((1.-ndotl) + .42*cavity + .14*(1.-lum), fg, 2.4*scale)
+            mid, deep, core = (_clean_zone(top(score, frac), fg, scale, minimum)
+                               for frac, minimum in ((.52, 32), (.30, 32), (.14, 24)))
+            plan.shadow_mask = core
+            plan.shadow_fg_fraction = float(core[fg].mean())
+            screen(mid & ~core, (.06, .06, .09), .78, 6.2, 1.45, "COMIC_HALFTONE_MID", 2)
+            screen(deep & ~core, (.04, .04, .06), .94, 6.2, 2.25, "COMIC_HALFTONE_DEEP", 2)
+            add(core, (.03, .03, .04), 1., "COMIC_BLACK_CORE", 24, .6)
+            add(_clean_zone((ndotl > .76) & fg, fg, scale, 30), (1., .99, .95), .24, "COMIC_HIGHLIGHT", 30)
+        else:
+            add(ndotl < .22, (.14, .18, .34), .20 if flat else .14, "COOL_SHADE")
+            if flat:
+                add(ndotl > .72, (1., .99, .94), .16, "WARM_LIGHT")
     return plan
 
 
@@ -254,7 +324,7 @@ def emit_surface_svg(root, plan, hex_color):
         if shape.layer_id == "PALETTE_BASE":
             palette = ET.SubElement(group, "g", opacity=str(round(shape.fill_opacity*255)/255),
                                     **{"clip-path": fg})
-        pigment = palette is not None and shape.layer_id in ("PALETTE_BASE", "CEL_COLOR", "ARCH_WASH")
+        pigment = palette is not None and shape.layer_id in ("PALETTE_BASE", "CEL_COLOR", "COMIC_COLOR", "ARCH_WASH")
         key = (shape.layer_id, shape.clip_to_fg)
         if key != previous:
             layer = ET.SubElement(palette if pigment else group, "g", **{"data-layer": shape.layer_id})
@@ -275,7 +345,7 @@ def emit_surface_svg(root, plan, hex_color):
     for i, spec in enumerate(plan.halftones):
         region = clip(f"SCREEN_{i}", spec.rings, spec.offset_xy)
         dots = ET.SubElement(screen, "g", fill=hex_color(spec.ink_rgb),
-                             **{"clip-path": region, "fill-opacity": str(spec.opacity)})
+                             **{"clip-path": region, "fill-opacity": str(spec.opacity), "data-layer": spec.layer_id})
         angle = np.deg2rad(spec.angle_deg)
         c, s = np.cos(angle), np.sin(angle)
         basis = np.array([[c, s], [-s, c]])*spec.dot_spacing_px
@@ -286,5 +356,12 @@ def emit_surface_svg(root, plan, hex_color):
             x0, y0 = np.floor(coords.min(0)).astype(int)
             x1, y1 = np.ceil(coords.max(0)).astype(int)
             cells.update((x, y) for y in range(y0, y1+1) for x in range(x0, x1+1))
-        for x, y in np.array(sorted(cells)) @ basis + spec.offset_xy:
+        # Cull far-away centres conservatively, leaving exact cuts to SVG.
+        centers = np.array(sorted(cells)) @ basis
+        w, h = np.ceil(np.concatenate(spec.rings).max(axis=0)).astype(int)+1
+        mask = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(mask, [np.rint(r).astype(np.int32) for r in spec.rings], 1)
+        mask = cv2.dilate(mask, None, iterations=int(np.ceil(spec.dot_radius_px))+1)
+        ix, iy = np.rint(centers).astype(int).clip(0, [w-1, h-1]).T
+        for x, y in centers[mask[iy, ix] != 0] + spec.offset_xy:
             ET.SubElement(dots, "circle", cx=f"{x:.3f}", cy=f"{y:.3f}", r=f"{spec.dot_radius_px:.3f}")

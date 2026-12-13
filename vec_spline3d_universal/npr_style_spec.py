@@ -212,7 +212,7 @@ class PersonalizedNPRStyleSpec:
         if self.render_mode not in {"legacy_h12", "vector_strict", "raster_enhanced"}:
             raise ValueError("Invalid rendering mode")
         if self.surface_paint_mode not in {"none", "noir_shadow_mass", "sumi_soft_wash",
-                                           "cel_flat_islands", "risograph_duotone", "arch_wash_v2"}:
+                                           "cel_flat_islands", "comic_halftone", "risograph_duotone", "arch_wash_v2"}:
             raise ValueError("Invalid surface paint mode")
         if self.light_space not in {"camera", "world"}:
             raise ValueError("Invalid light space")
@@ -928,6 +928,20 @@ def _graphic_presets():
              details=dict(geom_ridge=pen(1.45, black, action="CONVERT_TO_HIGHLIGHT"),
                           photo_groove=drop()))
 
+    comic = (.06, .06, .08)
+    register("american_comic_halftone", "03 美漫波点阴影", "American Comic Halftone", "comic_halftone",
+             (.980, .970, .938), (.45, 7.2), [
+                 pen(4.4, black, min_width_px=1.6, max_width_px=6.8, outward_shift_frac=.60,
+                     hole_width_scale=.58, opacity=1.),
+                 pen(2.2, (.05, .05, .06)),
+                 pen(1.35, comic),
+                 pen(1.15, comic, min_salience=.52, opacity=.86),
+                 pen(.95, comic, min_salience=.44, opacity=.88)],
+             cel_palette_colors=8, light_azimuth_deg=-48., light_elevation_deg=34.,
+             light_weight_gain=.48, cavity_ao_gain=.42, curvature_weight_gain=.34,
+             details=dict(geom_ridge=pen(1.05, comic, action="CONVERT_TO_HIGHLIGHT"),
+                          photo_step=pen(.85, comic, min_salience=.46, opacity=.88)))
+
     def brush(width, **kwargs):
         return pen(width, black, stroke_mode="calligraphy", dry_brush_strength=.74, **kwargs)
 
@@ -971,7 +985,7 @@ def _graphic_presets():
 
 
 H13_PORTFOLIO_PRESET_ORDER = (
-    "minimal_graphic", "noir_ink", "sumi_e_brush", "ligne_claire_flat",
+    "minimal_graphic", "noir_ink", "american_comic_halftone", "ligne_claire_flat",
     "swiss_risograph", "technical_cad_xray", "arch_pen_wash_v2",
 )
 
@@ -991,7 +1005,8 @@ SIGNATURE_NPR_PRESETS: dict[str, PersonalizedNPRStyleSpec] = build_signature_npr
 
 def get_npr_style_preset(name: str) -> PersonalizedNPRStyleSpec:
     """Return a deep copy of a named signature NPR preset."""
-    name = {"engraving_stipple": "scientific_stipple_engraving", "blueprint_xray": "technical_cad_xray"}.get(name, name)
+    name = {"engraving_stipple": "scientific_stipple_engraving", "blueprint_xray": "technical_cad_xray",
+            "comic_halftone": "american_comic_halftone", "american_comic": "american_comic_halftone"}.get(name, name)
     if name not in SIGNATURE_NPR_PRESETS:
         raise KeyError(f"Unknown NPR preset {name!r}; choose from {SIGNATURE_NPR_PRESET_ORDER}")
     return copy.deepcopy(SIGNATURE_NPR_PRESETS[name])

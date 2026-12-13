@@ -128,6 +128,14 @@ class BoundaryOwnership:
     bg_dt: np.ndarray
     crowding: np.ndarray
     isolated: bool
+    paint_fg: np.ndarray | None = None
+    paint_bg_dt: np.ndarray | None = None
+
+    def __post_init__(self):
+        if self.paint_fg is None:
+            self.paint_fg = self.fg
+        if self.paint_bg_dt is None:
+            self.paint_bg_dt = cv2.distanceTransform((~self.paint_fg).astype(np.uint8), cv2.DIST_L2, 0)
 
     def classify(self, x, y):
         if not self.fg[y, x] or self.fg_dt[y, x] > 1.5:
@@ -149,13 +157,12 @@ def _exterior_confidence(solid, d):
     return confidence
 
 
-def _paint_support(fg, depth, dc):
+def _paint_support(fg, lab, curves):
     """Exclude detached overexposed backdrop sheets from opaque scan pigment."""
     count, labels, stats, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8))
     if count <= 2:
         return fg
     h, w = fg.shape
-    confidence = _exterior_confidence(fg, depth)
     keep = np.ones(count, bool)
     keep[0] = False
     main = 1+stats[1:, cv2.CC_STAT_AREA].argmax()
@@ -164,30 +171,130 @@ def _paint_support(fg, depth, dc):
         if i == main or min(x, y, w-x-dx, h-y-dy) > .04*min(h, w):
             continue
         sample = labels[y:y+dy, x:x+dx] == i
-        color = dc[y:y+dy, x:x+dx][sample]
-        support = confidence[y:y+dy, x:x+dx][sample]
-        if np.median(color) > .85 and (support >= .55).mean() < .05:
+        color = lab[y:y+dy, x:x+dx][sample]
+        if (not curves[y:y+dy, x:x+dx][sample].any() and np.median(color[:, 0]) > .88
+                and color.std(axis=0).max() < .03):
             keep[i] = False
     return keep[labels]
 
 
-def boundary_ownership(view, geom_buf, hr=None, net=None, *, core=None, paint_rgb=None):
+def _background_components(mask):
+    count, labels, stats, _ = cv2.connectedComponentsWithStatsWithAlgorithm(
+        mask.astype(np.uint8), 4, cv2.CV_32S, cv2.CCL_WU)
+    border = np.zeros(count, bool)
+    border[_border(labels)] = True
+    border[0] = False
+    return labels, border, stats[:, cv2.CC_STAT_AREA]
+
+
+def _fill_holes(mask, limit):
+    labels, border, sizes = _background_components(~mask)
+    holes = ~border & (sizes <= limit)
+    holes[0] = False
+    return mask | holes[labels]
+
+
+def _complete_paint(fg, geom, core, dc, curves, detail):
+    """Grow pigment onto low-relief surfaces without granting them silhouette ownership."""
+    z = geom.depth
+    valid = np.isfinite(z) & (z > .15) & (geom.alpha >= .5)
+    core = np.asarray(core, bool) & valid
+    curves = np.zeros_like(fg) if curves is None else np.asarray(curves, bool)
+    plane = _plane(z, core)
+    relief = np.abs(1.-z*plane) if plane is not None else np.full_like(z, np.inf)
+    evidence = curves.copy()
+    if detail is not None:
+        evidence |= (detail > .12) & core
+    lab = None
+    backdrop = np.zeros_like(fg)
+    uniform = relief < .001
+    if dc is None:
+        # Without colour, rely on coherent relative height above the support.
+        evidence |= core & (relief > .003)
+    if dc is not None:
+        lab = cv2.cvtColor(np.rint(255*np.clip(dc, 0., 1.)).astype(np.uint8), cv2.COLOR_RGB2Lab)
+        lab = lab.astype(np.float32)/255.
+        # Estimate the paper from border samples outside confirmed object sheets.
+        samples = _border(lab)[_border(valid & ~fg)]
+        if len(samples):
+            border_color = np.median(samples, axis=0)
+            delta = np.max(abs(lab-border_color), axis=2)
+            contrast = (cv2.dilate(lab, None)-cv2.erode(lab, None)).max(axis=2)
+            evidence |= core & (contrast > .06)
+            uniform = (delta < .042) & (contrast < .04)
+            # A uniformly coloured stone or facade can itself be the fitted plane.
+            if np.max(samples.std(axis=0)) < .10:
+                evidence |= core & (delta > .085)
+            # A lit table varies in luminance under the object. Its chroma
+            # and local contrast remain consistent across the contact shadow.
+            chroma = np.max(abs(lab[..., 1:]-border_color[1:]), axis=2)
+            backdrop = (chroma < .035) & (delta < .21) & (contrast < .065)
+            if border_color[0] < .9:
+                uniform |= backdrop
+                # Small surface scratches on a coloured table can themselves
+                # project as curves. Require corroboration outside flat table patches.
+                size = 2*max(2, round(20*max(z.shape)/800))+1
+                table = cv2.blur(backdrop.astype(np.float32), (size, size)) > .60
+                curves = curves & ~(table & (cv2.blur(chroma, (5, 5)) < .04) & ~fg)
+            # Repair enclosed gaps in the sampled core on textured faces.
+            enclosed = _fill_holes(core, .012*z.size) & ~core
+            core |= enclosed & (delta > .085) & ~backdrop
+        fg = _paint_support(fg, lab, curves)
+
+    radius = max(1, round(5*max(z.shape)/800))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,)*2)
+    protected = cv2.dilate(evidence.astype(np.uint8), kernel).astype(bool)
+    empty = ~fg & (~core | (relief <= .022) | uniform) & (~protected | (uniform & ~curves))
+    labels, border, _ = _background_components(empty)
+    paint = valid & (fg | core) & ~border[labels]
+    paint = cv2.morphologyEx(paint.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    paint = _fill_holes(paint.astype(bool), .002*z.size) & valid
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(paint.astype(np.uint8))
+    drop = np.zeros(len(stats), bool)
+    drop[_border(labels)] = True
+    nearby = cv2.dilate(backdrop.astype(np.uint8), kernel).astype(bool)
+    counts = np.bincount(labels[nearby & ~fg], minlength=len(stats))
+    drop |= counts > .65*stats[:, cv2.CC_STAT_AREA]
+    drop &= stats[:, cv2.CC_STAT_AREA] < .004*z.size
+    drop[labels[curves]] = False
+    paint &= ~drop[labels]
+    return _paint_support(paint, lab, curves) if lab is not None else paint
+
+
+def boundary_ownership(view, geom_buf, hr=None, net=None, *, core=None, paint_rgb=None,
+                       curve_mask=None, detail=None):
     fg, isolated = foreground_mask(view, geom_buf, hr, core)
-    if paint_rgb is not None and not isolated:
-        fg = _paint_support(fg, geom_buf.depth, paint_rgb)
+    if isolated:
+        paint = _fill_holes(geom_buf.alpha >= .42, 24) | fg
+    else:
+        if core is None and callable(getattr(hr, "is_in_foreground_core", None)):
+            from .image_space_line_layer import _lift
+            y, x = np.nonzero((geom_buf.depth > .15) & (geom_buf.alpha >= .5))
+            core = np.zeros_like(fg)
+            core[y, x] = hr.is_in_foreground_core(_lift(view, x, y, geom_buf.depth[y, x]),
+                                                  max_dist_p=30., hull_margin_p=32.)
+        if curve_mask is None and getattr(net, "curves", None):
+            # Standalone plans do not have the hybrid pass's visible backbone.
+            from .image_space_line_layer import _project
+            curve_mask = np.zeros_like(fg)
+            xyz = net.to_line_gaussians(color_mode="ink")["means"]
+            uv, depth, inside = _project(xyz, view)
+            x, y = np.rint(uv[inside]).astype(int).T
+            z = geom_buf.depth[y, x]
+            visible = np.abs(z-depth[inside]) <= .015*z
+            curve_mask[y[visible], x[visible]] = True
+        if paint_rgb is None:
+            paint_rgb = getattr(geom_buf, "dc_rgb", None)
+        paint = _complete_paint(fg, geom_buf, fg if core is None else core, paint_rgb, curve_mask, detail)
     h, w = fg.shape
     # Explicit SAUF avoids the default 4-connected labeller crash in OpenCV 4.5.5.
-    _, labels, stats, _ = cv2.connectedComponentsWithStatsWithAlgorithm(
-        (~fg).astype(np.uint8), 4, cv2.CV_32S, cv2.CCL_WU)
-    exterior = np.zeros(len(stats), bool)
-    exterior[_border(labels)] = True
-    exterior[0] = False
-    holes = ~exterior & (stats[:, cv2.CC_STAT_AREA] >= max(48, .00012*h*w))
+    labels, exterior, sizes = _background_components(~fg)
+    holes = ~exterior & (sizes >= max(48, .00012*h*w))
     holes[0] = False
     # A clipped subject can also enclose a tiny backdrop notch against the frame.
     # Absorb these into the solid without reclassifying them as interior holes.
     if not isolated and exterior.sum() > 1:
-        exterior &= stats[:, cv2.CC_STAT_AREA] >= .008*h*w
+        exterior &= sizes >= .008*h*w
     ext_bg, hole_bg = exterior[labels], holes[labels]
     # Treat sub-threshold holes as solid for distance and clearance as well.
     solid = ~(ext_bg | hole_bg)
@@ -218,7 +325,7 @@ def boundary_ownership(view, geom_buf, hr=None, net=None, *, core=None, paint_rg
             live &= solid[yy, xx] == (direction < 0)
             length += live
         target[y, x] = length
-    return BoundaryOwnership(fg, ext_bg, hole_bg, confidence, normal, gap, body, inside, outside, crowding, isolated)
+    return BoundaryOwnership(fg, ext_bg, hole_bg, confidence, normal, gap, body, inside, outside, crowding, isolated, paint)
 
 
 def _smoothstep(t):

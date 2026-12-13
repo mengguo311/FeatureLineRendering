@@ -650,7 +650,10 @@ def _emit_ink(group, rib, attributes, ss, *, detail=False, exact=False, graphic=
     uv = rib.uv + (0.5 if detail or exact else 0.5 / ss)
     radius = 0.5 * rib.width_px
     if exact:
-        radius = np.maximum(.06 if graphic else .25, radius)
+        # Half-pixel drafting hairlines at low opacity can disappear under
+        # native SVG antialiasing. Preserve a 0.7 px footprint on blueprints.
+        floor = .35 if drafting else (.06 if graphic else .25)
+        radius = np.maximum(floor, radius)
     elif not detail:
         # Inclusive fillPoly edges plus the LINE_AA fringe.
         radius = np.maximum(0.45 / ss, radius) + 0.80 / ss
