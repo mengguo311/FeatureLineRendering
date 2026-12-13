@@ -55,6 +55,15 @@ class RaDeGeometryBuffer:
     distortion: np.ndarray  # (H, W) float32 ray depth distortion
     depth_jump: np.ndarray  # (H, W) float32 relative Sobel discontinuity on pinhole-cleaned depth
 
+    dc_rgb: np.ndarray | None = None
+
+    @property
+    def geom_conf(self) -> np.ndarray:
+        """Continuous sheet reliability. Native distortion is a small ray-depth variance."""
+        error = np.abs(self.expected_depth - self.middepth) / np.maximum(self.depth, .25)
+        penalty = (error / .016)**2 + np.maximum(self.distortion, 0.) / 2.e-5
+        return np.nan_to_num(self.alpha.clip(0., 1.)**2 / (1. + penalty)).astype(np.float32)
+
 
 def compute_rade_depth_jump(depth: np.ndarray, alpha: np.ndarray) -> np.ndarray:
     """Compute relative depth gradient |grad z| / max(z, 0.25) from RaDe-GS surface depth."""
@@ -144,8 +153,11 @@ class RaDeGSSurfaceModel:
         self.zero_cols_t = torch.zeros_like(self.means_t)
         self.m2d_t = torch.zeros_like(self.means_t)
 
+        self.dc_rgb_t = None
         if include_sh and "f_dc_0" in names_set:
             dc = get_v([f"f_dc_{i}" for i in range(3)])
+            self.dc_rgb_t = torch.clamp(.28209479177387814 * torch.as_tensor(dc, device=device) + .5,
+                                        0., 1.).contiguous()
             rest = get_v([f"f_rest_{i}" for i in range(45)]).reshape(-1, 3, 15)
             shs = np.ascontiguousarray(np.concatenate([dc[:, :, None], rest], axis=-1).transpose(0, 2, 1))
             self.shs_t: torch.Tensor | None = torch.tensor(shs, device=device).contiguous()
@@ -340,3 +352,17 @@ class RaDeGSSurfaceModel:
         rgb = rast_out[0].permute(1, 2, 0).clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
         geom = self._unpack_geometry(rast_out, w2c, fx, fy, cx, cy)
         return rgb, geom
+
+    @torch.no_grad()
+    def render_dc_rgb(self, view, bg_val: float = 1.) -> np.ndarray:
+        """Render clamped SH0 colors using the same camera and Gaussian footprint."""
+        if self.dc_rgb_t is None:
+            raise ValueError("DC rendering requires an SH-enabled model")
+        if self.device.type == "cuda":
+            torch.cuda.set_device(self.device)
+        settings = self._build_settings(view.w2c, view.fx, view.fy, view.cx, view.cy,
+                                        view.width, view.height, bg_val, 0)
+        rgb = GaussianRasterizer(settings)(
+            means3D=self.means_t, means2D=self.m2d_t, colors_precomp=self.dc_rgb_t,
+            opacities=self.op_t, scales=self.scales_t, rotations=self.rots_t)[0]
+        return rgb.permute(1, 2, 0).clamp(0., 1.).contiguous().cpu().numpy()

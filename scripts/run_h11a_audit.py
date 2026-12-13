@@ -122,7 +122,7 @@ CONFIGS = {
     "A0": ImageSpaceLineConfig(selection_mode="h7", promote_architectural_frames=True),
     "A1": ImageSpaceLineConfig(selection_mode="h7", promote_architectural_frames=False),
     "Control": ImageSpaceLineConfig(selection_mode="h7", promote_architectural_frames=False, soft_detail_gain=1.5),
-    "A4": ImageSpaceLineConfig.h11(),
+    "A4": replace(ImageSpaceLineConfig.h11(), multimodal_detail=False),
 }
 
 

@@ -109,6 +109,7 @@ class ImageSpaceLineConfig:
     promote_architectural_frames: bool = True
     h11_detail_mode: bool = False
     soft_detail_gain: float = 1.
+    multimodal_detail: bool = True
 
     @classmethod
     def h11(cls):
@@ -164,6 +165,10 @@ class ImageSpaceLineLayerResult:
     soft_detail_dark_rgb: np.ndarray | None = None
     h11_detail_mode: bool = False
     soft_detail_geometry: np.ndarray | None = None
+    tangent_xy: np.ndarray | None = None
+    detail_confidence: np.ndarray | None = None
+    detail_kind: dict[str, np.ndarray] | None = None
+    specular_gain: np.ndarray | None = None
 
 
 @lru_cache(maxsize=8)
@@ -194,6 +199,10 @@ _DETAIL_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="c2l50")
 
 
 def _surface_ink(boundary, rgb, u, v):
+    return _surface_profiles(boundary, rgb, u, v)[:2]
+
+
+def _surface_profiles(boundary, rgb, u, v):
     fields = boundary.analyze(rgb, dict(scales=[1.4, 2.8, 5.6]))
     coherence = np.clip(fields.get("coherence", 1.), 0., 1.)
     gate = .35 + .65 * np.clip((coherence - .18) / .42, 0., 1.)
@@ -202,7 +211,7 @@ def _surface_ink(boundary, rgb, u, v):
     dx, dy = np.moveaxis(1.6 * fields["normal"], -1, 0)
     plus, minus = _sample(rgb, u + dx, v + dy), _sample(rgb, u - dx, v - dy)
     luma = np.array([.2126, .7152, .0722], np.float32)
-    return ink, np.where(((plus - minus) @ luma < 0)[..., None], plus, minus)
+    return ink, np.where(((plus - minus) @ luma < 0)[..., None], plus, minus), fields["normal"]
 
 
 def _backbone_samples(polylines, shape, for_welding=False):
@@ -1046,7 +1055,8 @@ def extract_depth_coupled_image_space_lines(
     if cfg.enable_soft_c2l50_detail and rgb is not None and min(shape) >= 64:
         boundary = _get_c2l50_boundary(cfg.c2l_code_dir)
         if boundary is not None:
-            detail_job = _DETAIL_WORKER.submit(_surface_ink, boundary, rgb, u, v)
+            detector = _surface_profiles if cfg.h11_detail_mode and cfg.multimodal_detail else _surface_ink
+            detail_job = _DETAIL_WORKER.submit(detector, boundary, rgb, u, v)
     eligible = core.copy()
     geom_eligible = eligible
     if coverage.any():
@@ -1086,6 +1096,14 @@ def extract_depth_coupled_image_space_lines(
         if cfg.enable_depth_geom:
             en3x3 = maximum_filter(raw_energy, size=3)
 
+    surface = None
+    if detail_job is not None and cfg.h11_detail_mode and cfg.multimodal_detail:
+        from .surface_detail_cues import surface_geometry
+        surface = surface_geometry(view, geom)
+        if not cfg.enable_depth_geom:
+            surface.fold.fill(0.)
+            surface.cliff.fill(0.)
+            surface.fold_corrob.fill(0.)
     if cfg.enable_depth_geom:
         raw_cliff, raw_fold, dx, dy, fx, fy = _geom_response(geom, depth, valid, core, u, v)
         if warp is not None:
@@ -1115,9 +1133,10 @@ def extract_depth_coupled_image_space_lines(
                     arc = np.linalg.norm(np.diff(segment, axis=0), axis=1).sum()
                     tort = arc / max(np.linalg.norm(segment[-1] - segment[0]), 1.)
                     straight = med_fold >= cfg.fold_uncorrob_min_deg and len(i) >= 12 and tort <= 1.24
-                    if med_en < cfg.fold_photo_corrob_min and not straight:
+                    persistent = surface is not None and np.median(surface.fold[pixels]) >= .30
+                    if med_en < cfg.fold_photo_corrob_min and not (straight or persistent):
                         continue
-                    if len(i) <= 18 and tort >= 1.30 and med_fold < 36. and med_en < .135:
+                    if not persistent and len(i) <= 18 and tort >= 1.30 and med_fold < 36. and med_en < .135:
                         continue
                 strength = np.maximum(cliff[pixels] / cfg.depth_jump_strong,
                                       fold[pixels] / cfg.normal_fold_strong_deg)
@@ -1223,7 +1242,21 @@ def extract_depth_coupled_image_space_lines(
             strokes, backbone_polylines, view, geom, cfg)
     raw_soft_ink = None
     if detail_job is not None:
-        raw_soft_ink, result.soft_detail_dark_rgb = detail_job.result()
+        if cfg.h11_detail_mode and cfg.enable_depth_geom:
+            result.soft_detail_geometry = np.maximum(
+                raw_cliff / cfg.depth_jump_strong, raw_fold / cfg.normal_fold_strong_deg).clip(0., 1.)
+        if surface is None:
+            raw_soft_ink, result.soft_detail_dark_rgb = detail_job.result()
+        else:
+            raw_soft_ink, result.soft_detail_dark_rgb, step_n = detail_job.result()
+            from .surface_detail_cues import fuse_detail
+            field = fuse_detail(rgb, getattr(geom, "dc_rgb", None), raw_soft_ink, step_n, surface,
+                                result.soft_detail_geometry)
+            raw_soft_ink = field.fused_ink
+            result.tangent_xy = field.tangent_xy
+            result.detail_confidence = field.detail_confidence
+            result.detail_kind = field.detail_kind
+            result.specular_gain = field.specular_gain
         if warp is not None and temporal_state.prev_soft_ink is not None:
             raw_soft_ink = blend(raw_soft_ink, temporal_state.prev_soft_ink).astype(np.float32)
         core_soft = cv2.GaussianBlur((core & (geom.alpha > .48)).astype(np.float32), (0, 0), .7)
@@ -1236,9 +1269,6 @@ def extract_depth_coupled_image_space_lines(
         if cfg.soft_detail_gain != 1.:
             soft_ink = np.clip(soft_ink * cfg.soft_detail_gain, 0., 1.)
         result.h11_detail_mode = cfg.h11_detail_mode
-        if cfg.h11_detail_mode and cfg.enable_depth_geom:
-            result.soft_detail_geometry = np.maximum(
-                raw_cliff / cfg.depth_jump_strong, raw_fold / cfg.normal_fold_strong_deg).clip(0., 1.)
         result.soft_detail_ink = soft_ink
         result.soft_detail_depth = lifted.astype(np.float32, copy=False)
         stats.update(soft_detail_active=1, soft_detail_px=int((soft_ink >= cfg.soft_detail_eval_thresh).sum()))

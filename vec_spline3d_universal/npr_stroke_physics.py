@@ -8,7 +8,7 @@ camera pose/intrinsics (`w2c, fx, fy, cx, cy, width, height`) are ever read.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -845,10 +845,32 @@ def _suppressed_indications(chains, sparsity, p_med):
     return {candidates[i].chain_id for i in suppressed}
 
 
-def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewport_scale, paper):
+def _unowned_spans(rib, tree, z, width):
+    """Clip discrete spans against actual calibrated paths before SVG grouping."""
+    distance, ids = tree.query(rib.uv, k=min(8, len(z)))
+    same = abs(z[ids]-rib.depth[:, None]) <= .015*rib.depth[:, None]
+    covered = (same & (distance <= .5*(width[ids]+rib.width_px[:, None])+.9)).any(1)
+    if not covered.any():
+        yield rib
+        return
+    keep = np.flatnonzero(~covered)
+    for run in np.split(keep, np.flatnonzero(np.diff(keep) > 1)+1):
+        if len(run) < 2:
+            continue
+        gain = None if rib.soft_ink_gain is None else np.broadcast_to(rib.soft_ink_gain, rib.alpha.shape)[run]
+        yield replace(rib, uv=rib.uv[run], width_px=rib.width_px[run], rgb=rib.rgb[run],
+                      alpha=rib.alpha[run], depth=rib.depth[run], soft_ink_gain=gain, is_closed=False)
+
+
+def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewport_scale, paper, specular_gain=None):
     categories = {"IS_DEPTH_GEOM": "RIDGE_VALLEY_SUGGESTIVE",
                   "IS_FLOW_APPEARANCE": "MATERIAL_ALBEDO_EDGE",
                   "IS_SPECULAR_ACCENT": "SHADING_DETAIL_LINE"}
+    owner = None
+    if specular_gain is not None and plan.soft_detail_ribbons:
+        detail = plan.soft_detail_ribbons
+        owner = (cKDTree(np.concatenate([r.uv for r in detail])), np.concatenate([r.depth for r in detail]),
+                 np.concatenate([r.width_px for r in detail]))
     for st in strokes:
         if len(st.uv) < 2 or st.layer not in categories:
             continue
@@ -924,8 +946,16 @@ def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewp
                 if ribbon.rasterize:
                     ribbon.soft_ink_gain = np.asarray(gain, np.float64) * (1. - .48 * np.clip(overlap, 0., 1.))
         target = plan.glint_ribbons if glint else plan.ribbons_by_category[cat]
-        target.append(ribbon)
-        plan.image_space_ribbon_count += 1
+        if specular_gain is not None and st.layer == "IS_FLOW_APPEARANCE":
+            x, y = np.clip(np.rint(st.uv).astype(int), 0, [plan.width-1, plan.height-1]).T
+            ribbon.alpha *= specular_gain[y, x]
+        if owner is not None and ribbon.rasterize and not glint:
+            pieces = list(_unowned_spans(ribbon, *owner))
+            target.extend(pieces)
+            plan.image_space_ribbon_count += len(pieces)
+        else:
+            target.append(ribbon)
+            plan.image_space_ribbon_count += 1
 
 
 def _indicate_secondary_ribbons(plan, image_space_strokes, fading_ids):
@@ -1020,7 +1050,9 @@ def evaluate_view_stroke_plan(
                 plan.soft_detail_ink, plan.soft_detail_depth, plan.soft_detail_dark_rgb,
                 style_rgb=plan.soft_detail_style_rgb, opacity=plan.soft_detail_opacity,
                 paper_tint=plan.soft_detail_paper_tint, oriented=plan.h11_detail_mode,
-                confidence=getattr(image_space_result, "soft_detail_geometry", None))
+                confidence=getattr(image_space_result, "soft_detail_geometry", None),
+                tangent_xy=getattr(image_space_result, "tangent_xy", None),
+                detail_confidence=getattr(image_space_result, "detail_confidence", None))
     is_dense_net = len(chains) >= 1200
     p_med = cues.p_med
     R, t = view.w2c[:3, :3], view.w2c[:3, 3]
@@ -1036,7 +1068,7 @@ def evaluate_view_stroke_plan(
 
     if image_space_strokes:
         _add_image_space_ribbons(plan, image_space_strokes, style_spec, cues, light_dir,
-                                 z_ref, viewport_scale, paper_arr)
+                                 z_ref, viewport_scale, paper_arr, getattr(image_space_result, "specular_gain", None))
 
     # Append visible dynamic curves for the enabled contour and ridge categories.
     active_cats = {

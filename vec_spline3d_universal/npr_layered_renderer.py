@@ -1026,7 +1026,7 @@ class PersonalizedNPRSceneSession:
         key = self._is_cache_key
         same_geometry = key is not None and key[0] is geom_buf and key[1] is view
         config_key = (self.image_space_config.selection_mode, self.image_space_config.h11_detail_mode,
-                      self.image_space_config.soft_detail_gain)
+                      self.image_space_config.soft_detail_gain, self.image_space_config.multimodal_detail)
         if same_geometry and key[2] is sh_rgb_buf and key[3] == config_key:
             return self._is_cache_result
         if not same_geometry:
@@ -1073,6 +1073,9 @@ class PersonalizedNPRSceneSession:
                 h=int(view.height),
                 bg_val=bg_val,
             )
+            cfg = self.image_space_config
+            if self.hybrid_image_space and cfg.h11_detail_mode and cfg.multimodal_detail and cfg.enable_soft_c2l50_detail:
+                geom.dc_rgb = self.rade_sh_model.render_dc_rgb(view, bg_val)
             return geom, sh_rgb
         return self.hr.render_geometry_buffer(view), None
 

@@ -5,6 +5,8 @@ an independent prototype, not a reproduction of CLD/FDoG. No 3D inputs exist in
 the core API. Normal signs use nx >= 0; the field itself is unoriented.
 """
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 
@@ -316,3 +318,38 @@ def ink(soft, gain=1.0, sigma=0.5):
     if sigma:
         a = np.maximum(a, blur(a, sigma) * 0.8)
     return np.repeat((1 - a)[..., None], 3, axis=2).astype(np.float32)
+
+
+def detect_narrow_grooves(rgb, scales=(1.5, 2.5)):
+    """Compete symmetric dark and bright profiles against monotone edges.
+
+    Integrating squared derivatives retains the normal even where the opposing
+    gradients cancel. Keep both equal central samples for subpixel peak fitting.
+    """
+    y = blur(cv2.transform(np.asarray(rgb, np.float32),
+                           np.array([[.2126, .7152, .0722]], np.float32)), .55)
+    dx, dy = deriv(y)
+    a, b, energy = (blur(v, 1.25) for v in (dx*dx-dy*dy, 2*dx*dy, dx*dx+dy*dy))
+    coherence = np.hypot(a, b) / (energy + 1.e-9)
+    theta = .5*np.arctan2(b, a)
+    nx, ny = np.cos(theta), np.sin(theta)
+    u, v = grid(y.shape)
+
+    def sample(field, offset):
+        return remap(field, u + offset*nx, v + offset*ny)
+
+    center = np.zeros_like(y)
+    for r in scales:
+        left, right = sample(y, -r)-y, sample(y, r)-y
+        depth = np.minimum(abs(left), abs(right))
+        balance = abs(left-right) / (depth + .01)
+        valid = (left*right > 0) & (depth > .027) & (coherence >= .35) & (balance < .85)
+        strength = (1.-np.exp(-depth/.135)) * (1.-.42*balance) * (.45+.55*coherence)
+        center = np.maximum(center, np.where(valid, strength, 0.))
+    # Reduce broad troughs to their central maximum, then project the winner
+    # onto the competing flanks, including the space between pixel centers.
+    peak = np.maximum(sample(center, -1.), sample(center, 1.))
+    center *= center >= peak - .002
+    winner = np.maximum.reduce([center] + [sample(center, d) for d in (-2., -1., 1., 2.)])
+    retain = 1. - np.clip((winner-.10)/.22, 0., 1.)
+    return center, retain, np.stack((nx, ny), -1)

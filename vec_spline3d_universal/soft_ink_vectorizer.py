@@ -57,7 +57,7 @@ def _chains(mask):
 
 def vectorize_soft_detail_ink(
     ink, depth=None, dark_rgb=None, *, style_rgb=(0.14, 0.14, 0.16), opacity=0.86, paper_tint=False,
-    oriented=False, normal_dir=None, confidence=None,
+    oriented=False, normal_dir=None, confidence=None, tangent_xy=None, detail_confidence=None,
 ):
     """Fit subpixel centers and linear half-height crossings in one batched stencil."""
     from .npr_stroke_physics import VisibleStrokeRibbon
@@ -68,7 +68,8 @@ def vectorize_soft_detail_ink(
         from .detail_ink_calibration import calibrate_detail
         from .oriented_detail_tracer import trace_oriented_ridges
 
-        data = trace_oriented_ridges(ink, depth, normal_dir, confidence, dark_rgb)
+        data = trace_oriented_ridges(ink, depth, normal_dir, confidence, dark_rgb,
+                                      tangent_xy=tangent_xy, detail_confidence=detail_confidence)
         if data is None:
             return []
         color = detail_color(style_rgb, data["tint"], paper_tint)
