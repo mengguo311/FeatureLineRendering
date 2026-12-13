@@ -1902,3 +1902,132 @@ def test_sprint4_analytic_observations(rank2_bench, tmp_path):
         assert np.all(np.diff([r["peak_sp"] for r in rows]) < 0)
         for r in rows:
             assert r["R_cross"] == 0 and r["strain_max_pct"] < 1e-8 and r["tip_rmse_sp"] < 0.01
+
+
+@pytest.fixture(scope="module")
+def p2(vein_rig, botanical_wind_fixture):
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for resident playback")
+    from brep_unified import botanical_gpu_runtime as gpu
+
+    return gpu.BotanicalGPURuntime(vein_rig), gpu.camera_gpu(botanical_wind_fixture[1])
+
+
+def test_p2_mechanics(vein_rig, p2):
+    from brep_unified import botanical_aeroelastic_wind as wind
+
+    runtime, _ = p2
+    tree = vein_rig.tree
+    for phase in [0.32, 1.77]:
+        ref = wind._step(vein_rig, phase, False, False, mechanics_only=True)
+        runtime.step(phase)
+        x = runtime.means.cpu().numpy()
+        assert np.linalg.norm(x - ref.points, axis=1).max() < 0.01 * tree.surface.spacing
+        curve = np.concatenate([ref.paths[c.curve_id] for c in vein_rig.lines.curves])
+        assert (
+            np.linalg.norm(curve - runtime.curves.cpu().numpy(), axis=1).max()
+            < 0.01 * tree.surface.spacing
+        )
+        i, j = tree.weld_ids[tree.weld_edges].T
+        assert np.all(
+            np.linalg.norm(x[i] - x[j], axis=1)
+            - np.linalg.norm(tree.points[i] - tree.points[j], axis=1)
+            < 3 * tree.surface.spacing
+        )
+        # Compare the directly transported square root against the CPU jet
+        # before the (deliberately non-isotropic) whole-boundary cuts.
+        f = boundary._factor(vein_rig.cloud, slice(None))
+        target = ref.jacobian @ f
+        jet = runtime.pose[: len(x), 3:].cpu().numpy().reshape(-1, 3, 3)
+        got = jet @ f
+        np.testing.assert_allclose(
+            got @ got.transpose(0, 2, 1), target @ target.transpose(0, 2, 1), rtol=1e-3, atol=2e-7
+        )
+        cov = runtime.cov3D_precomp.cpu().numpy()
+        posed = runtime.factors.cpu().numpy()
+        full = posed @ posed.transpose(0, 2, 1)
+        np.testing.assert_allclose(cov, full[:, [0, 0, 0, 1, 1, 2], [0, 1, 2, 1, 2, 2]], atol=1e-8)
+
+
+def test_p2_binary_cache(p2, tmp_path):
+    import torch
+    from brep_unified import botanical_gpu_runtime as gpu
+
+    runtime, _ = p2
+    path = tmp_path / "rig.npz"
+    gpu.save_gpu_rig_cache(runtime, path)
+    loaded = gpu.load_gpu_rig_cache(path)
+    for key, value in runtime.archive.items():
+        np.testing.assert_array_equal(value, loaded.archive[key])
+    for key, value in vars(runtime.d).items():
+        assert torch.equal(value, getattr(loaded.d, key)), key
+    np.testing.assert_allclose(runtime.step(0.4)[0].cpu(), loaded.step(0.4)[0].cpu(), atol=1e-6)
+    with np.load(path, allow_pickle=False) as archive:
+        data = dict(archive)
+    data["rest"][0, 0] += 1.0
+    np.savez(path, **data)
+    with pytest.raises(ValueError, match="checksum"):
+        gpu.load_gpu_rig_cache(path)
+
+
+def test_p2_resident_export(p2, tmp_path, monkeypatch):
+    import torch
+    from brep_unified.botanical_gpu_runtime import export_stock_sh3_ply
+
+    runtime, view = p2
+
+    def reject(*args, **kwargs):
+        raise AssertionError("Host transfer during playback")
+
+    with monkeypatch.context() as guard:
+        for method in ("cpu", "numpy", "item", "tolist"):
+            guard.setattr(torch.Tensor, method, reject)
+        rgb, alpha = runtime.step_and_render_gpu(0.7, view)
+    assert rgb.is_cuda and alpha.is_cuda
+    assert rgb.shape == (view.height, view.width, 3)
+    assert rgb.isfinite().all() and alpha.max() > 0
+    path = tmp_path / "pose.ply"
+    report = export_stock_sh3_ply(runtime, 0.7, path)
+    assert len(load_gaussian_ply(path).means) == len(runtime.means)
+    assert report["all_active"]["whole_margin_2d"]["covered"] > 0
+    for k in ("whole_margin_2d", "whole_margin_3d", "sheet_thinness"):
+        assert not report["all_active"][k]["violations"]
+    assert not report["stem_tube_positive_clearance"]["violations"]
+
+
+def test_p2_live_controls(p2):
+    import torch
+    from brep_unified.botanical_gpu_runtime import STYLES
+    from brep_unified.botanical_vein_mechanics import VeinMaterialConfig
+
+    r, v = p2
+    address = r.d.rest.data_ptr()
+    frames = [r.step_and_render_gpu(0.9, v, key)[0] for key in (None, *STYLES)]
+    assert all(im.is_cuda and im.isfinite().all() for im in frames)
+    assert all(not torch.equal(a, b) for i, a in enumerate(frames) for b in frames[:i])
+    ref = r.curves.clone()
+    try:
+        r.set_material(VeinMaterialConfig(midrib_stiffness=4))
+        r.step(0.9)
+        assert r.d.rest.data_ptr() == address and (r.curves - ref).abs().max() > 1e-6
+    finally:
+        r.set_material(VeinMaterialConfig())
+
+
+def test_p2_bridge_cut_preserves_nearest_parent_ties():
+    from types import SimpleNamespace
+    from brep_unified.botanical_contact import _BridgeGraph
+
+    # Equal distances on two separate branches. Vertex 2 has a lower
+    # free-row index, but vertex 3 is nearest to the first fixed row.
+    x = np.zeros((4, 3))
+    x[:, 0] = [0, 11, 10, 1]
+    s = SimpleNamespace(owners=np.array([0, 0, 1, 2]), active=np.ones(4, bool))
+    r = SimpleNamespace(surface=s, points=x, support=np.zeros(4, bool))
+    attached, pending = {0: None}, {1: None, 2: None}
+    bridges = _BridgeGraph(r, attached, pending)
+    assert bridges.closest(attached, pending) == (3, 0)
+    attached[2] = pending.pop(2)
+    assert bridges.closest(attached, pending) == (2, 1)

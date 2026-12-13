@@ -77,11 +77,10 @@ def classify(r):
         i, j = np.sort(p, axis=1).T
         return i.astype(np.int64) * n + j
 
-    cont = (
-        np.isin(keys(s.edges), keys(np.vstack(continuation)))
-        if continuation
-        else np.zeros(len(s.edges), bool)
-    )
+    cont = np.zeros(len(s.edges), bool)
+    if continuation:
+        mask = groups["leaf_leaf"]
+        cont[mask] = np.isin(keys(s.edges[mask]), keys(np.vstack(continuation)))
     groups["continuation"] = cont
     groups["weld"] = (groups["stem_leaf_interface"] | groups["parent_child_interface"]) & ~cont
     groups["permanent"] = groups["weld"] | cont
@@ -115,14 +114,12 @@ def collar(leaf, spacing):
     m = leaf.material
     x = m.x
     src = np.unique(np.searchsorted(leaf.ids, leaf.interface[:, 0]))
-    edges = cKDTree(x).query_pairs(3.5 * spacing, output_type="ndarray")
-    i, j = edges.T
-    graph = csr_matrix((np.linalg.norm(x[i] - x[j], axis=1), (i, j)), shape=(len(x),) * 2)
-    # Limit the collar support by both local spacing and section width.
+    # Every reachable vertex is within a single edge of a seed since
+    # radius < graph cutoff. The triangle inequality makes that edge optimal.
     radius = min(1.5 * spacing, 0.1 * leaf.width)
-    distance, prev, seed = dijkstra(
-        graph, directed=False, indices=src, min_only=True, limit=radius, return_predecessors=True
-    )
+    distance, nearest = cKDTree(x[src]).query(x, distance_upper_bound=radius)
+    seed = np.r_[src, -1][nearest]
+    prev = seed
     seed[src] = src
     reachable = np.flatnonzero(seed >= 0)
     span = np.minimum(radius, 0.95 * m.midrib_distance[seed[reachable]])

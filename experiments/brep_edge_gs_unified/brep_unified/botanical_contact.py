@@ -33,17 +33,25 @@ def surface_graph(r, cloud, graph, owners, stem_id, anchors):
     active = cloud.opacities >= BRepConfig().active_opacity_min
     ids = np.flatnonzero(active)
     tree = cKDTree(x[ids])
-    sp = np.median(tree.query(x[ids], k=2)[0][:, 1])
+    sp = np.median(tree.query(x[ids], k=2, workers=6)[0][:, 1])
     if sp <= 0:
         raise ValueError("Degenerate active Gaussian spacing")
     edges = ids[tree.query_pairs(3.5 * sp, output_type="ndarray")].astype(np.int32)
     i, j = edges.T
     delta = x[i] - x[j]
     rest = np.linalg.norm(delta, axis=1)
+    # Only propagation edges need the normal penalties.
+    unknown = owners < 0
+    unknown[anchors] = False
+    # Include owned residual stem rows which need a second bind propagation.
+    unknown |= (owners == stem_id) & ~r.stem
+    needed = unknown[i] | unknown[j]
     normals = Rotation.from_quat(cloud.quats_wxyz[:, [1, 2, 3, 0]]).as_matrix()
     normals = normals[np.arange(len(x)), :, cloud.scales.argmin(1)]
     # Crossing a sheet costs more than travelling in either tangent plane.
-    costs = rest + abs(dot(delta, normals[i])) + abs(dot(delta, normals[j]))
+    costs = rest.copy()
+    z = delta[needed]
+    costs[needed] = rest[needed] + abs(dot(z, normals[i[needed]])) + abs(dot(z, normals[j[needed]]))
     owners[anchors] = stem_id
     _propagate(edges, costs, owners, active)
     free = np.flatnonzero(owners < 0)
@@ -146,7 +154,99 @@ def _collar(m, contact, parent_x, parent_ids, sp, span):
     m.dw = m.weights[:, :, None] * (g - np.sum(m.weights[:, :, None] * g, axis=1, keepdims=True))
 
 
-def attach(r, leaves):
+class _BridgeGraph:
+    """Prim cut on a fixed complete component graph with lazy edge weights.
+
+    Box distances give admissible heap keys. Resolve only edges that can
+    win the cut, querying the smaller point set against the larger tree.
+    """
+
+    def __init__(self, r, attached, pending):
+        s = r.surface
+        self.x = r.points
+        valid = np.flatnonzero(s.active & ~r.support)
+        ids = valid[np.argsort(s.owners[valid], kind="stable")]
+        self.rows = {
+            s.owners[g[0]]: g
+            for g in np.split(ids, np.flatnonzero(np.diff(s.owners[ids])) + 1)
+            if len(g)
+        }
+        self.inactive = {k: l.ids for k, l in pending.items() if k not in self.rows}
+        self.trees = {}
+        self.used = set()
+        self.heap = []
+        keys = list(attached) + list(pending)
+        self.index = {k: i for i, k in enumerate(keys)}
+        points = [self.x[self.rows.get(k, self.inactive.get(k, []))] for k in keys]
+        lo = np.array([a.min(0, initial=np.inf) for a in points])
+        hi = np.array([a.max(0, initial=-np.inf) for a in points])
+        gap = lo[:, None] - hi
+        self.bound = np.linalg.norm(np.maximum(0, np.maximum(gap, gap.transpose(1, 0, 2))), axis=2)
+
+    def closest(self, attached, pending):
+        from heapq import heappush, heappop
+
+        if (
+            self.inactive
+            and not self.inactive.keys() <= self.rows.keys()
+            and pending.keys() <= self.inactive.keys()
+        ):
+            self.rows.update(self.inactive)
+            self.used.clear()
+            self.heap.clear()
+        for pid in attached.keys() - self.used:
+            self.used.add(pid)
+            if pid in self.rows and pid not in self.inactive:
+                for k in pending.keys() & self.rows.keys():
+                    heappush(
+                        self.heap, (self.bound[self.index[k], self.index[pid]], -1, -1, pid, k)
+                    )
+        while self.heap:
+            d, a, b, pid, k = heappop(self.heap)
+            if k not in pending:
+                continue
+            if a >= 0:
+                # Legacy nearest queries minimize the fixed row first within
+                # each parent, then compare (distance, free, fixed) across parents.
+                ties = [(d, a, b, pid, k)]
+                while self.heap and self.heap[0][0] == d:
+                    item = heappop(self.heap)
+                    if item[-1] in pending:
+                        ties.append(item)
+                per_parent = {}
+                for item in sorted(ties, key=lambda v: (v[2], v[1])):
+                    per_parent.setdefault(item[3], item)
+                winner = min(per_parent.values())
+                for item in ties:
+                    if item != winner:
+                        heappush(self.heap, item)
+                return winner[1:3]
+            left, right = self.rows[k], self.rows[pid]
+            reverse = len(left) > len(right)
+            src, dst, target = (right, left, k) if reverse else (left, right, pid)
+            if target not in self.trees:
+                self.trees[target] = cKDTree(self.x[dst])
+            # One sparse sample supplies an upper bound for the full query.
+            tree = self.trees[target]
+            limit = np.inf
+            if len(src) > 64:
+                limit = np.nextafter(tree.query(self.x[src[::32]])[0].min(), np.inf)
+            dist, ix = tree.query(self.x[src], distance_upper_bound=limit)
+            if not np.isfinite(dist.min()):
+                dist, ix = tree.query(self.x[src])
+            m = dist.argmin()
+            if not reverse:
+                ties = np.flatnonzero(dist == dist[m])
+                if len(ties) > 1:
+                    m = ties[ix[ties].argmin()]
+            a, b = src[m], dst[ix[m]]
+            if reverse:
+                a, b = b, a
+            heappush(self.heap, (dist[m], a, b, pid, k))
+        raise ValueError("No active component to bridge")
+
+
+def attach(r, leaves, *, local=False):
     """Strongest first within each contact tier. Bridge gaps only after exhausting contacts."""
     s = r.surface
     x = r.points
@@ -160,7 +260,7 @@ def attach(r, leaves):
             r.order.append(leaf)
         else:
             pending[leaf.record["entity_id"]] = leaf
-    bridges = {}
+    bridges = None
     while pending:
         tier = []
         for k in pending:
@@ -182,21 +282,9 @@ def attach(r, leaves):
         if not tier:
             # Closest component pair (including disconnected scans). Keep its
             # measured gap, never count a virtual bridge as a touching pair.
-            valid = s.active & ~r.support
-            free = np.flatnonzero(valid & np.isin(s.owners, list(pending)))
-            if not len(free):
-                free = np.concatenate([leaf.ids for leaf in pending.values()])
-            tree = cKDTree(x[free])
-            for pid in attached:
-                if pid in bridges and s.owners[bridges[pid][1]] in pending:
-                    continue
-                fixed = np.flatnonzero(valid & (s.owners == pid))
-                if not len(fixed):
-                    continue
-                d, idx = tree.query(x[fixed])
-                i = d.argmin()
-                bridges[pid] = d[i], free[idx[i]], fixed[i]
-            _, a, b = min(bridges.values())
+            if bridges is None:
+                bridges = _BridgeGraph(r, attached, pending)
+            a, b = bridges.closest(attached, pending)
             tier = [(s.owners[a], s.owners[b], np.array([[a, b]]))]
         for k, parent, pairs in tier:
             leaf = pending.pop(k)
@@ -216,15 +304,16 @@ def attach(r, leaves):
             leaf.anchor_index = np.linalg.norm(x[ids] - center, axis=1).argmin()
             leaf.contact_center = x[ids[leaf.anchor_index]]
             leaf.anchor_index = np.searchsorted(leaf.ids, ids[leaf.anchor_index])
-            _collar(
-                leaf.material,
-                leaf.contact_points,
-                x[sources],
-                sources,
-                s.spacing,
-                leaf.material.arc[-1],
-            )
-            leaf.contact_bind = r.bind[leaf.material.sources[:, 0]]
+            if not local:
+                _collar(
+                    leaf.material,
+                    leaf.contact_points,
+                    x[sources],
+                    sources,
+                    s.spacing,
+                    leaf.material.arc[-1],
+                )
+                leaf.contact_bind = r.bind[leaf.material.sources[:, 0]]
             r.order.append(leaf)
             attached[k] = leaf
     i, j = s.edges.T
@@ -266,10 +355,13 @@ def interface_masks(r):
     s = r.surface
     n = len(s.active)
     key = s.edges[:, 0].astype(np.int64) * n + s.edges[:, 1]
+    candidates = np.flatnonzero(s.owners[s.edges[:, 0]] != s.owners[s.edges[:, 1]])
     for kind, name in (("stem", "stem_leaf_interface"), ("leaf", "parent_child_interface")):
         parts = [leaf.interface for leaf in r.order if getattr(leaf, "parent_kind", "") == kind]
         pairs = np.sort(np.vstack(parts), axis=1) if parts else np.empty((0, 2), int)
-        s.groups[name] = np.isin(key, pairs[:, 0].astype(np.int64) * n + pairs[:, 1])
+        mask = np.zeros(len(s.edges), bool)
+        mask[candidates] = np.isin(key[candidates], pairs[:, 0].astype(np.int64) * n + pairs[:, 1])
+        s.groups[name] = mask
 
 
 class SeamField:

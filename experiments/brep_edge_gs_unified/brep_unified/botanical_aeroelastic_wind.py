@@ -103,11 +103,13 @@ class Atmosphere:
         )
 
 
-def _material(x, spine, veins, width, moduli=vein.VeinMaterialConfig()):
+def _material(
+    x, spine, veins, width, moduli=vein.VeinMaterialConfig(), *, project=nearest_segments
+):
     delta = np.diff(spine, axis=0)
     lengths = np.linalg.norm(delta, axis=1)
     arc = np.r_[0.0, np.cumsum(lengths)]
-    j, t, d = nearest_segments(x, spine[:-1], spine[1:])
+    j, t, d = project(x, spine[:-1], spine[1:])
     foot = spine[j] + t[:, None] * delta[j]
     ds = unit(delta[j]) / arc[-1]
     ds[(t <= 0) | (t >= 1)] = 0
@@ -136,14 +138,16 @@ def _material(x, spine, veins, width, moduli=vein.VeinMaterialConfig()):
     primary, gp = support(d, x - foot, width * 0.32)
     lateral, gl = np.ones(len(x)), np.zeros_like(x)
     nearest_vein = d
+    lateral_offset = np.zeros_like(x)
     if veins:
         starts = np.concatenate([v[:-1] for v in veins])
         ends = np.concatenate([v[1:] for v in veins])
-        k, f, dv = nearest_segments(x, starts, ends)
+        k, f, dv = project(x, starts, ends)
         nearest_vein = np.minimum(d, dv)
+        lateral_offset = x - starts[k] - f[:, None] * (ends - starts)[k]
         lateral, gl = support(
             dv,
-            x - starts[k] - f[:, None] * (ends - starts)[k],
+            lateral_offset,
             width * 0.18 * moduli.lateral_vein_stiffness**0.5,
         )
     floor = 1 / (1 + (7 / 3) * moduli.lateral_vein_stiffness)
@@ -160,6 +164,9 @@ def _material(x, spine, veins, width, moduli=vein.VeinMaterialConfig()):
         arc=arc,
         midrib_distance=d,
         nearest_vein_distance=nearest_vein,
+        lateral_offset=lateral_offset,
+        primary=primary,
+        primary_grad=gp,
     )
 
 
@@ -189,7 +196,8 @@ def build_botanical_wind_rig(
     *,
     mechanics="auto",
     material=vein.VeinMaterialConfig(),
-    leaf_materials=None
+    leaf_materials=None,
+    playback_project=None,
 ):
     """Bind a reloaded Gaussian cloud and v07 curves to a common rest-space rig.
 
@@ -198,12 +206,16 @@ def build_botanical_wind_rig(
     "M1" for a global spline or "M2" for disjoint spline blocks. "auto"
     keeps the previous field selection. Pass a VeinMaterialConfig as
     material and a mapping of entity IDs to overrides as leaf_materials.
+    playback_project is a packing-only projection callback. That path skips
+    duplicate diagnostic tracers and CPU-only wall seeds.
     """
     if isinstance(config, str):
         config = BOTANICAL_WIND_PRESETS[config]
     if mechanics not in ("auto", "M0", "M1", "M2", "M3"):
         raise ValueError("Unknown mechanics mode")
-    r = prepare_branch_rig(cloud, graph, bundle)
+    if playback_project is not None and mechanics != "M3":
+        raise ValueError("Playback packing requires M3")
+    r = prepare_branch_rig(cloud, graph, bundle, tree_only=playback_project is not None)
     rng = np.random.default_rng(seed)
     a = bundle.anchors
     air = Atmosphere(cloud.means[~r.pinned], r.up, config, rng)
@@ -276,7 +288,14 @@ def build_botanical_wind_rig(
         offsets = np.r_[0, np.cumsum([len(p) for p in paths])]
         width = max(record["blade_width"], 1e-7)
         moduli = (leaf_materials or {}).get(eid, material)
-        mat = _material(np.concatenate(paths).astype(float), spine, veins, width, moduli)
+        mat = _material(
+            np.concatenate(paths).astype(float),
+            spine,
+            veins,
+            width,
+            moduli,
+            project=playback_project or nearest_segments,
+        )
         _, _, axes = np.linalg.svd(cloud.means[ids] - cloud.means[ids].mean(0), full_matrices=False)
         e1 = axes[0] * np.sign(axes[0] @ (spine[-1] - spine[0]) or 1.0)
         normal = unit(entity.local_axes[2])
@@ -300,15 +319,18 @@ def build_botanical_wind_rig(
             sign=rng.choice([-1, 1]),
         )
         leaf.pca_length = max(((cloud.means[ids] - spine[0]) @ e1).max(), 1e-8)
-        # Independently bind material tracers at each curve vertex for the tracking audit.
-        leaf.tracers = _material(
-            np.concatenate(paths[1:]).astype(float), spine, veins, width, moduli
-        )
-        wall_rows = rows[a.curve_anchored_mask[rows]]
-        rim = curves[record["margin_curve_id"]].points_3d
-        leaf.wall_seed = nearest_segments(cloud.means[a.indices[wall_rows]], rim[:-1], rim[1:])[0]
+        if playback_project is None:
+            # Independently bind material tracers at each curve vertex for the tracking audit.
+            leaf.tracers = _material(
+                np.concatenate(paths[1:]).astype(float), spine, veins, width, moduli
+            )
+            wall_rows = rows[a.curve_anchored_mask[rows]]
+            rim = curves[record["margin_curve_id"]].points_3d
+            leaf.wall_seed = nearest_segments(cloud.means[a.indices[wall_rows]], rim[:-1], rim[1:])[
+                0
+            ]
         leaves.append(leaf)
-    contact.attach(r, leaves)
+    contact.attach(r, leaves, local=mechanics == "M3")
     contact.interface_masks(r)
     r.mechanics = mechanics
     vein.classify(r)
@@ -329,7 +351,7 @@ def build_botanical_wind_rig(
     shared = (
         conflict
         or r.surface.groups["leaf_leaf"].any()
-        or any(len(np.unique(leaf.contact_bind)) > 1 for leaf in moving)
+        or (mechanics == "auto" and any(len(np.unique(leaf.contact_bind)) > 1 for leaf in moving))
     )
     r.seams = (
         contact.SeamField(r, leaves, separate=mechanics == "M2")
@@ -438,9 +460,11 @@ def _prepare_modes(rig, length, radius, mass):
     rig.branch_modes = modes
     rig.collar_radius = np.ones(len(r.nodes))
     rig.collar_radius[child] = r.radii[r.primary, (r.edges[r.primary, 1] == parent).astype(int)]
-    for leaf in rig.leaves:
+    bases = np.asarray([l.spine[0] for l in rig.leaves])
+    speeds = np.stack([rig.air.sample(bases, t)[3] for t in phases]) if len(bases) else ()
+    for index, leaf in enumerate(rig.leaves):
         cfg = rig.air.cfg
-        velocities = np.stack([rig.air.sample(leaf.spine[:1], t)[3][0] for t in phases])
+        velocities = speeds[:, index]
         normal = velocities @ leaf.normal
         lateral = velocities @ leaf.e2
         pressure = np.linalg.norm(velocities, axis=1)

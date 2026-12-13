@@ -653,7 +653,7 @@ def evaluate_seam_integrity(edit, original=None, eval_views=(), object_rows=None
     )
 
 
-def prepare_branch_rig(cloud, graph, bundle):
+def prepare_branch_rig(cloud, graph, bundle, *, tree_only=False):
     """Cache rest geometry and one petiole per aerial residual component."""
     from .stem.articulated_branch_rig import build_articulated_plant_rig
 
@@ -669,6 +669,8 @@ def prepare_branch_rig(cloud, graph, bundle):
     # Already anchored faint rows inherit the recorded leaf pose, including M2 children.
     faint = np.setdiff1d(np.flatnonzero(labels < 0), bundle.anchors.indices)
     rig.candidate_cache = {}
+    if tree_only:
+        return rig
     rig.fringe = {}
     if len(known) and len(faint):
         tree = cKDTree(cloud.means[known])

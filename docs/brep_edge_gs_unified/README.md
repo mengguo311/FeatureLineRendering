@@ -1,12 +1,32 @@
 # SIGGRAPH / TOG v08｜*Bound to Bloom* × *Veins in the Wind*
 
-**14 种植物 · 48 个风动相位 · [121/121 项测试通过](results/FINAL_VERIFICATION_RECEIPT.json)**
+**14 种植物 · 48 个风动相位 · [127/127 项测试通过](results/FINAL_VERIFICATION_RECEIPT.json)**
 
 [总报告](reports/siggraph_bound_to_bloom_veins_master_report.md) · [综合评测](results/SIGGRAPH_MASTER_TABLES.md) · [联合评审与路线图](reports/botanical_joint_review_roadmap_v08.md) · [源码](../../experiments/brep_edge_gs_unified/) · [服务器资产与 SHA-256](ASSETS_SERVER_ONLY.json)
 
 ![叶缘约束与风中叶脉全景](figures/siggraph_bound_to_bloom_hero_teaser.png)
 
 ![叶缘与叶脉联合风动演示，20 FPS](figures/siggraph_unified_showcase_20fps.gif)
+
+## P2 GPU-Resident Real-Time Playback｜GPU 常驻实时回放
+
+在共享的 RTX A6000 上，8 种植物共测量 9,600 帧。M3 风动、曲线传输与整圈叶缘约束均在 GPU 上完成，计时期间未发生主机与设备间的数据传输。以 800×800 分辨率、P95 帧耗时 ≤ 33.3 ms 为标准，**8/8 组写实渲染和 22/32 组风格化渲染达标**。
+
+[P2 技术报告](reports/siggraph_p2_gpu_runtime_report.md) · [分物种与风格的性能表](results/SIGGRAPH_P2_GPU_TABLES.md) · [原始数据与视频索引](ASSETS_SERVER_ONLY.json)
+
+![8 种植物的 GPU 回放延迟、启动时间与误差对比](figures/p2_gpu_realtime_benchmark.png)
+
+![榕树与木芙蓉双株环绕、风动与风格切换预览](figures/p2_realtime_orbit_wind_npr_20fps.gif)
+
+双株环绕演示含风格渐变，实测帧耗时中位数为 87.10 ms（11.48 FPS）。GIF 的 20 FPS 和视频的 60 FPS 均为编码帧率。
+
+复现 P2（源提交 `859f5bc`）需先配置 RaDe-GS 与 CUDA，并备齐 [服务器索引](ASSETS_SERVER_ONLY.json) 中的 Rank 1 和 master 实验输入。在仓库根目录运行以下命令。
+
+```bash
+cd experiments/brep_edge_gs_unified
+source scripts/environment.sh
+"$py" scripts/run_siggraph_p2_gpu_benchmark.py all
+```
 
 ## Bound to Bloom｜整圈叶缘约束
 
