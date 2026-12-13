@@ -107,7 +107,16 @@ class VisibleStrokeRibbon:
     origin: SpanOrigin | None = None
     snapped_3d_endpoints: tuple[bool, bool] = (False, False)
     soft_ink_gain: np.ndarray | None = None
+    physical_kind: str = ""
+    boundary_role: str = ""
+    measured_width_px: np.ndarray | None = None
+    surface_sign: float = 0.
+    body_thickness_px: np.ndarray | None = None  # C1 samples before outward displacement
     halo_paths: list[str] | None = field(default=None, init=False, repr=False)
+
+    @property
+    def artistic_width_px(self):
+        return self.width_px
 
     @property
     def raster_alpha(self) -> np.ndarray:
@@ -155,6 +164,13 @@ class ViewStrokePlan:
     pixel_scale: float = 0.
     h11_detail_mode: bool = False
     paper_rgb: tuple[float, float, float] = (1., 1., 1.)
+    expressive_mode: bool = False
+    exact_vector_width: bool = False
+    blueprint_grid: bool = False
+
+    @property
+    def vector_only(self):
+        return self.h11_detail_mode or self.expressive_mode or self.exact_vector_width
 
 
 def _deterministic_phase(chain_id: int, pts: np.ndarray) -> float:
@@ -847,7 +863,7 @@ def _suppressed_indications(chains, sparsity, p_med):
 
 def _unowned_spans(rib, tree, z, width):
     """Clip discrete spans against actual calibrated paths before SVG grouping."""
-    distance, ids = tree.query(rib.uv, k=min(8, len(z)))
+    distance, ids = tree.query(rib.uv, k=list(range(1, min(8, len(z))+1)))
     same = abs(z[ids]-rib.depth[:, None]) <= .015*rib.depth[:, None]
     covered = (same & (distance <= .5*(width[ids]+rib.width_px[:, None])+.9)).any(1)
     if not covered.any():
@@ -862,13 +878,24 @@ def _unowned_spans(rib, tree, z, width):
                       alpha=rib.alpha[run], depth=rib.depth[run], soft_ink_gain=gain, is_closed=False)
 
 
-def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewport_scale, paper, specular_gain=None):
+def _on_backdrop(ribbon, bg_dt, scale):
+    """Reject spans predominantly beyond the opaque subject's support margin."""
+    if bg_dt is None or ribbon.layer_tag == "XRAY_CANONICAL" or len(ribbon.uv) < 2:
+        return False
+    h, w = bg_dt.shape
+    mid = .5*(ribbon.uv[:-1] + ribbon.uv[1:])
+    x, y = np.rint(mid).astype(int).clip(0, [w-1, h-1]).T
+    return np.count_nonzero(bg_dt[y, x] > 14.*scale) > .75*len(mid)
+
+
+def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewport_scale, paper,
+                             specular_gain=None, bg_dt=None):
     categories = {"IS_DEPTH_GEOM": "RIDGE_VALLEY_SUGGESTIVE",
                   "IS_FLOW_APPEARANCE": "MATERIAL_ALBEDO_EDGE",
                   "IS_SPECULAR_ACCENT": "SHADING_DETAIL_LINE"}
     owner = None
-    if specular_gain is not None and plan.soft_detail_ribbons:
-        detail = plan.soft_detail_ribbons
+    detail = [r for r in plan.soft_detail_ribbons if r.rasterize and len(r.uv) >= 2 and r.raster_alpha.max() > .02]
+    if (style.expressive_mode or specular_gain is not None) and detail:
         owner = (cKDTree(np.concatenate([r.uv for r in detail])), np.concatenate([r.depth for r in detail]),
                  np.concatenate([r.width_px for r in detail]))
     for st in strokes:
@@ -879,6 +906,9 @@ def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewp
         rule = style.effective_rule_for_curve(cat, role)
         glint = st.layer == "IS_SPECULAR_ACCENT"
         enabled = rule.enabled and (not glint or rule.stroke_mode == "glint")
+        if style.expressive_mode and (not enabled or not rule.draws_line or not style.level_rules[cat].draws_line
+                                      or st.salience < rule.min_salience):
+            continue
         if not enabled and plan.soft_detail_ink is None:
             continue
         n = len(st.uv)
@@ -917,7 +947,9 @@ def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewp
                 rule.dry_brush_strength if rule.stroke_mode == "dry_brush" else 0.)
         ribbon = VisibleStrokeRibbon(st.stroke_id, cat, role, st.layer, st.uv, width, rgb, alpha, st.depth,
                                      origin=st.origin, snapped_3d_endpoints=st.snapped_3d_endpoints)
-        if plan.soft_detail_ink is not None:
+        if style.expressive_mode:
+            ribbon.width_px = np.clip(width, *style.width_limits(rule, viewport_scale))
+        elif plan.soft_detail_ink is not None:
             ribbon.rasterize = (glint or (enabled and st.layer == "IS_DEPTH_GEOM" and st.salience >= .70))
             if glint and not enabled:
                 ribbon.rgb[:] = (.99, .99, 1.)
@@ -925,7 +957,7 @@ def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewp
             if st.origin.source == "suggestive":
                 ribbon.alpha *= .38
                 ribbon.rasterize = enabled
-            elif plan.soft_detail_ink is not None and plan.soft_detail_depth is not None:
+            elif not style.expressive_mode and plan.soft_detail_ink is not None and plan.soft_detail_depth is not None:
                 # Let verified material edges fill gaps in the soft detail pass.
                 # A coincident soft stroke on the same sheet already supplies ink.
                 x, y = np.clip(np.rint(st.uv).astype(int), 0, [plan.width - 1, plan.height - 1]).T
@@ -951,9 +983,13 @@ def _add_image_space_ribbons(plan, strokes, style, cues, light_dir, z_ref, viewp
             ribbon.alpha *= specular_gain[y, x]
         if owner is not None and ribbon.rasterize and not glint:
             pieces = list(_unowned_spans(ribbon, *owner))
+            if style.expressive_mode:
+                pieces = [r for r in pieces if _long_enough(r.uv, rule, viewport_scale)
+                          and not _on_backdrop(r, bg_dt, viewport_scale)]
             target.extend(pieces)
             plan.image_space_ribbon_count += len(pieces)
-        else:
+        elif not style.expressive_mode or (_long_enough(ribbon.uv, rule, viewport_scale)
+                                           and not _on_backdrop(ribbon, bg_dt, viewport_scale)):
             target.append(ribbon)
             plan.image_space_ribbon_count += 1
 
@@ -999,6 +1035,20 @@ def _indicate_secondary_ribbons(plan, image_space_strokes, fading_ids):
             ribbon.width_px *= 1. - .20 * t
 
 
+def _long_enough(uv, rule, scale):
+    return not rule.min_chain_length_px or cv2.arcLength(
+        np.asarray(uv, np.float32), False) >= scale * rule.min_chain_length_px
+
+
+def _structural_xray(ch, net, style, p_med):
+    if (ch.cole_category not in style.xray_categories or ch.total_length < style.xray_min_length_p*p_med
+            or not (ch.role == "H12_OBSERVED" or ch.role.startswith("CANONICAL_")
+                    or ch.role == "CLOSED_CIRCLE_ARC")):
+        return False
+    confidence = [net.curves[i].confidence for i in ch.curve_ids if i in net.curves]
+    return bool(confidence and sum(confidence)/len(confidence) >= style.xray_min_confidence)
+
+
 def evaluate_view_stroke_plan(
     net: CurveNetwork3D,
     chains: list[StrokeChain3D],
@@ -1020,6 +1070,10 @@ def evaluate_view_stroke_plan(
     specular glints, and optional X-ray canonical dashed overlays for `view`.
     """
     plan = ViewStrokePlan(
+        expressive_mode=style_spec.expressive_mode,
+        blueprint_grid=style_spec.expressive_mode and style_spec.underpaint_mode == "blueprint_dark",
+        exact_vector_width=style_spec.exact_vector_width,
+        paper_rgb=style_spec.paper_rgb,
         scene_name=net.scene_name,
         pixel_scale=cues.p_med,
         view_name=view.view_name,
@@ -1029,6 +1083,26 @@ def evaluate_view_stroke_plan(
         ribbons_by_category={cat: [] for cat in COLE_CATEGORIES},
     )
 
+    expressive = style_spec.expressive_mode
+    bg_dt = None
+    viewport_scale = float(max(plan.width, plan.height)) / 800.
+    if expressive:
+        from .boundary_ownership import boundary_ownership, boundary_ribbons, interior_ribbons
+        core = getattr(image_space_result, "fg_core_mask", None)
+        owner = boundary_ownership(view, geom_buf, hr, net, core=core)
+        if not owner.isolated:
+            bg_dt = owner.bg_dt
+        plan.ribbons_by_category["EXTERIOR_SILHOUETTE"].extend(
+            boundary_ribbons(owner, geom_buf.depth, style_spec, viewport_scale))
+        # The verified mask owns C1 exclusively. Projected horizons away from
+        # those crossings describe self-occlusion and are evaluated with C2.
+        confirmed = (owner.fg_dt > 0) & (owner.fg_dt <= 1.5) & (owner.exterior_confidence >= .55)
+        occupied = cv2.dilate(confirmed.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+        interior = list(interior_ribbons(owner, geom_buf.depth, core, occupied, style_spec, viewport_scale))
+        plan.ribbons_by_category["OCCLUDING_CONTOUR"].extend(interior)
+        if interior:
+            lines = [np.rint(r.uv).astype(np.int32) for r in interior]
+            cv2.polylines(occupied.view(np.uint8), lines, False, 1, 3)
     if image_space_result is not None:
         if image_space_strokes is None:
             image_space_strokes = image_space_result.strokes
@@ -1045,19 +1119,27 @@ def evaluate_view_stroke_plan(
                 plan.soft_detail_style_rgb = (.58, .86, 1.)
                 plan.soft_detail_opacity = .88
             plan.h11_detail_mode = getattr(image_space_result, "h11_detail_mode", False)
-            plan.paper_rgb = style_spec.paper_rgb
             plan.soft_detail_ribbons = vectorize_soft_detail_ink(
                 plan.soft_detail_ink, plan.soft_detail_depth, plan.soft_detail_dark_rgb,
+                style_spec=style_spec, viewport_scale=viewport_scale, paper_rgb=style_spec.paper_rgb,
+                detail_kind=getattr(image_space_result, "detail_kind", None),
+                surfel_channels=getattr(image_space_result, "surfel_channels", None),
+                surface_sign=getattr(image_space_result, "surface_sign", None),
                 style_rgb=plan.soft_detail_style_rgb, opacity=plan.soft_detail_opacity,
                 paper_tint=plan.soft_detail_paper_tint, oriented=plan.h11_detail_mode,
                 confidence=getattr(image_space_result, "soft_detail_geometry", None),
                 tangent_xy=getattr(image_space_result, "tangent_xy", None),
                 detail_confidence=getattr(image_space_result, "detail_confidence", None))
+            if expressive:
+                # Do not reinforce verified outlines with a coincident soft ridge.
+                def independent(ribbon):
+                    x, y = np.rint(ribbon.uv).astype(int).clip(0, [plan.width-1, plan.height-1]).T
+                    return occupied[y, x].mean() < .5 and not _on_backdrop(ribbon, bg_dt, viewport_scale)
+                plan.soft_detail_ribbons = [r for r in plan.soft_detail_ribbons if independent(r)]
     is_dense_net = len(chains) >= 1200
     p_med = cues.p_med
     R, t = view.w2c[:3, :3], view.w2c[:3, 3]
     w_img, h_img = int(view.width), int(view.height)
-    viewport_scale = float(max(w_img, h_img)) / 800.0
     light_dir = _key_light_world_dir(view, style_spec.light_azimuth_deg, style_spec.light_elevation_deg)
     paper_arr = np.asarray(style_spec.paper_rgb, dtype=np.float64)
 
@@ -1068,11 +1150,12 @@ def evaluate_view_stroke_plan(
 
     if image_space_strokes:
         _add_image_space_ribbons(plan, image_space_strokes, style_spec, cues, light_dir,
-                                 z_ref, viewport_scale, paper_arr, getattr(image_space_result, "specular_gain", None))
+                                 z_ref, viewport_scale, paper_arr, getattr(image_space_result, "specular_gain", None),
+                                 bg_dt=bg_dt)
 
     # Append visible dynamic curves for the enabled contour and ridge categories.
     active_cats = {
-        cat for cat in COLE_CATEGORIES if style_spec.level_rules[cat].enabled
+        cat for cat, rule in style_spec.level_rules.items() if (rule.draws_line if expressive else rule.enabled)
     }
     all_chains: list[StrokeChain3D] = list(chains)
     all_ao: list[np.ndarray] = list(cues.chain_cavity_ao)
@@ -1151,18 +1234,29 @@ def evaluate_view_stroke_plan(
     nrm_batch_list: list[np.ndarray] = []
     b_off = 0
 
+    structural_xrays = set()
     suppressed = _suppressed_indications(chains, style_spec.g4_indication_sparsity, p_med)
     for ch, ao_arr, dark_arr, blum_arr in zip(all_chains, all_ao, all_dark, all_blum):
         if hidden_curve_ids and ch.curve_ids and all(cid in hidden_curve_ids for cid in ch.curve_ids):
             continue
         if ch.chain_id in suppressed:
             continue
+        if style_spec.xray_h12_structural and _structural_xray(ch, net, style_spec, p_med):
+            structural_xrays.add(ch.chain_id)
+        if expressive:
+            if ch.cole_category not in active_cats:
+                continue
+            if ch.cole_category == "EXTERIOR_SILHOUETTE":
+                ch = replace(ch, cole_category="OCCLUDING_CONTOUR")
         rule = style_spec.effective_rule_for_curve(ch.cole_category, ch.role)
+        if expressive and (not rule.draws_line or ch.cole_category not in active_cats or
+                           (rule.stroke_mode in ("stipple", "glint") and "SHADING_DETAIL_LINE" not in active_cats)):
+            continue
         is_canonical = ch.role.startswith("CANONICAL_") or ch.is_closed_loop
 
         if not rule.enabled and not (style_spec.xray_occluded_canonical and is_canonical):
             continue
-        if rule.enabled and ch.cole_salience < rule.min_salience and not is_canonical:
+        if rule.enabled and ch.cole_salience < rule.min_salience and (expressive or not is_canonical):
             continue
 
         pts = ch.pts_3d
@@ -1215,6 +1309,12 @@ def evaluate_view_stroke_plan(
     occ_batch, ndotv_batch = hr.compute_point_occlusion_and_ndotv(
         pts_batch, view, geom_buf, normals=nrm_batch, **occlusion_args)
 
+    local_density = None
+    if expressive and image_space_result is not None and (
+            any(r.isolation_boost for r in style_spec.level_rules.values()) or style_spec.role_overrides):
+        coverage = getattr(image_space_result, "backbone_cov_mask", None)
+        if coverage is not None:
+            local_density = np.minimum(1., 4.*cv2.blur(coverage.astype(np.float32), (21, 21)))
     promotion_weights = []
     for ch, rule, is_canonical, pts, tan, binrm, nrm, arc_s, ao, dark_rgb, blum, (s0_b, s1_b) in prepared_items:
         is_occ_raw = occ_batch[s0_b:s1_b]
@@ -1233,7 +1333,8 @@ def evaluate_view_stroke_plan(
         dz_p = (zc - geom_buf.depth[vi, ui]) / p_med
 
         # Optional X-ray dashed construction pass for occluded canonical shapes
-        if style_spec.xray_occluded_canonical and is_canonical:
+        if (ch.chain_id in structural_xrays
+                or not style_spec.xray_h12_structural and style_spec.xray_occluded_canonical and is_canonical):
             xray_mask = in_frustum & is_occ_raw
             if int(np.sum(xray_mask)) >= 2:
                 s_norm_x = arc_s / p_med
@@ -1325,7 +1426,7 @@ def evaluate_view_stroke_plan(
             )
             taper_raw = np.minimum(t_in, t_out)
             min_taper = rule.min_taper_frac
-            if ch.cole_category == "SHARP_CREASE" and arc_s[-1] < 24. * p_med:
+            if not expressive and ch.cole_category == "SHARP_CREASE" and arc_s[-1] < 24. * p_med:
                 min_taper = max(min_taper, .72)
             taper_env = min_taper + (1. - min_taper) * taper_raw
 
@@ -1341,10 +1442,10 @@ def evaluate_view_stroke_plan(
         )
         curv_weight = 1.0 + style_spec.curvature_weight_gain * np.tanh(8.0 * kappa_2d)
 
-        if ch.cole_category == "SHARP_CREASE" and (is_dense_net or arc_s[-1] < 22. * p_med):
+        if not expressive and ch.cole_category == "SHARP_CREASE" and (is_dense_net or arc_s[-1] < 22. * p_med):
             shade_weight = 1. + .35 * (shade_weight - 1.)
             curv_weight = 1. + .30 * (curv_weight - 1.)
-        elif is_dense_net and ch.cole_category == "EXTERIOR_SILHOUETTE":
+        elif not expressive and is_dense_net and ch.cole_category == "EXTERIOR_SILHOUETTE":
             shade_weight = 1. + .55 * (shade_weight - 1.)
 
         # Level-specific geometric salience boosts (C2 depth jump, C3 dihedral angle)
@@ -1356,17 +1457,17 @@ def evaluate_view_stroke_plan(
 
         width = rule.width_px * level_geom_scale
         opacity = rule.opacity
-        if ch.role == "H12_OBSERVED" and ch.cole_category == "SHARP_CREASE":
+        if not expressive and ch.role == "H12_OBSERVED" and ch.cole_category == "SHARP_CREASE":
             width *= .80
             opacity *= .86
-        elif is_dense_net and ch.cole_category == "SHARP_CREASE":
+        elif not expressive and is_dense_net and ch.cole_category == "SHARP_CREASE":
             width *= .72
         if ch.role == "DYNAMIC_HORIZON":
             full_salience = .95 if ch.cole_category == "EXTERIOR_SILHOUETTE" else .89
             opacity *= min(1., ch.cole_salience / full_salience)
         halo = rule.halo_width_px
         w_sil = 0.0
-        if view_g1_weights and ch.cole_category != "EXTERIOR_SILHOUETTE" and ch.role not in ("DYNAMIC_HORIZON", "DYNAMIC_SUGGESTIVE"):
+        if not expressive and view_g1_weights and ch.cole_category != "EXTERIOR_SILHOUETTE" and ch.role not in ("DYNAMIC_HORIZON", "DYNAMIC_SUGGESTIVE"):
             w_sil = max((view_g1_weights.get(cid, 0.0) for cid in ch.curve_ids), default=0.0)
         if w_sil > 0.01:
             target = style_spec.effective_rule_for_curve("EXTERIOR_SILHOUETTE", ch.role)
@@ -1383,11 +1484,15 @@ def evaluate_view_stroke_plan(
             * shade_weight
             * curv_weight
         )
-        w_px = np.clip(w_px, 0.28 * viewport_scale, 7.5 * viewport_scale)
-
-        # Outward screen-normal half-width shift on C1 silhouettes so thick ink never swallows fine details
-        uv_shifted = uv_raw + (rule.outward_shift_frac * 0.5 * w_px)[:, None] * out_n2d
-        w_px *= 0.46 + 0.54*ch.ink_weight
+        if expressive:
+            if rule.isolation_boost and local_density is not None:
+                w_px *= 1. + rule.isolation_boost * (1. - local_density[vi, ui])
+            uv_shifted = uv_raw
+            w_px = np.clip(w_px, *style_spec.width_limits(rule, viewport_scale))
+        else:
+            w_px = np.clip(w_px, 0.28 * viewport_scale, 7.5 * viewport_scale)
+            uv_shifted = uv_raw + (rule.outward_shift_frac * 0.5 * w_px)[:, None] * out_n2d
+            w_px *= 0.46 + 0.54*ch.ink_weight
 
         # Programmable stroke color C(S)
         base_ink = np.repeat(np.asarray(rule.ink_rgb, dtype=np.float64)[None, :], len(pts), axis=0)
@@ -1498,6 +1603,12 @@ def evaluate_view_stroke_plan(
                     active_mask = near_mask
                 elif prev_op < .26:
                     continue
+        if expressive and ch.cole_category in ("OCCLUDING_CONTOUR", "SHARP_CREASE"):
+            active_mask &= ~occupied[vi, ui]
+            if owner.isolated:
+                active_mask &= owner.fg[vi, ui]
+            elif core is not None:
+                active_mask &= core[vi, ui]
         idx_vis = np.flatnonzero(active_mask)
         if len(idx_vis) < 2:
             continue
@@ -1522,6 +1633,8 @@ def evaluate_view_stroke_plan(
         for run in runs:
             if len(run) < 2:
                 continue
+            if expressive and not _long_enough(uv_shifted[run], rule, viewport_scale):
+                continue
             w_run = w_px[run].copy()
             # Soft micro-taper at visibility break ends when a chain splits mid-way
             if not full_closed and len(run) >= 5 and rule.taper_in_p > 0.0:
@@ -1530,7 +1643,10 @@ def evaluate_view_stroke_plan(
                 if run[-1] < len(pts) - 1:
                     w_run[-2:] *= np.array([0.82, 0.55])
 
+            if expressive:
+                w_run = np.clip(w_run, *style_spec.width_limits(rule, viewport_scale))
             rib = VisibleStrokeRibbon(
+                boundary_role="INTERIOR" if expressive and ch.cole_category == "OCCLUDING_CONTOUR" else "",
                 chain_id=ch.chain_id,
                 cole_category=ch.cole_category,
                 role=ch.role,
@@ -1544,11 +1660,17 @@ def evaluate_view_stroke_plan(
                 is_closed=full_closed,
                 view_silhouette=w_sil > .01,
             )
+            if bg_dt is not None and _on_backdrop(rib, bg_dt, viewport_scale):
+                continue
             target_list.append(rib)
             if halo > 0.0 and (w_sil > 0.01 or layer_tag in {"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"}):
                 plan.halo_ribbons.append(rib)
 
-    _indicate_secondary_ribbons(plan, image_space_strokes, fading_ids)
+    if not expressive:
+        _indicate_secondary_ribbons(plan, image_space_strokes, fading_ids)
+    elif len(plan.xray_ribbons) > 420:
+        plan.xray_ribbons.sort(key=lambda r: -cv2.arcLength(r.uv.astype(np.float32), False))
+        del plan.xray_ribbons[420:]
     if temporal_state is not None:
         by_chain = {}
         for ribbons in plan.ribbons_by_category.values():

@@ -181,6 +181,8 @@ class ImageSpaceLineLayerResult:
     detail_confidence: np.ndarray | None = None
     detail_kind: dict[str, np.ndarray] | None = None
     specular_gain: np.ndarray | None = None
+    surfel_channels: dict[str, np.ndarray] | None = None
+    surface_sign: np.ndarray | None = None
 
 
 @lru_cache(maxsize=8)
@@ -1300,6 +1302,7 @@ def extract_depth_coupled_image_space_lines(
             result.tangent_xy = field.tangent_xy
             result.detail_confidence = field.detail_confidence
             result.detail_kind = field.detail_kind
+            result.surface_sign = surface.sign
             result.specular_gain = field.specular_gain
         if warp is not None and temporal_state.prev_soft_ink is not None:
             if cfg.h12_field_mode:

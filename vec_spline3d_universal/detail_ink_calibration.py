@@ -9,14 +9,20 @@ def _unit(x):
 
 
 def calibrate_detail(peak, coherence, density, rgb, width, *, geometry=0., opacity=.86,
-                     alpha_max=.96, darkness_max=.78):
+                     alpha_max=.96, darkness_max=.78, paper_rgb=(1., 1., 1.)):
     """Return target darkness, source-over opacity and supported artistic width.
 
     Coverage approximates the darker of the two nearest pixels under box
     filtering. Reserve a margin above 24% for phase and tint variation.
     """
     peak, coherence, density, geometry = map(_unit, (peak, coherence, density, geometry))
-    contrast = 1. - _unit(rgb).mean(-1)
+    paper = _unit(paper_rgb)
+    if np.all(paper == 1.):
+        contrast = 1. - _unit(rgb).mean(-1)  # Frozen H12 white-paper response.
+    else:
+        delta = _unit(rgb) - paper
+        weights = np.array([.2126, .7152, .0722], np.float32)
+        contrast = np.maximum(abs((delta * weights).sum(-1)), .35*np.linalg.norm(delta, axis=-1)/np.sqrt(3.))
     width = np.clip(np.nan_to_num(np.asarray(width, np.float32)), .65, 2.8)
     coherent = _unit((coherence - .22) / .48)
     strength = _unit((peak - .14) / .20)

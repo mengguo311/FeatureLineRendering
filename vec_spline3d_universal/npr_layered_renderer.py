@@ -473,11 +473,17 @@ def render_personalized_npr_from_plan(
     ss = max(1, int(supersample))
     stroke_plan.supersample = ss
     stroke_plan.pixel_scale = p_med
-    if stroke_plan.h11_detail_mode:
+    if stroke_plan.vector_only:
         from .vector_raster import composite_vectors
 
         tree = _stroke_svg(stroke_plan, stroke_plan.style_name, stroke_plan.paper_rgb, "vector", paper=False)
-        return composite_vectors(ET.tostring(tree, encoding="utf-8"), underpaint_f32)
+        # Scale the viewport, leaving the SVG viewBox (and all stroke widths)
+        # in native pixel units. Legacy vector plans keep Cairo's native AA.
+        factor = ss if stroke_plan.exact_vector_width else 1
+        if factor > 1:
+            tree.set("width", str(stroke_plan.width*factor))
+            tree.set("height", str(stroke_plan.height*factor))
+        return composite_vectors(ET.tostring(tree, encoding="utf-8"), underpaint_f32, supersample=factor)
     h, w, _ = underpaint_f32.shape
     if ss > 1:
         under_ss = cv2.resize(underpaint_f32, (w * ss, h * ss), interpolation=cv2.INTER_LINEAR)
@@ -609,7 +615,7 @@ def _detail_fields(plan, size):
 
 
 def _svg_layer(rib):
-    if rib.layer_tag.startswith("IS_"):
+    if rib.layer_tag.startswith("IS_") and rib.layer_tag != "IS_SOFT_DETAIL":
         return {
             "IS_DEPTH_GEOM": "L3_IS_DEPTH_GEOM",
             "IS_FLOW_APPEARANCE": "L4_IS_FLOW_APPEARANCE",
@@ -625,14 +631,16 @@ def _svg_layer(rib):
     }[rib.cole_category]
 
 
-def _emit_ink(group, rib, attributes, ss, *, detail=False):
+def _emit_ink(group, rib, attributes, ss, *, detail=False, exact=False):
     if not rib.rasterize or len(rib.uv) < 2:
         return
     # Pixel centers in OpenCV are integral; SVG addresses the corner. The
     # continuous field is sampled at native resolution, quads at supersample.
-    uv = rib.uv + (0.5 if detail else 0.5 / ss)
+    uv = rib.uv + (0.5 if detail or exact else 0.5 / ss)
     radius = 0.5 * rib.width_px
-    if not detail:
+    if exact:
+        radius = np.maximum(.25, radius)
+    elif not detail:
         # Inclusive fillPoly edges plus the LINE_AA fringe.
         radius = np.maximum(0.45 / ss, radius) + 0.80 / ss
     normal = _ribbon_normals_2d(uv)
@@ -687,8 +695,6 @@ def export_layered_npr_svg(
         raise ValueError(f"SVG export path must end with .svg, got {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    if stroke_plan.h11_detail_mode:
-        svg_mode = "vector"
     svg_el = _stroke_svg(stroke_plan, style_spec.name, style_spec.paper_rgb, svg_mode)
     xml_bytes = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(svg_el, encoding="utf-8")
     tmp = NamedTemporaryFile(dir=dest.parent, delete=False)
@@ -713,10 +719,12 @@ def _vector_halos(plan, ribbons):
         # Use the same offset outlines as the SVG. This depth buffer is only
         # used to decide where to insert paper knockouts in painter order.
         detail = rib.layer_tag == "IS_SOFT_DETAIL"
-        pts = rib.uv*ss + (.5*ss if detail else .5)
+        pts = rib.uv*ss + (.5*ss if detail or plan.exact_vector_width else .5)
         normal = _ribbon_normals_2d(pts)
         radius = .5*rib.width_px*ss
-        if not detail:
+        if plan.exact_vector_width:
+            radius = np.maximum(.25*ss, radius)
+        elif not detail:
             radius = np.maximum(.45, radius)+.8
         depth = float(np.median(rib.depth))
         halo = rib.halo_width_px*ss
@@ -766,6 +774,13 @@ def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
             attrib={"id": "PAPER_BACKGROUND", "x": "0", "y": "0", "width": w_str, "height": h_str, "fill": paper_hex},
         )
 
+        if stroke_plan.blueprint_grid:
+            grid = ET.SubElement(svg_el, "g", id="PAPER_GRID", stroke="#387ab8", fill="none")
+            for major, opacity in ((False, ".055"), (True, ".15")):
+                lines = [f"M{x+.5} 0V{h_str}" for x in range(0, stroke_plan.width, 20) if (x % 80 == 0) == major]
+                lines += [f"M0 {y+.5}H{w_str}" for y in range(0, stroke_plan.height, 20) if (y % 80 == 0) == major]
+                ET.SubElement(grid, "path", d="".join(lines), opacity=opacity)
+
     def provenance(rib):
         attributes = {
             "data-source": "image_space_depth" if str(rib.role).startswith("IMAGE_SPACE_") else "3d_vector",
@@ -773,6 +788,11 @@ def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
         }
         if str(rib.role).startswith("IMAGE_SPACE_"):
             attributes["data-rasterized"] = str(int(rib.rasterize))
+        if rib.physical_kind:
+            attributes["data-physical-kind"] = rib.physical_kind
+            attributes["data-surface-sign"] = f"{rib.surface_sign:.3f}"
+        if rib.boundary_role:
+            attributes["data-boundary-role"] = rib.boundary_role
         if rib.origin is not None:
             origin = rib.origin
             attributes.update(
@@ -788,10 +808,12 @@ def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
 
     ss = stroke_plan.supersample
     ribbons = _ordered_ribbons(stroke_plan)
+    if stroke_plan.vector_only:
+        svg_mode = "vector"
     coverage = {} if svg_mode == "hybrid_raster" else None
     # Standalone plans may not have passed through the compositor yet. Reuse
     # its depth tests instead of erasing co-depth intersections with paper.
-    if stroke_plan.h11_detail_mode:
+    if stroke_plan.vector_only:
         _vector_halos(stroke_plan, ribbons)
     elif coverage is not None or any(r.halo_width_px and r.halo_paths is None for r in ribbons):
         white = np.ones((stroke_plan.height, stroke_plan.width, 3), np.float32)
@@ -802,7 +824,7 @@ def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
         group = ET.SubElement(svg_el, "g", id="XRAY_CANONICAL")
         for rib in stroke_plan.xray_ribbons:
             if rib.rasterize:
-                _emit_ink(group, rib, provenance(rib), ss)
+                _emit_ink(group, rib, provenance(rib), ss, exact=stroke_plan.exact_vector_width)
 
     shading = ET.SubElement(svg_el, "g", id="C6_SHADING_DETAIL_LINE")
     for dot in stroke_plan.stipple_dots:
@@ -816,7 +838,9 @@ def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
             **{"fill-opacity": f"{dot.alpha:.3f}"},
         )
 
-    if stroke_plan.soft_detail_ink is not None and stroke_plan.soft_detail_opacity > 0.01:
+    if stroke_plan.expressive_mode:
+        ribbons = [*stroke_plan.soft_detail_ribbons, *ribbons]
+    elif stroke_plan.soft_detail_ink is not None and stroke_plan.soft_detail_opacity > 0.01:
         if svg_mode == "hybrid_raster":
             group = ET.SubElement(svg_el, "g", id="L4_IS_SOFT_DETAIL_RASTER")
             _, data = cv2.imencode(".png", _detail_rgba(stroke_plan, ss))
@@ -831,7 +855,7 @@ def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
         else:
             group = ET.SubElement(svg_el, "g", id="L4_IS_SOFT_DETAIL")
             for rib in stroke_plan.soft_detail_ribbons:
-                _emit_ink(group, rib, {}, ss, detail=True)
+                _emit_ink(group, rib, {}, ss, detail=True, exact=stroke_plan.exact_vector_width)
 
     # A semantic layer may recur at several depths. Preserve painter order
     # with unique group IDs instead of sorting all paths back into categories.
@@ -851,7 +875,8 @@ def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
             ET.SubElement(group, "path", d=path, fill=paper_hex, **{"fill-opacity": ".85", "fill-rule": "evenodd"})
         attributes = {**provenance(rib), "data-role": str(rib.role)}
         if coverage is None:
-            _emit_ink(group, rib, attributes, ss)
+            _emit_ink(group, rib, attributes, ss, detail=rib.layer_tag == "IS_SOFT_DETAIL",
+                      exact=stroke_plan.exact_vector_width)
         else:
             for band in coverage.get(id(rib), ()):
                 ET.SubElement(group, "path", {**attributes, **band})
@@ -1062,10 +1087,13 @@ class PersonalizedNPRSceneSession:
                 static_bank=self._cached_cov_gs if selected is self._drawable_backbone else None)
         else:
             lines, horizons = self._is_backbone_lines, self._is_horizons
+        projection = self.detail_projector.project(view, geom_buf, return_channels=True) if self.detail_projector else None
         result = extract_depth_coupled_image_space_lines(
             view, geom_buf, sh_rgb_buf, lines, self.hr, config=self.image_space_config,
-            detail_prior=self.detail_projector.project(view, geom_buf) if self.detail_projector else None,
+            detail_prior=projection[:2] if projection else None,
             temporal_state=self._temporal_state)
+        if projection:
+            result.surfel_channels = projection[2]
         self._is_backbone_lines, self._is_horizons = lines, horizons
         self._is_cache_key = (geom_buf, view, sh_rgb_buf, config_key)
         self._is_cache_result = result

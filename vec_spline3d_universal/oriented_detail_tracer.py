@@ -324,6 +324,6 @@ def trace_oriented_ridges(ink, depth=None, normal_dir=None, confidence=None, dar
     density = cv2.GaussianBlur(occupancy, (0, 0), 5.)[y[ids], x[ids]]
     tint = None if dark_rgb is None else _sample_points(dark_rgb, *points.T)
     z = depth[y[ids], x[ids]] if depth is not None else np.full(len(ids), 1e9)
-    return dict(uv=points, width=np.clip(.75+.38*width, .85, 1.95), peak=response,
+    return dict(uv=points, measured_width=width, width=np.clip(.75+.38*width, .85, 1.95), peak=response,
                 coherence=coherence[ids], density=density, geometry=geo[ids], tint=tint,
                 depth=z, starts=starts, ends=ends, closed=closed)

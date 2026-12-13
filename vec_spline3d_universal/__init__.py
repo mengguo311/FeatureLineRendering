@@ -17,6 +17,7 @@ from .progressive_level_consolidator import (
     consolidate_network_by_cole_levels,
 )
 from .npr_style_spec import (
+    H13_SHOWCASE_PRESET_ORDER,
     SIGNATURE_NPR_PRESET_ORDER,
     SIGNATURE_NPR_PRESETS,
     LevelStrokeRule,

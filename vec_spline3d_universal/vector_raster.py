@@ -27,7 +27,7 @@ def _bindings():
     return lib
 
 
-def composite_vectors(xml: bytes, background: np.ndarray) -> np.ndarray:
+def composite_vectors(xml: bytes, background: np.ndarray, *, supersample: int = 1) -> np.ndarray:
     """Composite unassociated RGBA from the native renderer, excluding the paper rect."""
     lib = _bindings()
     handle = lib.rsvg_handle_new_from_data(xml, len(xml), None)
@@ -38,7 +38,7 @@ def composite_vectors(xml: bytes, background: np.ndarray) -> np.ndarray:
         if not buf:
             raise ValueError("Failed to rasterize plan")
         try:
-            h, w, _ = background.shape
+            h, w = (n*supersample for n in background.shape[:2])
             if (lib.gdk_pixbuf_get_width(buf), lib.gdk_pixbuf_get_height(buf),
                     lib.gdk_pixbuf_get_n_channels(buf)) != (w, h, 4):
                 raise ValueError("Mismatched vector canvas")
@@ -49,4 +49,10 @@ def composite_vectors(xml: bytes, background: np.ndarray) -> np.ndarray:
             lib.g_object_unref(buf)
     finally:
         lib.g_object_unref(handle)
+    if supersample > 1:
+        import cv2
+        # Average premultiplied coverage to prevent dark fringes on light ink.
+        rgba[..., :3] *= rgba[..., 3:]
+        rgba = cv2.resize(rgba, background.shape[1::-1], interpolation=cv2.INTER_AREA)
+        return rgba[..., :3] + (1.-rgba[..., 3:])*background
     return background + rgba[..., 3:] * (rgba[..., :3] - background)

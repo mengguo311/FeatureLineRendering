@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import os
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -88,7 +88,28 @@ class LevelStrokeRule:
     stipple_spacing_p: float = 2.8
     albedo_darken_factor: float = 0.48
 
+    action: str = "KEEP_LINE"
+    min_width_px: float | None = None
+    max_width_px: float | None = None
+    hole_width_scale: float = .65
+    min_chain_length_px: float = 0.
+    isolation_boost: float = 0.
+
+    @property
+    def draws_line(self):
+        return self.enabled and self.action == "KEEP_LINE" and self.opacity > 0.
+
     def __post_init__(self) -> None:
+        if self.action not in {"KEEP_LINE", "DROP", "CONVERT_TO_FILL_BOUNDARY",
+                               "CONVERT_TO_TONE", "CONVERT_TO_HIGHLIGHT"}:
+            raise ValueError("Unsupported stroke action")
+        lo, hi = self.min_width_px, self.max_width_px
+        if any(v is not None and (not np.isfinite(v) or v <= 0) for v in (lo, hi)) or (
+                lo is not None and hi is not None and lo > hi):
+            raise ValueError("Invalid stroke width limits")
+        if any(not np.isfinite(v) or v < 0 for v in (
+                self.hole_width_scale, self.min_chain_length_px, self.isolation_boost)):
+            raise ValueError("Invalid stroke modifier")
         if self.color_mode not in ALLOWED_COLOR_MODES:
             raise ValueError(f"Unsupported color_mode={self.color_mode!r}; allowed={sorted(ALLOWED_COLOR_MODES)}")
         if self.stroke_mode not in ALLOWED_STROKE_MODES:
@@ -112,53 +133,11 @@ class LevelStrokeRule:
         self.albedo_darken_factor = float(np.clip(self.albedo_darken_factor, 0.10, 1.0))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "enabled": bool(self.enabled),
-            "min_salience": float(self.min_salience),
-            "width_px": float(self.width_px),
-            "opacity": float(self.opacity),
-            "ink_rgb": [float(x) for x in self.ink_rgb],
-            "color_mode": self.color_mode,
-            "stroke_mode": self.stroke_mode,
-            "taper_in_p": float(self.taper_in_p),
-            "taper_out_p": float(self.taper_out_p),
-            "taper_power": float(self.taper_power),
-            "min_taper_frac": float(self.min_taper_frac),
-            "halo_width_px": float(self.halo_width_px),
-            "overstroke_p": float(self.overstroke_p),
-            "dry_brush_strength": float(self.dry_brush_strength),
-            "tremor_amp_p": float(self.tremor_amp_p),
-            "outward_shift_frac": float(self.outward_shift_frac),
-            "dash_period_p": float(self.dash_period_p),
-            "dash_duty": float(self.dash_duty),
-            "stipple_spacing_p": float(self.stipple_spacing_p),
-            "albedo_darken_factor": float(self.albedo_darken_factor),
-        }
+        return {**asdict(self), "ink_rgb": list(self.ink_rgb)}
 
     @classmethod
     def from_dict(cls, doc: dict[str, Any]) -> LevelStrokeRule:
-        allowed_keys = {
-            "enabled",
-            "min_salience",
-            "width_px",
-            "opacity",
-            "ink_rgb",
-            "color_mode",
-            "stroke_mode",
-            "taper_in_p",
-            "taper_out_p",
-            "taper_power",
-            "min_taper_frac",
-            "halo_width_px",
-            "overstroke_p",
-            "dry_brush_strength",
-            "tremor_amp_p",
-            "outward_shift_frac",
-            "dash_period_p",
-            "dash_duty",
-            "stipple_spacing_p",
-            "albedo_darken_factor",
-        }
+        allowed_keys = {f.name for f in fields(cls)}
         kwargs: dict[str, Any] = {}
         for k, v in doc.items():
             if k not in allowed_keys:
@@ -202,7 +181,35 @@ class PersonalizedNPRStyleSpec:
 
     g4_indication_sparsity: float = 0.0
 
+    expressive_mode: bool = False
+    exact_vector_width: bool = False
+    width_bounds_px: tuple[float, float] = (.28, 7.5)
+    detail_kind_rules: dict[str, LevelStrokeRule] = field(default_factory=dict)
+    xray_h12_structural: bool = False
+    xray_min_confidence: float = .55
+    xray_min_length_p: float = 10.
+    xray_categories: tuple[str, ...] = ("EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR", "SHARP_CREASE")
+
+    def effective_detail_kind_rule(self, physical_kind: str, fallback_category: str) -> LevelStrokeRule:
+        base = self.level_rules[fallback_category]
+        return self.detail_kind_rules.get(physical_kind, base) if base.draws_line else base
+
+    def width_limits(self, rule, scale):
+        lo, hi = self.width_bounds_px
+        return (scale * min(hi, max(lo, rule.min_width_px or lo)),
+                scale * max(lo, min(hi, rule.max_width_px or hi)))
+
     def __post_init__(self) -> None:
+        if set(self.detail_kind_rules) - {"geom_ridge", "geom_valley", "photo_groove", "photo_step"}:
+            raise ValueError("Unknown physical detail kind")
+        self.width_bounds_px = tuple(map(float, self.width_bounds_px))
+        lo, hi = self.width_bounds_px
+        if not 0 < lo <= hi < float("inf"):
+            raise ValueError("Invalid width bounds")
+        self.xray_categories = tuple(self.xray_categories)
+        if set(self.xray_categories) - set(COLE_CATEGORIES) or not 0 <= self.xray_min_confidence <= 1 or not (
+                0 <= self.xray_min_length_p < float("inf")):
+            raise ValueError("Invalid X-ray selection")
         self.g4_indication_sparsity = float(np.clip(self.g4_indication_sparsity, 0.0, 1.0))
         if self.underpaint_mode not in ALLOWED_UNDERPAINT_MODES:
             raise ValueError(
@@ -324,6 +331,14 @@ class PersonalizedNPRStyleSpec:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "expressive_mode": self.expressive_mode,
+            "exact_vector_width": self.exact_vector_width,
+            "width_bounds_px": list(self.width_bounds_px),
+            "detail_kind_rules": {k: v.to_dict() for k, v in self.detail_kind_rules.items()},
+            "xray_h12_structural": self.xray_h12_structural,
+            "xray_min_confidence": self.xray_min_confidence,
+            "xray_min_length_p": self.xray_min_length_p,
+            "xray_categories": list(self.xray_categories),
             "schema": "vec_spline3d_universal/npr_style_v1",
             "name": self.name,
             "title_zh": self.title_zh,
@@ -363,6 +378,14 @@ class PersonalizedNPRStyleSpec:
             raise ValueError("level_rules must be a dictionary")
         rules = {k: LevelStrokeRule.from_dict(v) for k, v in rules_raw.items() if k in COLE_CATEGORIES}
         return cls(
+            expressive_mode=bool(doc.get("expressive_mode", False)),
+            exact_vector_width=bool(doc.get("exact_vector_width", False)),
+            width_bounds_px=doc.get("width_bounds_px", cls.width_bounds_px),
+            detail_kind_rules={k: LevelStrokeRule.from_dict(v) for k, v in doc.get("detail_kind_rules", {}).items()},
+            xray_h12_structural=bool(doc.get("xray_h12_structural", False)),
+            xray_min_confidence=float(doc.get("xray_min_confidence", .55)),
+            xray_min_length_p=float(doc.get("xray_min_length_p", 10.)),
+            xray_categories=doc.get("xray_categories", cls.xray_categories),
             name=str(doc["name"]),
             title_zh=str(doc.get("title_zh", doc["name"])),
             subtitle_en=str(doc.get("subtitle_en", doc["name"])),
@@ -770,73 +793,57 @@ def build_signature_npr_presets() -> dict[str, PersonalizedNPRStyleSpec]:
     )
 
     # 5. Technical ISO CAD Blueprint & X-Ray Canonical Analysis
-    presets["technical_cad_xray"] = PersonalizedNPRStyleSpec(
-        name="technical_cad_xray",
-        g4_indication_sparsity=0.35,
-        title_zh="工业 CAD 蓝图透视解析",
-        subtitle_en="ISO Blueprint & X-Ray",
-        underpaint_mode="blueprint_dark",
-        paper_rgb=(0.075, 0.135, 0.225),
-        paper_grain_strength=0.012,
-        light_weight_gain=0.0,
-        cavity_ao_gain=0.0,
-        gravity_weight_gain=0.0,
-        curvature_weight_gain=0.0,
-        persp_scale_exp=0.15,
-        aerial_fade_strength=0.08,
-        xray_occluded_canonical=True,
-        xray_ink_rgb=(0.45, 0.78, 0.98),
-        xray_opacity=0.34,
-        xray_width_px=0.72,
+    def drop():
+        return LevelStrokeRule(enabled=False, action="DROP")
+
+    presets["minimal_graphic"] = PersonalizedNPRStyleSpec(
+        name="minimal_graphic", title_zh="01 极简图形轮廓", subtitle_en="Minimal Graphic",
+        expressive_mode=True, exact_vector_width=True, width_bounds_px=(.35, 11.5),
+        paper_rgb=(.988, .985, .978), paper_grain_strength=.008,
+        light_weight_gain=.06, gravity_weight_gain=.03, curvature_weight_gain=.05,
+        cavity_ao_gain=.08, persp_scale_exp=.10, aerial_fade_strength=0.,
         level_rules={
             "EXTERIOR_SILHOUETTE": LevelStrokeRule(
-                enabled=True,
-                width_px=2.20,
-                opacity=0.99,
-                ink_rgb=(0.95, 0.98, 1.00),
-                taper_in_p=0.0,
-                taper_out_p=0.0,
-                min_taper_frac=1.0,
-                outward_shift_frac=0.30,
-            ),
+                width_px=7.4, min_width_px=2.2, max_width_px=10.5, opacity=.99,
+                ink_rgb=(.05, .05, .06), outward_shift_frac=.72, hole_width_scale=.52),
             "OCCLUDING_CONTOUR": LevelStrokeRule(
-                enabled=True,
-                width_px=1.45,
-                opacity=0.95,
-                ink_rgb=(0.84, 0.93, 0.99),
-                taper_in_p=0.0,
-                taper_out_p=0.0,
-                min_taper_frac=1.0,
-                halo_width_px=1.8,
-            ),
+                width_px=2., min_width_px=1.1, max_width_px=2.8, opacity=.94,
+                ink_rgb=(.08, .08, .10), halo_width_px=1.8, min_chain_length_px=14.),
             "SHARP_CREASE": LevelStrokeRule(
-                enabled=True,
-                width_px=0.98,
-                opacity=0.90,
-                ink_rgb=(0.68, 0.86, 0.98),
-                taper_in_p=0.0,
-                taper_out_p=0.0,
-                min_taper_frac=1.0,
-            ),
+                width_px=1.15, min_width_px=.65, max_width_px=1.75, opacity=.82,
+                ink_rgb=(.14, .14, .16), min_salience=.72, min_chain_length_px=22., isolation_boost=.35),
+            "RIDGE_VALLEY_SUGGESTIVE": drop(), "MATERIAL_ALBEDO_EDGE": drop(), "SHADING_DETAIL_LINE": drop(),
+        },
+        detail_kind_rules={
+            "geom_valley": LevelStrokeRule(width_px=1.05, opacity=.74, min_salience=.74, min_chain_length_px=24.),
+            "geom_ridge": LevelStrokeRule(width_px=1.12, opacity=.82, min_salience=.80, min_chain_length_px=26.),
+            "photo_groove": drop(), "photo_step": drop(),
+        },
+    )
+    presets["technical_cad_xray"] = PersonalizedNPRStyleSpec(
+        name="technical_cad_xray", title_zh="07 工程蓝图透视", subtitle_en="ISO Blueprint & X-Ray",
+        expressive_mode=True, exact_vector_width=True, g4_indication_sparsity=.55,
+        underpaint_mode="blueprint_dark", paper_rgb=(.055, .115, .215), paper_grain_strength=.012,
+        light_weight_gain=0., cavity_ao_gain=0., gravity_weight_gain=0., curvature_weight_gain=0.,
+        persp_scale_exp=.15, aerial_fade_strength=.08,
+        xray_occluded_canonical=True, xray_h12_structural=True, xray_min_confidence=.52, xray_min_length_p=12.,
+        xray_ink_rgb=(.44, .80, 1.), xray_opacity=.38, xray_width_px=.85,
+        level_rules={
+            "EXTERIOR_SILHOUETTE": LevelStrokeRule(
+                width_px=2.35, opacity=.99, ink_rgb=(.94, .98, 1.), outward_shift_frac=.45, hole_width_scale=.72),
+            "OCCLUDING_CONTOUR": LevelStrokeRule(width_px=1.35, ink_rgb=(.76, .92, 1.), halo_width_px=1.5),
+            "SHARP_CREASE": LevelStrokeRule(width_px=.95, ink_rgb=(.58, .84, .99)),
             "RIDGE_VALLEY_SUGGESTIVE": LevelStrokeRule(
-                enabled=True,
-                width_px=0.68,
-                opacity=0.78,
-                ink_rgb=(0.48, 0.76, 0.95),
-                taper_in_p=4.0,
-                taper_out_p=4.0,
-                min_taper_frac=0.35,
-            ),
+                width_px=.65, opacity=.68, min_salience=.50, ink_rgb=(.40, .72, .94)),
             "MATERIAL_ALBEDO_EDGE": LevelStrokeRule(
-                enabled=True,
-                width_px=0.54,
-                opacity=0.74,
-                ink_rgb=(0.96, 0.84, 0.44),
-                taper_in_p=0.0,
-                taper_out_p=0.0,
-                min_taper_frac=1.0,
-            ),
-            "SHADING_DETAIL_LINE": LevelStrokeRule(enabled=False),
+                width_px=.62, opacity=.76, min_salience=.45, ink_rgb=(.96, .83, .42)),
+            "SHADING_DETAIL_LINE": drop(),
+        },
+        detail_kind_rules={
+            "geom_ridge": LevelStrokeRule(width_px=.85, ink_rgb=(.60, .86, 1.), min_taper_frac=.65),
+            "geom_valley": LevelStrokeRule(width_px=.85, ink_rgb=(.60, .86, 1.), min_taper_frac=.65),
+            "photo_groove": LevelStrokeRule(width_px=.72, ink_rgb=(.46, .77, .95), min_taper_frac=.65),
+            "photo_step": LevelStrokeRule(width_px=.55, ink_rgb=(.95, .82, .42), min_salience=.58, min_taper_frac=.70),
         },
         role_overrides={
             "CANONICAL_COAXIAL_ARC": {"ink_rgb": (1.00, 0.78, 0.32), "width_px": 0.94, "opacity": 0.92},
@@ -856,6 +863,8 @@ SIGNATURE_NPR_PRESET_ORDER: tuple[str, ...] = (
     "scientific_stipple_engraving",
     "technical_cad_xray",
 )
+
+H13_SHOWCASE_PRESET_ORDER = ("minimal_graphic", "technical_cad_xray")
 
 SIGNATURE_NPR_PRESETS: dict[str, PersonalizedNPRStyleSpec] = build_signature_npr_presets()
 
