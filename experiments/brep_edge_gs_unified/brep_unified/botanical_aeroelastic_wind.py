@@ -11,6 +11,7 @@ from scipy.ndimage import convolve1d
 from scipy.stats import rankdata
 from .stem.geometry import limbs
 from . import botanical_contact as contact
+from . import botanical_vein_mechanics as vein
 
 from .schema_and_io import STEM, SHELL, PLANE, BRepConfig, cloud_rows
 from .stem.stem_gaussian_clamping import build_anchors
@@ -59,7 +60,8 @@ class Atmosphere:
         self.cfg = config
         self.center = np.median(points, axis=0)
         self.span = max(
-            np.linalg.norm(np.quantile(points, 0.95, axis=0) - np.quantile(points, 0.05, axis=0)), 0.25
+            np.linalg.norm(np.quantile(points, 0.95, axis=0) - np.quantile(points, 0.05, axis=0)),
+            0.25,
         )
         horizontal = unit(np.cross(up, np.eye(3)[abs(up).argmin()]))
         self.basis = np.array([horizontal, np.cross(up, horizontal)])
@@ -77,7 +79,11 @@ class Atmosphere:
         w0 = np.array([np.cos(az), np.sin(az)]) @ self.basis
         lag = (
             phase
-            - 2 * np.pi * self.cfg.advection_cycles_across_crown * ((x - self.center) @ w0) / self.span
+            - 2
+            * np.pi
+            * self.cfg.advection_cycles_across_crown
+            * ((x - self.center) @ w0)
+            / self.span
         )
         raw = np.sin(lag[:, None] * self.macro + self.gp) @ np.array([0.65, 0.24, 0.11])
         gust = 0.85 + 0.60 * raw
@@ -97,7 +103,7 @@ class Atmosphere:
         )
 
 
-def _material(x, spine, veins, width):
+def _material(x, spine, veins, width, moduli=vein.VeinMaterialConfig()):
     delta = np.diff(spine, axis=0)
     lengths = np.linalg.norm(delta, axis=1)
     arc = np.r_[0.0, np.cumsum(lengths)]
@@ -135,9 +141,14 @@ def _material(x, spine, veins, width):
         ends = np.concatenate([v[1:] for v in veins])
         k, f, dv = nearest_segments(x, starts, ends)
         nearest_vein = np.minimum(d, dv)
-        lateral, gl = support(dv, x - starts[k] - f[:, None] * (ends - starts)[k], width * 0.18)
-    weight = primary * (0.30 + 0.70 * lateral)
-    grad = gp * (0.30 + 0.70 * lateral[:, None]) + 0.70 * primary[:, None] * gl
+        lateral, gl = support(
+            dv,
+            x - starts[k] - f[:, None] * (ends - starts)[k],
+            width * 0.18 * moduli.lateral_vein_stiffness**0.5,
+        )
+    floor = 1 / (1 + (7 / 3) * moduli.lateral_vein_stiffness)
+    weight = primary * (floor + (1 - floor) * lateral)
+    grad = gp * (floor + (1 - floor) * lateral[:, None]) + (1 - floor) * primary[:, None] * gl
     return SimpleNamespace(
         x=x,
         j=j,
@@ -169,14 +180,29 @@ class BotanicalAeroelasticWindRig:
 
 
 def build_botanical_wind_rig(
-    cloud, graph, bundle, v07_lines, config=BotanicalWindConfig(), seed=20261129
+    cloud,
+    graph,
+    bundle,
+    v07_lines,
+    config=BotanicalWindConfig(),
+    seed=20261129,
+    *,
+    mechanics="auto",
+    material=vein.VeinMaterialConfig(),
+    leaf_materials=None
 ):
     """Bind a reloaded Gaussian cloud and v07 curves to a common rest-space rig.
 
     Rest-space contacts determine the kinematic order independently of record order.
+    Choose mechanics="M3" for local rods, "M0" for independent blades,
+    "M1" for a global spline or "M2" for disjoint spline blocks. "auto"
+    keeps the previous field selection. Pass a VeinMaterialConfig as
+    material and a mapping of entity IDs to overrides as leaf_materials.
     """
     if isinstance(config, str):
         config = BOTANICAL_WIND_PRESETS[config]
+    if mechanics not in ("auto", "M0", "M1", "M2", "M3"):
+        raise ValueError("Unknown mechanics mode")
     r = prepare_branch_rig(cloud, graph, bundle)
     rng = np.random.default_rng(seed)
     a = bundle.anchors
@@ -249,7 +275,8 @@ def build_botanical_wind_rig(
         paths = [cloud.means[ids], *(c.points_3d for c in owned)]
         offsets = np.r_[0, np.cumsum([len(p) for p in paths])]
         width = max(record["blade_width"], 1e-7)
-        mat = _material(np.concatenate(paths).astype(float), spine, veins, width)
+        moduli = (leaf_materials or {}).get(eid, material)
+        mat = _material(np.concatenate(paths).astype(float), spine, veins, width, moduli)
         _, _, axes = np.linalg.svd(cloud.means[ids] - cloud.means[ids].mean(0), full_matrices=False)
         e1 = axes[0] * np.sign(axes[0] @ (spine[-1] - spine[0]) or 1.0)
         normal = unit(entity.local_axes[2])
@@ -262,6 +289,7 @@ def build_botanical_wind_rig(
             owned=owned,
             spine=spine,
             material=mat,
+            moduli=moduli,
             offsets=offsets,
             normal=normal,
             e1=e1,
@@ -273,16 +301,25 @@ def build_botanical_wind_rig(
         )
         leaf.pca_length = max(((cloud.means[ids] - spine[0]) @ e1).max(), 1e-8)
         # Independently bind material tracers at each curve vertex for the tracking audit.
-        leaf.tracers = _material(np.concatenate(paths[1:]).astype(float), spine, veins, width)
+        leaf.tracers = _material(
+            np.concatenate(paths[1:]).astype(float), spine, veins, width, moduli
+        )
         wall_rows = rows[a.curve_anchored_mask[rows]]
         rim = curves[record["margin_curve_id"]].points_3d
         leaf.wall_seed = nearest_segments(cloud.means[a.indices[wall_rows]], rim[:-1], rim[1:])[0]
         leaves.append(leaf)
-        area = width * mat.arc[-1]
-        mass[r.station_bind[node]] += area
-        first[r.station_bind[node]] += area * spine.mean(0)
     contact.attach(r, leaves)
     contact.interface_masks(r)
+    r.mechanics = mechanics
+    vein.classify(r)
+    for leaf in r.order:
+        if leaf.grounded:
+            continue
+        node = leaf.mass_node = leaf.contact_node
+        area = leaf.width * leaf.material.arc[-1]
+        mass[node] += area
+        first[node] += area * leaf.spine.mean(0)
+    r.leaf_mass, r.leaf_first = mass.copy(), first.copy()
     # A lone chart with an unambiguous parent admits the exact local solution.
     # Multiple charts and distant bindings can impose incompatible conditions.
     moving = [leaf for leaf in leaves if not leaf.grounded]
@@ -294,7 +331,13 @@ def build_botanical_wind_rig(
         or r.surface.groups["leaf_leaf"].any()
         or any(len(np.unique(leaf.contact_bind)) > 1 for leaf in moving)
     )
-    r.seams = contact.SeamField(r, leaves) if moving and shared else None
+    r.seams = (
+        contact.SeamField(r, leaves, separate=mechanics == "M2")
+        if moving and (mechanics in ("M1", "M2") or (shared and mechanics == "auto"))
+        else None
+    )
+    if mechanics == "M3":
+        vein.prepare(r)
     edges = r.primary
     j = r.child[edges]
     i = r.parent[j]
@@ -306,6 +349,7 @@ def build_botanical_wind_rig(
     for n in j[np.argsort(-r.depth[j])]:
         first[r.parent[n]] += first[n]
         mass[r.parent[n]] += mass[n]
+    r.mass, r.first = mass, first
     centers = first[j] / mass[j, None]
     moment = mass[j] * np.linalg.norm(centers - r.nodes[i], axis=1)
     compliance = length / np.maximum(rad, 0.30 * np.median(rad)) ** 4
@@ -355,7 +399,9 @@ def _prepare_modes(rig, length, radius, mass):
     response = _response(force, frequency, damping, rig.air.cfg.loop_seconds)
     curvature = np.einsum("mej,eji->mei", response, basis) / length[:, None]
     for _, edges in limbs(dict(edge_nodes=r.edges[r.primary])):
-        curvature[:, edges] = convolve1d(curvature[:, edges], [0.25, 0.5, 0.25], axis=1, mode="nearest")
+        curvature[:, edges] = convolve1d(
+            curvature[:, edges], [0.25, 0.5, 0.25], axis=1, mode="nearest"
+        )
     curvature -= np.sum(curvature * axis, axis=-1, keepdims=True) * axis
     modes = curvature * length[:, None]
     # Preserve the unconstrained oscillator energy budget when formerly
@@ -364,8 +410,8 @@ def _prepare_modes(rig, length, radius, mass):
     if getattr(r, "seams", None) is not None:
         fixed = np.zeros(len(r.nodes), bool)
         for leaf in rig.leaves:
-            if r.below_base[leaf.ids].any():
-                n = r.station_bind[leaf.record["parent_node_id"]]
+            if not leaf.grounded and r.below_base[leaf.ids].any():
+                n = leaf.contact_node
                 while not fixed[n]:
                     fixed[n] = True
                     n = r.parent[n]
@@ -398,7 +444,9 @@ def _prepare_modes(rig, length, radius, mass):
         normal = velocities @ leaf.normal
         lateral = velocities @ leaf.e2
         pressure = np.linalg.norm(velocities, axis=1)
-        loads = np.column_stack([-normal, lateral, -normal, lateral * leaf.sign]) * pressure[:, None]
+        loads = (
+            np.column_stack([-normal, lateral, -normal, lateral * leaf.sign]) * pressure[:, None]
+        )
         loads *= np.deg2rad(
             [
                 cfg.eddy_strength_deg,
@@ -408,7 +456,8 @@ def _prepare_modes(rig, length, radius, mass):
             ]
         )
         freq = np.clip(0.75 / np.sqrt(leaf.material.arc[-1] / rig.air.span), 1.0, 3.0)
-        leaf.modes = _response(loads[:, None], freq, 0.22, cfg.loop_seconds)[:, 0]
+        leaf.loads, leaf.base_freq = loads, freq
+        vein.set_modes(leaf, cfg.loop_seconds)
         tangent = unit(np.diff(leaf.spine, axis=0))
         leaf.tangents = tangent
         leaf.sides = unit(np.cross(leaf.normal, leaf.tangents))
@@ -487,7 +536,9 @@ def _global(rig, x, phase):
     rel = x - rig.pivot
     h = np.clip(rel @ rig.tree.up / rig.height, 0, 1.25)
     rot = rotation(
-        np.deg2rad(0.52 * rig.air.cfg.mean_wind_deg) * (g * h**1.4)[:, None] * np.cross(rig.tree.up, w)
+        np.deg2rad(0.52 * rig.air.cfg.mean_wind_deg)
+        * (g * h**1.4)[:, None]
+        * np.cross(rig.tree.up, w)
     )
     return rig.pivot + apply(rot, rel), rot
 
@@ -502,7 +553,10 @@ def _blade(
     drag = 0.42 + 0.88 * abs(w[0] @ leaf.normal)
     burst = np.clip((np.linalg.norm(velocity) * drag - 0.38) / 0.68, 0, 1.45) ** 1.45
     strength = (
-        float(flutter_enabled) * np.deg2rad(cfg.vortex_flutter_deg) * leaf.soft * (0.22 + 0.78 * burst)
+        float(flutter_enabled)
+        * np.deg2rad(cfg.vortex_flutter_deg)
+        * leaf.soft
+        * (0.22 + 0.78 * burst)
     )
     if legacy:
         a, b, c = leaf.phase
@@ -520,7 +574,10 @@ def _blade(
         yaw = (
             0.72
             * gust_angle
-            * (eddy[0] @ leaf.e2 + 0.38 * (0.65 * np.sin(2 * phase + c) + 0.35 * np.cos(3 * phase + a)))
+            * (
+                eddy[0] @ leaf.e2
+                + 0.38 * (0.65 * np.sin(2 * phase + c) + 0.35 * np.cos(3 * phase + a))
+            )
         )
 
         def local(rel, tangent=False):
@@ -532,7 +589,9 @@ def _blade(
             )
             common = (yaw * s**0.85)[:, None] * leaf.normal + (twist * s**1.1)[:, None] * leaf.e1
             angle = (
-                1.15 * bend * s**1.15 + 1.35 * wave if tangent else 0.52 * bend * s**1.30 + 0.58 * wave
+                1.15 * bend * s**1.15 + 1.35 * wave
+                if tangent
+                else 0.52 * bend * s**1.30 + 0.58 * wave
             )
             rot = branch @ rotation(common + (pitch + angle)[:, None] * leaf.e2)
             return rot if tangent else apply(rot, rel)
@@ -562,12 +621,11 @@ def _blade(
     for k, turn in enumerate(turns):
         frames[k + 1] = frames[k] @ turn
     spin = apply(frames[:-1], Rotation.from_matrix(turns).as_rotvec())
-    bent = apply(rotation(0.5 * spin) @ frames[:-1], delta)
-    center = np.vstack([np.zeros(3), np.cumsum(bent, axis=0)])
+    center, bent = vein.integrate_spine(delta, rotation(0.5 * spin) @ frames[:-1])
     frame = rotation(m.t[:, None] * spin[m.j]) @ frames[m.j]
     foot = leaf.spine[m.j] + m.t[:, None] * delta[m.j]
     s = m.s
-    amplitude = 0.032 * leaf.width * strength
+    amplitude = 0.032 * leaf.width * strength / leaf.moduli.lamina_stiffness
     wave = 4 * s + wave_phase
     flutter = amplitude * s**1.6 * np.sin(wave)
     offset = apply(frame, m.x - foot + (flutter * m.weight)[:, None] * leaf.normal)
@@ -696,7 +754,9 @@ def deform_botanical_lines(lines, nodes, paths, tree_map):
         )
         for rec in lines.leaf_records
     ]
-    return replace(lines, curves=curves, junctions_3d=joints, stem_limbs=limbs, leaf_records=records)
+    return replace(
+        lines, curves=curves, junctions_3d=joints, stem_limbs=limbs, leaf_records=records
+    )
 
 
 def _closest_margin_offsets(x, owner, rims, seeds):
@@ -794,13 +854,17 @@ def _update_bounds(rig, edit, geometry, nodes, paths, legacy, diagnostics):
             offset = offsets[np.arange(len(ids)), closest]
             sheet = a.surface_normal_3d[group_rows]
             offset -= dot(offset, sheet)[:, None] * sheet
-            wall.append((ids, unit(offset), a.kappa_row[group_rows] * np.linalg.norm(offset, axis=1)))
+            wall.append(
+                (ids, unit(offset), a.kappa_row[group_rows] * np.linalg.norm(offset, axis=1))
+            )
     if wall:
         edit.bundle.additional_constraints += (tuple(np.concatenate(col) for col in zip(*wall)),)
     stem = next(e for e in rig.graph.entities if e.archetype == STEM)
     model = stem.stem_graph
     canonical = (
-        (nodes - model.source_origin) @ model.source_to_canonical_rotation.T * model.normalization_scale
+        (nodes - model.source_origin)
+        @ model.source_to_canonical_rotation.T
+        * model.normalization_scale
     )
     posed_model = replace(model, node_xyz=canonical, source_means_sha256=None, mesh_metadata={})
     edit.graph.entities[stem.entity_id] = replace(stem, stem_graph=posed_model)
@@ -848,7 +912,7 @@ def prepare_periodic_contacts(rig):
     return samples, tips
 
 
-def _step(rig, phase, legacy, diagnostics=True, *, sample=False):
+def _step(rig, phase, legacy, diagnostics=True, *, sample=False, mechanics_only=False):
     r = rig.tree
     edit = _start(rig.cloud, rig.graph, rig.bundle)
     cloud = edit.cloud
@@ -887,11 +951,15 @@ def _step(rig, phase, legacy, diagnostics=True, *, sample=False):
         paths[key] = p
     limb_curves = [c for c in rig.lines.curves if c.stem_limb_id >= 0 and c.curve_id not in paths]
     if limb_curves:
-        bind = np.concatenate([rig.lines.stem_limbs[c.stem_limb_id]["node_ids"] for c in limb_curves])
+        bind = np.concatenate(
+            [rig.lines.stem_limbs[c.stem_limb_id]["node_ids"] for c in limb_curves]
+        )
         points = np.concatenate([c.points_3d for c in limb_curves])
         moved = stem_field(points, bind, True)[0]
         cuts = np.cumsum([len(c.points_3d) for c in limb_curves])[:-1]
         paths.update((c.curve_id, pts) for c, pts in zip(limb_curves, np.split(moved, cuts)))
+    probes = {}
+    control = None
     geometry = jac.copy() if legacy else jac
     tracking = []
     absolute, margin, midrib = [], [], []
@@ -915,6 +983,13 @@ def _step(rig, phase, legacy, diagnostics=True, *, sample=False):
 
             def evaluate(flutter=True, material=None):
                 return _blade(rig, leaf, phase, anchor[0], branch[0], legacy, flutter, material)
+
+        elif r.mechanics in ("M0", "M3") or (r.mechanics == "M2" and leaf.virtual):
+            parent = vein.parent_pose(r, leaf, stem_field, cloud.means, jac)
+
+            def evaluate(flutter=True, material=None):
+                return vein.pose_blade(rig, leaf, phase, parent, flutter, material)
+
         else:
             parent = _parent_field(r, leaf, stem_field, cloud.means, jac)
 
@@ -922,13 +997,16 @@ def _step(rig, phase, legacy, diagnostics=True, *, sample=False):
                 return _coupled(rig, leaf, phase, parent, flutter, material)
 
         p, j, derivative = evaluate()
-        if not legacy and np.linalg.det(j).min() <= 0:
+        threshold = 0.655 if r.mechanics in ("M0", "M3") and not leaf.grounded else 0.0
+        if not legacy and np.linalg.det(j).min() <= threshold:
             leaf = copy(leaf)
             for _ in range(12 if r.seams is None else 1):
-                leaf.soft *= 0.5
+                leaf.soft *= 0.8 if threshold else 0.5
                 p, j, derivative = evaluate()
-                if np.linalg.det(j).min() > 0:
+                if np.linalg.det(j).min() > threshold:
                     break
+        if mechanics_only and threshold and hasattr(leaf, "gauge"):
+            probes[leaf.record["entity_id"]] = (leaf, parent)
         if legacy:
             geometry[leaf.ids] = derivative
         if diagnostics:
@@ -961,11 +1039,11 @@ def _step(rig, phase, legacy, diagnostics=True, *, sample=False):
         ref = _collar_frames(r, vec, radius)
         nodes, rot = _collars(r, r.nodes, r.station_bind, ref, radius, True)
         for leaf in r.seams.parts:
-            k = leaf.record["parent_node_id"]
+            k = leaf.contact_node
             anchor = nodes[k] + rot[k] @ (leaf.spine[0] - r.nodes[k])
-            tip = _blade(rig, leaf, phase, anchor, rot[k], False, False, leaf.tip_probe, coupled=True)[
-                0
-            ]
+            tip = _blade(
+                rig, leaf, phase, anchor, rot[k], False, False, leaf.tip_probe, coupled=True
+            )[0]
             tips.append(tip[0])
         return r.seams.controls(r, cloud.means, jac), np.array(tips)
     if projected:
@@ -1004,9 +1082,15 @@ def _step(rig, phase, legacy, diagnostics=True, *, sample=False):
                         (midrib if c.vein_order else margin).append(delta[sl].mean())
                 mid = paths[leaf.record["midrib_curve_id"]]
                 absolute.append(np.linalg.norm(mid[0] - nodes[leaf.node]))
+    if not legacy and r.mechanics == "M3":
+        vein.reconcile(r, cloud.means)
     cloud.means[r.support] = rig.cloud.means[r.support]
     jac[r.support] = np.eye(3)
     geometry[r.support] = np.eye(3)
+    if mechanics_only:
+        return SimpleNamespace(
+            points=cloud.means, jacobian=jac, paths=paths, control=control, probes=probes
+        )
     ids = np.flatnonzero(np.any(jac != np.eye(3), axis=(1, 2)))
     if np.any(np.linalg.det(jac[ids]) <= 0):
         raise ValueError("Folded wind deformation")
@@ -1021,6 +1105,7 @@ def _step(rig, phase, legacy, diagnostics=True, *, sample=False):
     lines = deform_botanical_lines(rig.lines, nodes, paths, lambda x, b: stem_field(x, b)[0])
     if not diagnostics:
         return SimpleNamespace(
+            jacobian=jac,
             cloud=cloud,
             bundle=edit.bundle,
             graph=edit.graph,
@@ -1053,12 +1138,13 @@ def _step(rig, phase, legacy, diagnostics=True, *, sample=False):
         mid = paths[leaf.record["midrib_curve_id"]]
         junction_errors.append(np.linalg.norm(mid[0] - paths[leaf.record["margin_curve_id"]][0]))
         arc_drift.append(
-            abs(np.linalg.norm(np.diff(mid, axis=0), axis=1).sum() / leaf.material.arc[-1] - 1) * 100
+            abs(np.linalg.norm(np.diff(mid, axis=0), axis=1).sum() / leaf.material.arc[-1] - 1)
+            * 100
         )
     metrics = dict(
         **contact.measure(r.surface, cloud.means),
         min_det_j=float(np.linalg.det(jac).min()),
-        **contact.attachment_gaps(r,cloud.means),
+        **contact.attachment_gaps(r, cloud.means),
         absolute_node_gap_max=max(absolute),
         station_angle_deg_max=np.rad2deg(angles.max()),
         root_drift_max=np.linalg.norm(
@@ -1075,6 +1161,7 @@ def _step(rig, phase, legacy, diagnostics=True, *, sample=False):
         petiole_curve_closure_max=max(junction_errors),
     )
     return SimpleNamespace(
+        jacobian=jac,
         cloud=cloud,
         bundle=edit.bundle,
         graph=edit.graph,

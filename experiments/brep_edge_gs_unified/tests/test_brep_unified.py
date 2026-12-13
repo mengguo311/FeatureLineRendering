@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import trimesh
 
+from brep_unified import botanical_boundary_certifier as boundary
 from brep_unified import (
     ARCHETYPES,
     BRepConfig,
@@ -1421,3 +1422,483 @@ def test_contact_probe_detects_split_without_a_skeleton_change(botanical_wind_fi
     assert stats["stem_leaf_interface_over_3sp"] == len(leaf.interface)
     assert stats["in_leaf_tear_max_sp"] < 1e-10
     assert attachment_gaps(r, points)["petiole_stem_detachment_max"] > 4 * r.surface.spacing
+
+
+# Whole-loop tests use explicit fixtures independent of benchmark generation.
+
+
+def test_rank1_single_edge_counterexample():
+    q = 1 / 0.36
+    poly = np.array([[0, 0], [3, 0], [3, 3], [0, 3.0]])
+    x = np.array([[0.30, 0.60]])
+    S = np.diag([0.10**2, 0.30**2])[None]
+    assert np.sqrt(S[0, 0, 0]) < 0.36 * 0.30
+    hit = boundary.mahalanobis_clearance(x, S, poly)
+    np.testing.assert_allclose(hit.point, [[0.30, 0]], atol=1e-15)
+    assert hit.segment[0] == 0 and hit.rho[0] == pytest.approx(2)
+    np.testing.assert_array_equal(boundary.project_logdet_whole_boundary(x, S, poly, 2), S)
+    out = boundary.project_logdet_whole_boundary(x, S, poly, q)
+    assert boundary.mahalanobis_clearance(x, out, poly).rho[0] >= q
+    assert out[0, 0, 0] == S[0, 0, 0] > S[0, 0, 0] * (2 / q) ** 2
+    assert out[0, 1, 1] == pytest.approx((0.9995 * 0.60 / q) ** 2)
+
+
+def test_rank1_concave_bay():
+    p = [[0, 0], [4, 0], [4, 4], [3, 4], [3, 1], [1, 1], [1, 4], [0, 4]]
+    x = np.array([[0.5, 2.5], [0.89, 1.04]])
+    s = np.array([np.eye(2) * 0.01, [[0.15, 0.06], [0.06, 0.15]]])
+    out = boundary.project_logdet_whole_boundary(x, s, p)
+    np.testing.assert_array_equal(out[0], s[0])
+    assert np.all(boundary.mahalanobis_clearance(x, out, p).rho >= boundary.Q)
+    with pytest.raises(ValueError, match="interior"):
+        boundary.project_logdet_whole_boundary(np.array([[2.0, 2.0]]), s[:1], p)
+
+
+def test_rank1_logdet_kkt_and_determinant():
+    S = np.array([[[0.3, 0.12], [0.12, 0.16]]])
+    n = np.array([1.0, 0.0])
+    v = np.array([-0.12, 0.3])
+    p = [[0, 0], [4, 0], [4, 4], [0, 4]]
+    out = boundary.project_logdet_whole_boundary([[0.2, 2]], S, p, 2, safety=1)
+    assert n @ out[0] @ n == pytest.approx(0.01)
+    np.testing.assert_allclose(out[0] @ v, S[0] @ v, atol=1e-14)
+    assert np.linalg.det(out[0]) == pytest.approx(0.01 / 0.3 * np.linalg.det(S[0]))
+    out = boundary.project_logdet_whole_boundary([[0.2, 0.18]], S, p, 2)
+    precision_delta = np.linalg.inv(out[0]) - np.linalg.inv(S[0])
+    assert abs(precision_delta[0, 1]) < 1e-9 and min(precision_delta.diagonal()) > 0
+    np.testing.assert_allclose(out[0].diagonal(), (0.9995 * np.array([0.1, 0.09])) ** 2, rtol=1e-8)
+
+
+@pytest.mark.parametrize("d", [2, 3])
+def test_rank1_affine_and_brute_force(d):
+    rng = np.random.default_rng(157 + d)
+    x = rng.normal(size=(140, d))
+    f = rng.normal(size=(len(x), d, d))
+    S = f @ f.transpose(0, 2, 1) + 0.1 * np.eye(d)
+    p = rng.normal(size=(45, d))
+    p[4] = p[3]
+    hit = boundary.mahalanobis_clearance(x, S, p)
+    for i, (m, cov) in enumerate(zip(x, S)):
+        M = np.linalg.inv(cov)
+        best = np.inf
+        for a, b in zip(p, np.roll(p, -1, axis=0)):
+            e = b - a
+            t = np.clip(e @ M @ (m - a) / (e @ M @ e), 0, 1) if np.any(e) else 0
+            y = a + t * e
+            r = np.sqrt((y - m) @ M @ (y - m))
+            best = min(best, r)
+        assert abs(best - hit.rho[i]) < 1e-12
+        delta = hit.point[i] - m
+        assert abs(np.sqrt(delta @ M @ delta) - best) < 1e-12
+    unpruned = boundary.mahalanobis_clearance(x, S, p, prune=False)
+    assert max(abs(unpruned.rho - hit.rho)) < 1e-12
+    for _ in range(10):
+        R = np.linalg.qr(rng.normal(size=(d, d)))[0]
+        F = R @ (np.diag(np.linspace(0.6, 2, d)) + np.triu(rng.normal(size=(d, d)), 1))
+        assert (
+            boundary.verify_affine_boundary_invariance(x, S, p, np.c_[F, rng.normal(size=d)], 2)
+            < 1e-12
+        )
+
+
+def _rank1_cloud(x):
+    n = len(x)
+    c = GaussianCloud(
+        np.array(x, "f"),
+        np.tile(np.array([0.08, 0.025, 0.003], "f"), (n, 1)),
+        np.tile(np.array([1, 0, 0, 0], "f"), (n, 1)),
+        np.empty((n, 6), "f"),
+        np.empty((n, 3), "f"),
+        np.full(n, 0.85, "f"),
+        np.zeros((n, 3), "f"),
+        np.zeros((n, 16, 3), "f"),
+    )
+    refresh(c, np.arange(n))
+    return c
+
+
+def test_rank1_nonlinear_twist_reload():
+    from types import SimpleNamespace as NS
+    from scipy.spatial.transform import Rotation
+
+    # Bend the central line with terminal slope one and rotate the
+    # transverse coordinate by 90 degrees. The tip projects edge-on.
+    def twist(x):
+        R = Rotation.from_rotvec(x[:, 0, None] * [np.pi / 2, 0, 0]).as_matrix()
+        y = np.einsum("nij,nj->ni", R, x)
+        R[:, 1, 0] = -np.pi * y[:, 2] / 2
+        R[:, 2, 0] = x[:, 0] + np.pi * y[:, 1] / 2
+        y[:, 2] += 0.5 * x[:, 0] ** 2
+        return y, R
+
+    t = np.linspace(0, 1, 31)
+    p = np.column_stack((np.r_[t, t[::-1]], np.repeat([-0.4, 0.4], len(t)), np.zeros(62)))
+
+    def lines(rim):
+        return NS(
+            leaf_records=[dict(entity_id=0, margin_curve_id=0)],
+            curves=[NS(points_3d=np.vstack([rim, rim[0]]))],
+        )
+
+    rest = _rank1_cloud([[0.98, 0, 0], [0.5, 0, 0], [0.6, 0.43, 0]])
+    ids = np.arange(3)
+    graph = NS(entities=[NS(entity_id=0, gaussian_indices=ids, local_axes=np.eye(3))])
+    bundle = NS(anchors=NS(indices=ids, entity_id=ids * 0, curve_anchored_mask=ids < 0))
+    posed = boundary.subset(rest, ids)
+    y, J = twist(rest.means.astype(float))
+    posed.means[:] = y
+    boundary._store(posed, ids, J @ boundary._factor(rest, ids))
+    target = lines(twist(p)[0])
+    kwargs = dict(rest=(rest, lines(p)), jacobian=J)
+    atlas = boundary.blade_charts(posed, graph, bundle, target, **kwargs)
+    # The transported sheet normal annihilates both tangent columns even under shear.
+    np.testing.assert_allclose(
+        np.einsum("ij,ijk->ik", atlas[0].sheet_normal, J[:, :, :2]), 0, atol=1e-14
+    )
+    before = boundary.audit_boundaries(posed, atlas)
+    assert before["interior_only"]["whole_margin_3d"]["violations"] > 0
+    fixed = boundary.recertify_deformed_leaf_boundaries(posed, graph, bundle, target, **kwargs)
+    for key in vars(fixed):
+        np.testing.assert_array_equal(getattr(fixed, key)[1], getattr(posed, key)[1])
+    with TemporaryDirectory(dir=ROOT) as tmp:
+        dest = Path(tmp) / "twist.ply"
+        loaded = boundary.recertify_deformed_leaf_boundaries(
+            posed, graph, bundle, target, ply_path=dest, **kwargs
+        )
+        assert loaded.opacities[2] < 0.03 and loaded.shs.shape == (3, 16, 3)
+        report = boundary.audit_boundaries(load_gaussian_ply(dest), atlas)
+        assert report["valid_chart_coverage_pct"] == 100 and report["exterior_centers"] == 0
+        for key in ("whole_margin_2d", "whole_margin_3d", "sheet_thinness"):
+            assert report["all_active"][key]["covered"] == 2
+            assert report["all_active"][key]["violations"] == 0
+
+
+def test_rank1_split_budget_and_coverage():
+    c = _rank1_cloud([[0.03, t, 0] for t in np.linspace(0.1, 0.9, 24)])
+    p = np.array([[0.0, 0], [1, 0], [1, 1], [0, 1]])
+    atlas = [
+        boundary.BladeChart(
+            np.arange(24),
+            c.means,
+            c.means[:, :2],
+            np.broadcast_to(np.eye(3)[:2], (24, 2, 3)),
+            np.c_[p, np.zeros(4)],
+            p,
+            0.01,
+        )
+    ]
+    scores = []
+    with TemporaryDirectory(dir=ROOT) as tmp:
+        for split in (False, True):
+            out, charts, _ = boundary.repair_blades(c, atlas, split=split)
+            path = Path(tmp) / "split.ply"
+            save_gaussian_ply(path, out)
+            reloaded = load_gaussian_ply(path)
+            assert 24 <= len(out.means) <= 24 * 1.15
+            assert (len(out.means) > 24) == split
+            report = boundary.audit_boundaries(reloaded, charts)
+            assert not report["exterior_centers"]
+            for key in ("whole_margin_2d", "whole_margin_3d"):
+                assert not report["all_active"][key]["violations"]
+            xy = np.mgrid[0.001:0.3:0.002, 0.001:1:0.004].reshape(2, -1).T
+            trans = np.ones(len(xy))
+            for x, S, alpha in zip(
+                reloaded.means,
+                boundary.covariance(reloaded, np.arange(len(out.means))),
+                reloaded.opacities,
+            ):
+                v = xy - x[:2]
+                trans *= 1 - alpha * np.exp(
+                    -0.5 * np.sum((v @ np.linalg.inv(S[:2, :2])) * v, axis=1)
+                )
+            scores.append((1 - trans).sum())
+    assert scores[1] > scores[0]
+
+
+@pytest.fixture(scope="module")
+def vein_rig(botanical_wind_fixture):
+    from brep_unified.botanical_aeroelastic_wind import build_botanical_wind_rig
+
+    base, _ = botanical_wind_fixture
+    record = dict(base.lines.leaf_records[0], parent_node_id=3)
+    return build_botanical_wind_rig(
+        base.cloud,
+        base.graph,
+        base.bundle,
+        replace(base.lines, leaf_records=[record]),
+        mechanics="M3",
+    )
+
+
+def test_rank2_parent_load_moment(vein_rig):
+    rig = vein_rig
+    r = rig.tree
+    (leaf,) = rig.leaves
+    k = leaf.contact_node
+    assert k != leaf.record["parent_node_id"]
+    area = leaf.width * np.linalg.norm(np.diff(leaf.spine, axis=0), axis=1).sum()
+    child = r.child[r.primary]
+    parent = r.parent[child]
+    mass = np.zeros(len(r.nodes))
+    first = np.zeros_like(r.nodes)
+    wood = 2 * r.radii[r.primary].mean(1) * np.linalg.norm(r.nodes[child] - r.nodes[parent], axis=1)
+    mass[child] = wood
+    first[child] = wood[:, None] * (r.nodes[child] + r.nodes[parent]) / 2
+    mass[k] += area
+    first[k] += area * leaf.spine.mean(0)
+    for node in child[np.argsort(-r.depth[child])]:
+        mass[r.parent[node]] += mass[node]
+        first[r.parent[node]] += first[node]
+    np.testing.assert_allclose(r.mass, mass)
+    np.testing.assert_allclose(
+        rig.moment, np.linalg.norm(first[child] - mass[child, None] * r.nodes[parent], axis=1)
+    )
+
+
+@pytest.fixture
+def rank2_bench(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import run_siggraph_rank2_benchmark
+
+    return run_siggraph_rank2_benchmark
+
+
+def test_rank2_independent_impulse(rank2_bench):
+    b = rank2_bench
+    for offset in (0.5, 5.5, 13.5):
+        assert min(b.leakage(4, offset, "M1")) > 0.1
+        for mode in ("M2", "M3"):
+            assert b.leakage(4, offset, mode) == (0.0, 0.0)
+
+
+def test_rank2_unilateral_transfer_and_release(rank2_bench):
+    b = rank2_bench
+    trace = b.collision()
+    gap, a, c, va, vb, impulse = trace.T
+    hit = np.flatnonzero(impulse)[0]
+    assert gap.min() >= -1e-4 and abs(gap[hit]) < 1e-5
+    assert np.all(impulse >= 0) and np.max(gap * impulse) < 1e-5
+    assert np.all(c[:hit] == 0) and vb[hit] > 0 and vb[hit] > va[hit]
+    assert gap[hit + 4] > 0 and gap[-1] > 0 and abs(c[-1]) < 0.05
+    free = b.strips()
+    for i in range(hit + 1):
+        b.vein.step_causal_vein_dynamics(free, 1 / 240, 0, [840.0, 0] if i == 0 else 0, False)
+    assert free.contact(0)[0] < 0 and free.velocity[1] == 0
+
+
+def test_rank2_final_rod_and_sections(vein_rig, rank2_bench):
+    b = rank2_bench
+    r = vein_rig.tree
+    (leaf,) = r.order
+    b.gauges(r)
+    rest = np.diff(leaf.spine, axis=0)
+    for t in np.arange(8) * np.pi / 4:
+        f = b.wind._step(vein_rig, t, False, False, mechanics_only=True)
+        d = np.diff(f.paths[leaf.record["midrib_curve_id"]], axis=0)
+        assert abs(b.norm(d) / b.norm(rest) - 1).max() < 0.03
+        a, c, n = np.split(b.pose_gauge(vein_rig, f, t, leaf), 3)
+        width = abs(b.norm(c - a) / (0.5 * leaf.width) - 1)
+        axis = b.unit(np.cross(c - a, n - a))
+        assert np.percentile(width, 95) < 0.01
+        assert np.percentile(b.norm(np.cross(axis, b.unit(d))), 95) < np.sin(np.deg2rad(2))
+        assert np.linalg.det(f.jacobian).min() > 0.65
+
+
+def test_rank2_material_sweep(rank2_bench):
+    results = [rank2_bench.material_test(k) for k in (0.25, 1.0, 4.0)]
+    for key in ("tip", "flutter"):
+        assert np.all(np.diff([r[key] for r in results]) < 0)
+    assert np.ptp([r["rib_flutter"] for r in results]) < 1e-12
+    for row in results:
+        assert row["max_strain"] < 0.01
+        assert row["frequency_hz"] == pytest.approx(row["expected_hz"], rel=0.01)
+
+
+def test_rank2_joint_peak_gust(vein_rig, tmp_path):
+    from brep_unified import botanical_aeroelastic_wind as wind
+    from brep_unified.botanical_contact import strain, attachment_gaps
+
+    rig = vein_rig
+    phase = max(
+        np.arange(48) * np.pi / 24, key=lambda p: rig.air.sample(rig.air.center[None], p)[0][0]
+    )
+    pose = wind.step_botanical_aeroelastic_wind(rig, phase)
+    assert pose.metrics["line_to_leaf_detachment_max"] < 1e-6
+    assert np.linalg.det(pose.jacobian).min() > 0.65
+    charts = boundary.blade_charts(
+        pose.cloud,
+        pose.graph,
+        pose.bundle,
+        pose.lines,
+        rest=(rig.cloud, rig.lines),
+        jacobian=pose.jacobian,
+    )
+    fixed, atlas, _ = boundary.repair_blades(pose.cloud, charts)
+    loaded, audit, _, _ = boundary.reload_certificate(
+        tmp_path / "joint.ply", fixed, atlas, pose.bundle.stem_anchors
+    )
+    s = rig.tree.surface
+    assert strain(s, loaded.means)[s.groups["permanent"]].max() < 1
+    assert attachment_gaps(rig.tree, loaded.means)["petiole_stem_detachment_max"] == 0
+    for key in ("whole_margin_2d", "whole_margin_3d", "sheet_thinness"):
+        values = audit["all_active"][key]
+        assert values["covered"] > 0 and values["violations"] == 0
+
+
+def test_rank2_analytic_collar_derivative():
+    from scipy.spatial.transform import Rotation
+    from brep_unified.botanical_vein_mechanics import collar_jet
+
+    weight = np.array([0.21, 0.58])
+    grad = np.array([[0.12, 0.17, 0.08], [0.9, -3.0, 1.2]])
+    delta = np.array([[0.1, 0.0, 0.15], [0.5, -0.1, 0.28]])
+    parent = np.eye(3)
+    blade = Rotation.from_rotvec([0.1, 0.15, -0.05]).as_matrix()
+
+    def field(x):
+        w, _ = collar_jet(weight, grad, delta, np.broadcast_to(x, grad.shape))
+        return parent @ x + w[:, None] * (delta + (blade - parent) @ x)
+
+    w, g = collar_jet(weight, grad, delta)
+    J = parent + w[:, None, None] * (blade - parent) + delta[:, :, None] * g[:, None, :]
+    h = 1e-8
+    numeric = np.stack([(field(e) - field(-e)) / (2 * h) for e in np.eye(3) * h], axis=2)
+    np.testing.assert_allclose(J, numeric, atol=4e-7)
+
+
+def test_rank2_weld_cycle_is_local():
+    from types import SimpleNamespace
+    from brep_unified.botanical_vein_mechanics import reconcile
+
+    # Four incompatible charts share a loop, a fifth overlaps in space
+    # but has no welded material sites. Its displacement must survive.
+    x = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.1, 0.0, 0.0]]
+    )
+    edges = np.array([[0, 1], [1, 2], [2, 3], [3, 0]])
+    r = SimpleNamespace(
+        points=x,
+        weld_edges=edges,
+        weld_ids=np.arange(4),
+        island=np.zeros(4, int),
+        weld_limit=np.ones(4) * 1.3,
+        surface=SimpleNamespace(spacing=1.0),
+    )
+    y = x + np.array(
+        [[0.0, 8.0, 0.0], [5.0, 0.0, 0.0], [0.0, -6.0, 0.0], [-4.0, 0.0, 0.0], [0.0, 9.0, 0.0]]
+    )
+    free = y[-1].copy()
+    reconcile(r, y)
+    assert np.linalg.norm(y[edges[:, 0]] - y[edges[:, 1]], axis=1).max() < 1.33
+    np.testing.assert_array_equal(y[-1], free)
+
+
+def test_rank2_material_overrides(botanical_wind_fixture):
+    from brep_unified import botanical_aeroelastic_wind as wind
+    from brep_unified.botanical_vein_mechanics import VeinMaterialConfig
+
+    base, _ = botanical_wind_fixture
+    eid = base.leaves[0].record["entity_id"]
+
+    def build(k):
+        v = VeinMaterialConfig(midrib_stiffness=k, petiole_stiffness=k)
+        return wind.build_botanical_wind_rig(
+            base.cloud, base.graph, base.bundle, base.lines, mechanics="M3", leaf_materials={eid: v}
+        ).leaves[0]
+
+    soft, stiff = build(0.25), build(4.0)
+    np.testing.assert_array_equal(soft.loads, stiff.loads)
+    assert abs(soft.modes[0, 2]) > 1e-5
+    np.testing.assert_allclose(soft.modes[0, :3], 16 * stiff.modes[0, :3])
+    np.testing.assert_allclose(soft.frequency[:3] * 4, stiff.frequency[:3])
+    np.testing.assert_allclose(soft.modes[:, 3], stiff.modes[:, 3])
+
+
+def test_sprint4_envelope_training_and_split(rank2_bench, tmp_path):
+    from run_siggraph_rank1_benchmark import camera
+    from run_siggraph_noncircular_eval import disjoint
+
+    c = _rank1_cloud([[0.04, 0.2, 0], [0.45, 0.6, 0], [0.9, 0.8, 0], [-0.1, 0.4, 0]])
+    rim = np.array([[0.0, 0, 0], [1.0, 0, 0], [1.0, 1, 0], [0.0, 1, 0]])
+    chart = boundary.BladeChart(
+        np.arange(4),
+        c.means,
+        c.means[:, :2],
+        np.tile(np.eye(3)[:2], (4, 1, 1)),
+        rim,
+        rim[:, :2],
+        0.01,
+    )
+    assert boundary.audit_boundaries(c, [chart])["exterior_centers"] == 1
+    c, charts, _ = boundary.repair_blades(c, [chart])
+    view = camera(rim, np.eye(3), 96)
+    state = boundary.CertificateState(charts, path=tmp_path / "fit.ply")
+    with pytest.raises(ValueError, match="held-out"):
+        boundary.refine_certified_cloud_gpu(c, state, [replace(view, split="eval")])
+    with pytest.raises(ValueError, match="extrinsics"):
+        disjoint(dict(train=["train_0"], extrinsics=[view.w2c]), [view])
+    reference = boundary.subset(c, slice(None))
+    reference.shs[:, 0] = [0.7, -0.5, 0.35]
+    reference.opacities[:3] = 0.55
+    rgb, alpha = render_gaussian_cloud_gpu(reference, view)
+    train = replace(view, view_name="train_0", split="train", rgb=rgb, alpha=alpha)
+    fitted, info = boundary.refine_certified_cloud_gpu(c, state, [train], steps=42)
+    assert info["final"] < 0.75 * info["initial"]
+    assert fitted.opacities[-1] == 0 and np.linalg.norm(c.shs - fitted.shs) > 0.01
+    reload = load_gaussian_ply(state.path)
+    assert reload.opacities[-1] < 1e-10
+    report = boundary.audit_boundaries(reload, charts)
+    for key in ("whole_margin_2d", "whole_margin_3d", "sheet_thinness"):
+        assert report["all_active"][key]["covered"] == 3
+        assert report["all_active"][key]["violations"] == 0
+
+
+def test_sprint4_chain_and_independent_weld():
+    from types import SimpleNamespace
+    from scipy.spatial.transform import Rotation
+    from brep_unified.botanical_vein_mechanics import chain_frame, reconcile
+
+    x = np.zeros((13, 3))
+    x[:, 0] = np.arange(len(x))
+    edges = np.stack([np.arange(11), np.arange(1, 12)], 1)
+    rig = SimpleNamespace(
+        points=x,
+        weld_ids=np.arange(12),
+        weld_edges=edges,
+        weld_limit=np.full(11, 1.07),
+        island=np.zeros(12, int),
+        surface=SimpleNamespace(spacing=1.0),
+    )
+    y = x.copy()
+    frame = np.eye(3)
+    for i in range(1, 12):
+        turn = Rotation.from_rotvec([0, 0, 0.23]).as_matrix() @ frame
+        y[i], frame = chain_frame(y[i - 1] + turn[:, 0] + [0, 0.4, 0], turn, x[i], np.eye(3), 1.0)
+        assert 0 < np.linalg.norm(y[i] - x[i]) < 0.04
+        assert np.linalg.det(frame) == pytest.approx(1)
+        assert Rotation.from_matrix(frame).magnitude() < 0.05
+    y[6, 1] += 4
+    reconcile(rig, y)
+    assert np.linalg.norm(np.diff(y[:12], axis=0), axis=1).max() < 1.1
+    np.testing.assert_array_equal(y[-1], x[-1])
+
+
+def test_sprint4_analytic_observations(rank2_bench, tmp_path):
+    from siggraph_specimen import specimen
+
+    result = specimen(tmp_path / "analytic.ply")
+    assert result["gap_sp"] == pytest.approx(6)
+    assert result["attachment_max_sp"] < 0.5 and result["base_max_sp"] < 0.25
+    assert result["f1_1px"] > 0.9 and result["f1_2px"] > 0.98 and result["chamfer_px"] < 1
+    assert result["coverage_pct"] > 80 and result["bleed"] < 800
+    for key in ("oracle", "audit"):
+        report = result[key]
+        assert report["exterior_centers"] == 0
+        for field in ("whole_margin_2d", "whole_margin_3d", "sheet_thinness"):
+            row = report["all_active"][field]
+            assert row["covered"] > 5000 and row["violations"] == 0
+    for mode in ("gust", "impulse"):
+        rows = [r for r in result["dynamics"] if r["kind"] == mode]
+        assert np.all(np.diff([r["peak_sp"] for r in rows]) < 0)
+        for r in rows:
+            assert r["R_cross"] == 0 and r["strain_max_pct"] < 1e-8 and r["tip_rmse_sp"] < 0.01

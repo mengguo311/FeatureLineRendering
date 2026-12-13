@@ -59,7 +59,9 @@ def surface_graph(r, cloud, graph, owners, stem_id, anchors):
     r.bind[orphan] = child[seg]
     roots = r.parent == np.arange(len(r.nodes))
     height = (x @ r.up - min(r.nodes[roots] @ r.up)) / sp
-    support = np.isin(owners, [e.entity_id for e in graph.entities if e.archetype in (SHELL, PLANE)])
+    support = np.isin(
+        owners, [e.entity_id for e in graph.entities if e.archetype in (SHELL, PLANE)]
+    )
     # A wholly low fragment may itself be the tip of an aerial chain.
     cross = (owners[i] != owners[j]) & ~support[i] & ~support[j]
     elevated = set(
@@ -279,14 +281,16 @@ class SeamField:
     splines). All evaluations, including ink, use the same partition of unity.
     """
 
-    def __init__(self, r, leaves):
+    def __init__(self, r, leaves, *, separate=False):
         s = r.surface
         self.h = 16 * s.spacing
         self.parts = [l for l in leaves if not l.grounded]
         self.aerial = np.array([not r.below_base[l.ids].any() for l in self.parts])
         if not self.aerial.any():
             self.aerial[:] = True
-        self.cuts = np.cumsum([len(r.points)] + [len(l.material.x) - len(l.ids) for l in self.parts])
+        self.cuts = np.cumsum(
+            [len(r.points)] + [len(l.material.x) - len(l.ids) for l in self.parts]
+        )
         self.x = np.vstack([r.points] + [l.material.x[len(l.ids) :] for l in self.parts])
         coord = self.x / self.h
         base = np.floor(coord + 0.5).astype(int)
@@ -296,14 +300,42 @@ class SeamField:
         delta = np.indices((3, 3, 3)).reshape(3, -1) - 1
         stride = np.cumprod(np.r_[1, np.ptp(base, axis=0)[:2] + 5])
         keys = (base - base.min(0) + 2) @ stride
+        if separate:
+            # A disjoint integer address interval per organ, including
+            # the derivative stencil and one empty guard layer.
+            owner = np.concatenate(
+                [s.owners]
+                + [
+                    np.full(len(l.material.x) - len(l.ids), l.record["entity_id"])
+                    for l in self.parts
+                ]
+            )
+            block = stride[-1] * (np.ptp(base[:, 2]) + 6)
+            keys += owner * block
         grid, idx = np.unique(keys[:, None] + stride @ delta, return_inverse=True)
         idx = idx.reshape(len(keys), -1).astype(np.int32)
+        self.grid, self.stride, self.offset, self.block = (
+            grid,
+            stride,
+            base.min(0),
+            block if separate else 0,
+        )
         self.lock = np.zeros(len(grid), bool)
         self.lock[idx[: len(r.points)][r.support]] = True
-        xyz = (grid[:, None] // stride) % np.r_[stride[1:] // stride[:-1], np.ptp(base[:, 2]) + 5]
+        local = grid % block if separate else grid
+        xyz = (local[:, None] // stride) % np.r_[stride[1:] // stride[:-1], np.ptp(base[:, 2]) + 5]
         xyz = (xyz + base.min(0) - 2) * self.h
         ids = np.flatnonzero(s.active)
-        self.src = ids[cKDTree(r.points[ids]).query(xyz)[1]]
+        if separate:
+            self.src = np.empty(len(grid), int)
+            for eid in np.unique(owner):
+                rows = np.flatnonzero(grid // block == eid)
+                part = ids[s.owners[ids] == eid]
+                if not len(part):
+                    part = np.flatnonzero(s.owners == eid)
+                self.src[rows] = part[cKDTree(r.points[part]).query(xyz[rows])[1]]
+        else:
+            self.src = ids[cKDTree(r.points[ids]).query(xyz)[1]]
         self.arm = xyz - r.points[self.src]
         i, axis = np.nonzero(np.isin(grid[:, None] + stride, grid))
         self.edges = i, np.searchsorted(grid, grid[i] + stride[axis])
@@ -329,16 +361,61 @@ class SeamField:
         start = len(rows)
         for leaf in self.parts:
             i, j = leaf.interface.T
-            if np.linalg.norm(r.points[i] - r.points[j], axis=1).min() < 3.5 * s.spacing:
+            if len(i) and np.linalg.norm(r.points[i] - r.points[j], axis=1).min() < 3.5 * s.spacing:
                 parts.append(leaf.interface)
                 self.seam_slices.append(slice(start, start + len(i)))
                 start += len(i)
+        if separate:
+            # A translational null mode per free block can pin the primary
+            # attachment without imposing a local Newton stretch on its grid.
+            self.seam_slices = []
+            self.pins = []
+            for leaf in r.order:
+                if leaf.grounded or not len(leaf.interface) or leaf.virtual:
+                    continue
+                a, b = leaf.interface.T
+                k = np.linalg.norm(r.points[a] - r.points[b], axis=1).argmin()
+                nodes = np.flatnonzero(grid // block == leaf.record["entity_id"])
+                self.pins.append((nodes, self.splines[0][b[k]] - self.splines[0][a[k]]))
         indices, edges = np.unique(np.vstack(parts), return_inverse=True)
         self.boundary = self.splines[0][indices]
         self.chords = edges.reshape(-1, 2)
         self.rest_x = r.points[indices]
         self.limits = np.full(start, 3.4995 * s.spacing)
         self.limits[: self.n_wood] = s.rest[s.groups["stem_stem"]] + 0.94 * s.spacing
+
+    def probe(self, x, owners):
+        """Spline basis for external material gauges. Extend empty cells
+        by their nearest lattice value on the same organ."""
+        coord = x / self.h
+        base = np.floor(coord + 0.5).astype(int)
+        t = coord - base
+        w = np.stack([0.5 * (0.5 - t) ** 2, 0.75 - t * t, 0.5 * (0.5 + t) ** 2], axis=1)
+        delta = np.indices((3, 3, 3)).reshape(3, -1) - 1
+        origin = base - self.offset + 2
+        key = (origin @ self.stride + self.block * owners)[:, None] + self.stride @ delta
+        idx = np.searchsorted(self.grid, key).clip(0, len(self.grid) - 1)
+        missing = self.grid[idx] != key
+        if missing.any():
+            rows, cols = np.nonzero(missing)
+            labels = owners[rows] if self.block else np.zeros_like(rows)
+            for eid in np.unique(labels):
+                use = labels == eid
+                ids = (
+                    np.flatnonzero(self.grid // self.block == eid)
+                    if self.block
+                    else np.arange(len(self.grid))
+                )
+                xyz = self.arm[ids] + self.x[self.src[ids]]
+                a, b = rows[use], cols[use]
+                idx[a, b] = ids[
+                    cKDTree(xyz).query((origin[a] + delta.T[b] + self.offset - 2) * self.h)[1]
+                ]
+        weights = np.prod([w[:, delta[k] + 1, k] for k in range(3)], axis=0)
+        return csr_matrix(
+            (weights.ravel(), idx.ravel(), np.arange(len(x) + 1) * 27),
+            shape=(len(x), len(self.grid)),
+        )
 
     def controls(self, r, means, jac):
         ids = self.src
@@ -379,6 +456,18 @@ class SeamField:
         budget = np.var(np.asarray(tips)[:, self.aerial], axis=0).sum() / self.aerial.mean()
         gain = np.sqrt(budget / max(np.var(paths, axis=0).sum(), 1e-20))
         self.gain = np.clip(gain, 0.4, 1.17)
+        if self.block:
+            # Independent calibration. An impulse on one organ cannot
+            # change the normalization of another organ.
+            gains = np.ones(len(self.grid))
+            for leaf, ref, path in zip(
+                self.parts, np.swapaxes(tips, 0, 1), np.swapaxes(paths, 0, 1)
+            ):
+                ratio = np.var(ref, axis=0).sum() / max(np.var(path, axis=0).sum(), 1e-20)
+                gains[self.grid // self.block == leaf.record["entity_id"]] = np.clip(
+                    np.sqrt(ratio), 0.4, 1.17
+                )
+            self.gain = gains[:, None]
         self.samples = np.stack(samples) * self.gain
         # Each integrated length is a scalar holonomic constraint. Restrict
         # Newton corrections to the support of the rib basis functions.
@@ -452,6 +541,9 @@ class SeamField:
 
     def project(self, r, means, jac, paths, disp):
         disp = self.constrain(disp)
+        if self.block:
+            for nodes, pin in self.pins:
+                disp[nodes] += pin @ disp
         y = self.x + self.splines[0] @ disp
         means[:] = y[: len(means)]
         jac[:] = np.eye(3) + np.stack([a @ disp for a in self.splines[1:]], axis=2)

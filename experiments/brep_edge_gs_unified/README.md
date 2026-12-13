@@ -2,7 +2,7 @@
 
 BRepEdgeGS attaches surface curves, shared creases, branching stems and petioles to a vanilla SH3 Gaussian cloud. Across ten flagship scenes, every reloaded constrained row satisfied its curve or stem-tube bound. Held-out PSNR exceeded the best available prior single-line export on six scenes.
 
-[Botanical release, figures and reproduction guide](../../docs/brep_edge_gs_unified/README.md)
+[SIGGRAPH v08 · Bound to Bloom × Veins in the Wind, figures and reproduction guide](../../docs/brep_edge_gs_unified/README.md)
 
 Legacy output paths below refer to files generated on the dataset host. Supply the local input registry separately.
 

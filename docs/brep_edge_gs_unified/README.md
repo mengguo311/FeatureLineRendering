@@ -1,3 +1,27 @@
+# SIGGRAPH / TOG v08｜*Bound to Bloom* × *Veins in the Wind*
+
+**14 种植物 · 48 个风动相位 · [121/121 项测试通过](results/FINAL_VERIFICATION_RECEIPT.json)**
+
+[总报告](reports/siggraph_bound_to_bloom_veins_master_report.md) · [综合评测](results/SIGGRAPH_MASTER_TABLES.md) · [联合评审与路线图](reports/botanical_joint_review_roadmap_v08.md) · [源码](../../experiments/brep_edge_gs_unified/) · [服务器资产与 SHA-256](ASSETS_SERVER_ONLY.json)
+
+![叶缘约束与风中叶脉全景](figures/siggraph_bound_to_bloom_hero_teaser.png)
+
+![叶缘与叶脉联合风动演示，20 FPS](figures/siggraph_unified_showcase_20fps.gif)
+
+## Bound to Bloom｜整圈叶缘约束
+
+在 Ficus 的 200 个 Blender 测试视角上，校准后的 V4+Refined 将轮廓外的 alpha 溢出量从 V2 的 745.71 px 降至 **214.59 px**，PSNR 从 29.422 提升至 **29.669 dB**。重新载入 SH3 后，二维、三维和叶片厚度检查均记录到 **0 次越界**。[叶缘实验表](results/SIGGRAPH_RANK1_TABLES.md)
+
+![16 倍放大下的叶缘溢出对比](figures/rank1_bound_to_bloom_16x_killer_figure.png)
+
+## Veins in the Wind｜叶脉力学与局部接触
+
+在双叶独立冲量实验中，两片叶子相距 2 sp 时，全局样条 M1 的冲量泄漏率为 84.5%。局部叶脉模型 M3 在 2 至 48 sp 的所有测试间距下均为 **0%**。叶脉刚度从 0.25 倍提高至 4 倍时，叶尖偏移从 19.04 sp 减至 4.84 sp。[力学消融表](results/SIGGRAPH_RANK2_TABLES.md) · [双叶动画](figures/rank2_two_leaf_impulse_and_vein_20fps.gif) · [碰撞数据](results/collision.csv)
+
+![局部接触与叶脉刚度消融实验](figures/rank2_veins_in_the_wind_ablation_figure.png)
+
+---
+
 # BRepEdgeGS v07｜从植物器官线到风中茎叶连续性
 
 **14 种植物，6 种核心样本 + 8 种未见样本（OOD）**。同一套三维器官线用于约束叶缘与茎表面的高斯分布、定位绘画笔触，并在风动时传递枝条与叶脉的形变。未见组中，7 株从原始 SH3 PLY 估计生长方向，Garden 使用已配准的茎图与相机。
