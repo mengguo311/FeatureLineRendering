@@ -24,6 +24,8 @@ from .horizon_decoupling import SurfaceCoupledHorizonRenderer
 from .image_space_line_layer import ImageSpaceStroke2D, ImageSpaceLineLayerResult
 from .image_space_selection import SpanOrigin
 from .multimodal_data import MultiModalView
+from .surface_paint_plan import SurfacePaintPlan, build_surface_paint_plan, surface_lighting
+from .calligraphy_brush import brush_pass, ribbon_span
 from .soft_ink_vectorizer import vectorize_soft_detail_ink
 from .npr_style_spec import LevelStrokeRule, PersonalizedNPRStyleSpec
 from .radegs_backend import RaDeGeometryBuffer
@@ -112,6 +114,7 @@ class VisibleStrokeRibbon:
     measured_width_px: np.ndarray | None = None
     surface_sign: float = 0.
     body_thickness_px: np.ndarray | None = None  # C1 samples before outward displacement
+    valley_load: np.ndarray | None = None
     halo_paths: list[str] | None = field(default=None, init=False, repr=False)
 
     @property
@@ -167,10 +170,14 @@ class ViewStrokePlan:
     expressive_mode: bool = False
     exact_vector_width: bool = False
     blueprint_grid: bool = False
+    vector_strict: bool = False
+    surface_paint_plan: SurfacePaintPlan | None = None
+    long_stroke_width_ratios: list[float] = field(default_factory=list)
+    overstroke_count: int = 0
 
     @property
     def vector_only(self):
-        return self.h11_detail_mode or self.expressive_mode or self.exact_vector_width
+        return self.vector_strict or self.h11_detail_mode or self.expressive_mode or self.exact_vector_width
 
 
 def _deterministic_phase(chain_id: int, pts: np.ndarray) -> float:
@@ -826,12 +833,19 @@ def _compute_screen_curvature_and_normal(
     return kappa, outward_n2d
 
 
-def _key_light_world_dir(view: MultiModalView, azimuth_deg: float, elevation_deg: float) -> np.ndarray:
-    """Construct unit world key-light vector from camera-relative azimuth & elevation."""
+def _key_light_world_dir(view: MultiModalView, azimuth_deg: float, elevation_deg: float, light_space="camera", gravity_up=None) -> np.ndarray:
+    """Use the camera basis or a fixed orthonormal basis around the gravity axis."""
     R = view.w2c[:3, :3]
     cam_right = R[0, :]
     cam_up = -R[1, :]
     cam_back = -R[2, :]  # toward viewer
+    if light_space == "world":
+        cam_up = np.asarray((0., 1., 0.) if gravity_up is None else gravity_up, float)
+        cam_up = cam_up/max(np.linalg.norm(cam_up), 1e-9)
+        axis = np.eye(3)[np.argmin(abs(cam_up))]
+        cam_right = axis - (axis @ cam_up)*cam_up
+        cam_right /= np.linalg.norm(cam_right)
+        cam_back = np.cross(cam_right, cam_up)
     az = math.radians(float(azimuth_deg))
     el = math.radians(float(elevation_deg))
     l_vec = (
@@ -1049,6 +1063,77 @@ def _structural_xray(ch, net, style, p_med):
     return bool(confidence and sum(confidence)/len(confidence) >= style.xray_min_confidence)
 
 
+def _architectural_run(chain, p_med):
+    chord = np.linalg.norm(chain.pts_3d[-1]-chain.pts_3d[0])
+    return (chain.role == "H12_OBSERVED" and chain.cole_category == "SHARP_CREASE"
+            and not chain.is_closed_loop and (
+                (chain.total_length >= 22*p_med and chain.total_length <= 1.08*chord)
+                or (chain.total_length >= 12*p_med and chain.total_length <= 1.015*chord)))
+
+
+def _extension_length(chain, rule, p_med):
+    # Very straight but fragmented carriers receive a proportionally shorter tip.
+    return min(rule.overstroke_p*p_med, .16*chain.total_length)
+
+
+def _signed_creases(ribbons, style, signs, near_shadow, scale):
+    """Route each visible signed span, including subspans of traced soft folds."""
+    pool = style.surface_paint_mode in ("noir_shadow_mass", "sumi_soft_wash")
+    ridge = style.effective_detail_kind_rule("geom_ridge", "SHARP_CREASE")
+    reverse = ridge.action == "CONVERT_TO_HIGHLIGHT"
+    for r in ribbons:
+        if r.cole_category != "SHARP_CREASE" or r.physical_kind == "photo_groove":
+            yield r
+            continue
+        sign = np.full(len(r.uv), r.surface_sign)
+        if signs is not None or near_shadow is not None:
+            h, w = (signs if signs is not None else near_shadow).shape
+            x, y = np.rint(r.uv).astype(int).clip(0, [w-1, h-1]).T
+            if signs is not None:
+                sign = uniform_filter1d(signs[y, x].astype(float), 3, mode="nearest")
+        valley = (sign < -.2) | (r.physical_kind == "geom_valley")
+        if pool:
+            r.valley_load = valley.astype(float)
+            r.width_px = np.minimum(r.width_px*np.where(valley, 1.45, 1.), style.width_bounds_px[1]*scale)
+            r.alpha = np.minimum(r.alpha*np.where(valley, 1.32, 1.), 1.)
+        r.surface_sign = float(sign.mean())
+        if not reverse:
+            yield r
+            continue
+        convex = (sign > .2) & ~valley
+        black = ~convex & ((r.physical_kind != "geom_ridge") | valley)
+        white = convex & near_shadow[y, x] if near_shadow is not None and ridge.enabled else np.zeros_like(black)
+        for mask, highlight in ((black, False), (white, True)):
+            for a, b in np.flatnonzero(np.diff(np.r_[False, mask, False])).reshape(-1, 2):
+                if b-a < 2:
+                    continue
+                piece = ribbon_span(r, slice(a, b))
+                piece.surface_sign = float(sign[a:b].mean())
+                if highlight:
+                    piece.layer_tag = "SURFACE_HIGHLIGHT"
+                    piece.physical_kind = "geom_ridge"
+                    piece.rgb = np.broadcast_to(style.paper_rgb, (b-a, 3))
+                    piece.width_px = np.full(b-a, ridge.width_px*scale)
+                    piece.alpha = np.full(b-a, ridge.opacity)
+                yield piece
+
+
+def _finish_expressive(plan, style, result, scale, lighting):
+    if not style.expressive_mode:
+        return plan
+    surface = plan.surface_paint_plan
+    if surface is not None:
+        near = None
+        if surface.shadow_mask is not None:
+            near = cv2.distanceTransform((~surface.shadow_mask).astype(np.uint8), cv2.DIST_L2, 0) <= 3.
+        signs = getattr(result, "surface_sign", None)
+        for ribbons in (plan.ribbons_by_category["SHARP_CREASE"], plan.soft_detail_ribbons):
+            ribbons[:] = list(_signed_creases(ribbons, style, signs, near, scale))
+    if any(rule.stroke_mode == "calligraphy" for rule in style.level_rules.values()):
+        brush_pass(plan, style, scale, lighting)
+    return plan
+
+
 def evaluate_view_stroke_plan(
     net: CurveNetwork3D,
     chains: list[StrokeChain3D],
@@ -1065,12 +1150,14 @@ def evaluate_view_stroke_plan(
     temporal_state: Any | None = None,
     image_space_result: ImageSpaceLineLayerResult | None = None,
     hidden_curve_ids: set[int] | None = None,
+    sh_rgb_buf: np.ndarray | None = None,
 ) -> ViewStrokePlan:
     """Evaluate 8-D view-coupled physical stroke attributes, occlusion halos, stipples,
     specular glints, and optional X-ray canonical dashed overlays for `view`.
     """
     plan = ViewStrokePlan(
         expressive_mode=style_spec.expressive_mode,
+        vector_strict=style_spec.render_mode == "vector_strict",
         blueprint_grid=style_spec.expressive_mode and style_spec.underpaint_mode == "blueprint_dark",
         exact_vector_width=style_spec.exact_vector_width,
         paper_rgb=style_spec.paper_rgb,
@@ -1084,12 +1171,24 @@ def evaluate_view_stroke_plan(
     )
 
     expressive = style_spec.expressive_mode
-    bg_dt = None
+    bg_dt = lighting = None
+    light_dir = _key_light_world_dir(view, style_spec.light_azimuth_deg, style_spec.light_elevation_deg,
+                                     style_spec.light_space, cues.gravity_up)
     viewport_scale = float(max(plan.width, plan.height)) / 800.
     if expressive:
         from .boundary_ownership import boundary_ownership, boundary_ribbons, interior_ribbons
         core = getattr(image_space_result, "fg_core_mask", None)
-        owner = boundary_ownership(view, geom_buf, hr, net, core=core)
+        paint_rgb = None
+        if style_spec.surface_paint_mode != "none":
+            paint_rgb = getattr(geom_buf, "dc_rgb", None)
+            if paint_rgb is None:
+                paint_rgb = sh_rgb_buf
+        owner = boundary_ownership(view, geom_buf, hr, net, core=core, paint_rgb=paint_rgb)
+        if style_spec.surface_paint_mode != "none":
+            lighting = surface_lighting(geom_buf, owner.fg, light_dir, viewport_scale)
+            plan.surface_paint_plan = build_surface_paint_plan(
+                style_spec, geom_buf, owner, lighting, viewport_scale, sh_rgb_buf=sh_rgb_buf,
+                image_space_result=image_space_result)
         if not owner.isolated:
             bg_dt = owner.bg_dt
         plan.ribbons_by_category["EXTERIOR_SILHOUETTE"].extend(
@@ -1140,7 +1239,6 @@ def evaluate_view_stroke_plan(
     p_med = cues.p_med
     R, t = view.w2c[:3, :3], view.w2c[:3, 3]
     w_img, h_img = int(view.width), int(view.height)
-    light_dir = _key_light_world_dir(view, style_spec.light_azimuth_deg, style_spec.light_elevation_deg)
     paper_arr = np.asarray(style_spec.paper_rgb, dtype=np.float64)
 
     # Reference camera depth from foreground median
@@ -1268,9 +1366,13 @@ def evaluate_view_stroke_plan(
         dark_rgb = dark_arr
         blum = blum_arr
 
-        if rule.overstroke_p > 0.0 and ch.role != "H12_OBSERVED":
+        drafting = expressive and rule.overstroke_p > 0 and _architectural_run(ch, p_med)
+        if drafting:
+            ch = replace(ch, start_node_kind="CORNER", end_node_kind="CORNER")
+        if rule.overstroke_p > 0.0 and (drafting or (not expressive and ch.role != "H12_OBSERVED")):
             pts, tan, binrm, nrm, arc_s, ao, dark_rgb, blum = _extend_chain_overstrokes(
-                pts, tan, binrm, nrm, arc_s, ao, dark_rgb, blum, ch, rule.overstroke_p * p_med, p_med
+                pts, tan, binrm, nrm, arc_s, ao, dark_rgb, blum, ch,
+                _extension_length(ch, rule, p_med) if drafting else rule.overstroke_p*p_med, p_med
             )
 
         # Controlled 3D object-space hand tremor along ribbon binormal B(S)
@@ -1297,7 +1399,7 @@ def evaluate_view_stroke_plan(
         if temporal_state is not None:
             temporal_state.prev_3d_alpha = next_alpha_map
             temporal_state.prev_3d_initialized = True
-        return plan
+        return _finish_expressive(plan, style_spec, image_space_result, viewport_scale, lighting)
 
     pts_batch = np.concatenate(pts_batch_list, axis=0)
     nrm_batch = np.concatenate(nrm_batch_list, axis=0)
@@ -1662,6 +1764,14 @@ def evaluate_view_stroke_plan(
             )
             if bg_dt is not None and _on_backdrop(rib, bg_dt, viewport_scale):
                 continue
+            if expressive and rule.overstroke_p > 0 and _architectural_run(ch, p_med):
+                extension = _extension_length(ch, rule, p_med)
+                distance = np.minimum(arc_s[run], arc_s[-1]-arc_s[run])
+                if distance.min() < extension:
+                    rib.width_px *= .25 + .75*np.clip(distance/extension, 0., 1.)
+                    plan.overstroke_count += 1
+            if expressive and ch.cole_category == "SHARP_CREASE" and plan.surface_paint_plan is not None:
+                rib.surface_sign = float(np.where(ao[run] > .45, -1., min(1., ch.dihedral_deg/60.)).mean())
             target_list.append(rib)
             if halo > 0.0 and (w_sil > 0.01 or layer_tag in {"EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR"}):
                 plan.halo_ribbons.append(rib)
@@ -1693,4 +1803,4 @@ def evaluate_view_stroke_plan(
         temporal_state.prev_3d_initialized = True
     plan.view_promoted_chain_count = sum(w >= 0.50 for w in promotion_weights)
     plan.mean_view_promotion_weight = float(np.mean(promotion_weights)) if promotion_weights else 0.0
-    return plan
+    return _finish_expressive(plan, style_spec, image_space_result, viewport_scale, lighting)

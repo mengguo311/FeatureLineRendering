@@ -190,6 +190,15 @@ class PersonalizedNPRStyleSpec:
     xray_min_length_p: float = 10.
     xray_categories: tuple[str, ...] = ("EXTERIOR_SILHOUETTE", "OCCLUDING_CONTOUR", "SHARP_CREASE")
 
+    render_mode: str = "legacy_h12"
+    surface_paint_mode: str = "none"
+    light_space: str = "camera"
+    riso_ink_a_rgb: tuple[float, float, float] = (.91, .22, .19)
+    riso_ink_b_rgb: tuple[float, float, float] = (.10, .21, .50)
+    riso_offset_px: tuple[float, float] = (2.2, -1.6)
+    noir_shadow_target_frac: float = .38
+    cel_palette_colors: int = 7
+
     def effective_detail_kind_rule(self, physical_kind: str, fallback_category: str) -> LevelStrokeRule:
         base = self.level_rules[fallback_category]
         return self.detail_kind_rules.get(physical_kind, base) if base.draws_line else base
@@ -200,6 +209,21 @@ class PersonalizedNPRStyleSpec:
                 scale * max(lo, min(hi, rule.max_width_px or hi)))
 
     def __post_init__(self) -> None:
+        if self.render_mode not in {"legacy_h12", "vector_strict", "raster_enhanced"}:
+            raise ValueError("Invalid rendering mode")
+        if self.surface_paint_mode not in {"none", "noir_shadow_mass", "sumi_soft_wash",
+                                           "cel_flat_islands", "risograph_duotone", "arch_wash_v2"}:
+            raise ValueError("Invalid surface paint mode")
+        if self.light_space not in {"camera", "world"}:
+            raise ValueError("Invalid light space")
+        self.riso_ink_a_rgb = _clamp_rgb(self.riso_ink_a_rgb)
+        self.riso_ink_b_rgb = _clamp_rgb(self.riso_ink_b_rgb)
+        self.riso_offset_px = tuple(map(float, self.riso_offset_px))
+        if len(self.riso_offset_px) != 2 or not np.isfinite(self.riso_offset_px).all():
+            raise ValueError("Invalid plate offset")
+        if not 0 < self.noir_shadow_target_frac < 1 or not (
+                isinstance(self.cel_palette_colors, int) and 1 <= self.cel_palette_colors <= 64):
+            raise ValueError("Invalid surface palette or shadow fraction")
         if set(self.detail_kind_rules) - {"geom_ridge", "geom_valley", "photo_groove", "photo_step"}:
             raise ValueError("Unknown physical detail kind")
         self.width_bounds_px = tuple(map(float, self.width_bounds_px))
@@ -260,6 +284,7 @@ class PersonalizedNPRStyleSpec:
         cloned.name = f"{self.name}_pure_line"
         cloned.underpaint_mode = paper_mode
         cloned.wash_opacity = 0.0
+        cloned.surface_paint_mode = "none"
         # If converting a dark/cel style with white glints onto light paper, switch C6 to subtle stipple
         if paper_mode != "blueprint_dark":
             if sum(cloned.paper_rgb) / 3.0 < 0.50:
@@ -331,6 +356,14 @@ class PersonalizedNPRStyleSpec:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "render_mode": self.render_mode,
+            "surface_paint_mode": self.surface_paint_mode,
+            "light_space": self.light_space,
+            "riso_ink_a_rgb": list(self.riso_ink_a_rgb),
+            "riso_ink_b_rgb": list(self.riso_ink_b_rgb),
+            "riso_offset_px": list(self.riso_offset_px),
+            "noir_shadow_target_frac": self.noir_shadow_target_frac,
+            "cel_palette_colors": self.cel_palette_colors,
             "expressive_mode": self.expressive_mode,
             "exact_vector_width": self.exact_vector_width,
             "width_bounds_px": list(self.width_bounds_px),
@@ -378,6 +411,14 @@ class PersonalizedNPRStyleSpec:
             raise ValueError("level_rules must be a dictionary")
         rules = {k: LevelStrokeRule.from_dict(v) for k, v in rules_raw.items() if k in COLE_CATEGORIES}
         return cls(
+            render_mode=doc.get("render_mode", cls.render_mode),
+            surface_paint_mode=doc.get("surface_paint_mode", cls.surface_paint_mode),
+            light_space=doc.get("light_space", cls.light_space),
+            riso_ink_a_rgb=doc.get("riso_ink_a_rgb", cls.riso_ink_a_rgb),
+            riso_ink_b_rgb=doc.get("riso_ink_b_rgb", cls.riso_ink_b_rgb),
+            riso_offset_px=doc.get("riso_offset_px", cls.riso_offset_px),
+            noir_shadow_target_frac=doc.get("noir_shadow_target_frac", cls.noir_shadow_target_frac),
+            cel_palette_colors=doc.get("cel_palette_colors", cls.cel_palette_colors),
             expressive_mode=bool(doc.get("expressive_mode", False)),
             exact_vector_width=bool(doc.get("exact_vector_width", False)),
             width_bounds_px=doc.get("width_bounds_px", cls.width_bounds_px),
@@ -798,7 +839,7 @@ def build_signature_npr_presets() -> dict[str, PersonalizedNPRStyleSpec]:
 
     presets["minimal_graphic"] = PersonalizedNPRStyleSpec(
         name="minimal_graphic", title_zh="01 极简图形轮廓", subtitle_en="Minimal Graphic",
-        expressive_mode=True, exact_vector_width=True, width_bounds_px=(.35, 11.5),
+        render_mode="vector_strict", expressive_mode=True, exact_vector_width=True, width_bounds_px=(.35, 11.5),
         paper_rgb=(.988, .985, .978), paper_grain_strength=.008,
         light_weight_gain=.06, gravity_weight_gain=.03, curvature_weight_gain=.05,
         cavity_ao_gain=.08, persp_scale_exp=.10, aerial_fade_strength=0.,
@@ -822,7 +863,7 @@ def build_signature_npr_presets() -> dict[str, PersonalizedNPRStyleSpec]:
     )
     presets["technical_cad_xray"] = PersonalizedNPRStyleSpec(
         name="technical_cad_xray", title_zh="07 工程蓝图透视", subtitle_en="ISO Blueprint & X-Ray",
-        expressive_mode=True, exact_vector_width=True, g4_indication_sparsity=.55,
+        render_mode="vector_strict", expressive_mode=True, exact_vector_width=True, g4_indication_sparsity=.55,
         underpaint_mode="blueprint_dark", paper_rgb=(.055, .115, .215), paper_grain_strength=.012,
         light_weight_gain=0., cavity_ao_gain=0., gravity_weight_gain=0., curvature_weight_gain=0.,
         persp_scale_exp=.15, aerial_fade_strength=.08,
@@ -853,7 +894,86 @@ def build_signature_npr_presets() -> dict[str, PersonalizedNPRStyleSpec]:
         },
     )
 
+    presets.update(_graphic_presets())
     return presets
+
+
+def _graphic_presets():
+    presets = {}
+
+    def pen(width, ink, **kwargs):
+        return LevelStrokeRule(width_px=width, ink_rgb=ink, **kwargs)
+
+    def drop():
+        return LevelStrokeRule(enabled=False, action="DROP")
+
+    def register(name, zh, en, mode, paper, limits, rules, **kwargs):
+        levels = dict(zip(COLE_CATEGORIES, [*rules, drop()]))
+        details = dict(geom_valley=rules[2], geom_ridge=rules[2], photo_groove=rules[2], photo_step=rules[4])
+        details.update(kwargs.pop("details", {}))
+        presets[name] = PersonalizedNPRStyleSpec(
+            name, zh, en, underpaint_mode="clean_white", paper_rgb=paper, paper_grain_strength=0.,
+            render_mode="vector_strict", surface_paint_mode=mode, expressive_mode=True,
+            exact_vector_width=True, width_bounds_px=limits, aerial_fade_strength=0.,
+            level_rules=levels, detail_kind_rules={k: copy.deepcopy(v) for k, v in details.items()}, **kwargs)
+
+    black = (.04, .04, .05)
+    register("noir_ink", "02 黑白版画", "Noir Ink", "noir_shadow_mass",
+             (.985, .980, .968), (.35, 9.5), [
+                 pen(5.6, black, outward_shift_frac=.65, hole_width_scale=.55, opacity=1.),
+                 pen(2.6, black, halo_width_px=1.8, min_chain_length_px=6.),
+                 pen(2.2, black, min_chain_length_px=5.),
+                 pen(1.2, black, min_salience=.68), drop()],
+             light_azimuth_deg=-58., light_elevation_deg=26.,
+             details=dict(geom_ridge=pen(1.45, black, action="CONVERT_TO_HIGHLIGHT"),
+                          photo_groove=drop()))
+
+    def brush(width, **kwargs):
+        return pen(width, black, stroke_mode="calligraphy", dry_brush_strength=.74, **kwargs)
+
+    register("sumi_e_brush", "03 水墨写意", "Sumi-e Brush", "sumi_soft_wash",
+             (.962, .942, .896), (.30, 8.8), [
+                 brush(6.6, outward_shift_frac=.45, hole_width_scale=.55),
+                 brush(4.2, min_chain_length_px=16.),
+                 brush(2.4, min_chain_length_px=18.),
+                 brush(1.9, opacity=.78, min_salience=.48, min_chain_length_px=20.),
+                 brush(.95, opacity=.42, min_salience=.78, min_chain_length_px=24.)],
+             details=dict(photo_step=drop(), photo_groove=brush(1.9, min_salience=.78, min_chain_length_px=24.)))
+
+    def clear(width, **kwargs):
+        return pen(width, (.09, .09, .12), taper_in_p=0., taper_out_p=0., min_taper_frac=1., **kwargs)
+
+    register("ligne_claire_flat", "04 清线平涂", "Ligne Claire", "cel_flat_islands",
+             (.984, .978, .960), (.55, 3.), [
+                 clear(2.10, outward_shift_frac=.35), clear(1.65), clear(1.15),
+                 clear(.85, min_salience=.62), clear(.85, min_salience=.42)],
+             light_weight_gain=.04, curvature_weight_gain=.04, cavity_ao_gain=.04,
+             gravity_weight_gain=.02, persp_scale_exp=0.)
+
+    blue = PersonalizedNPRStyleSpec.riso_ink_b_rgb
+    register("swiss_risograph", "06 双色丝网海报", "Swiss Risograph", "risograph_duotone",
+             (.972, .954, .908), (.50, 6.2), [
+                 pen(4.2, blue, outward_shift_frac=.58, hole_width_scale=.60),
+                 pen(1.95, blue, min_chain_length_px=12.),
+                 pen(1.30, blue, min_salience=.60, min_chain_length_px=16.), drop(),
+                 pen(1., blue, action="CONVERT_TO_FILL_BOUNDARY")],
+             details=dict(photo_groove=drop()))
+
+    sepia = (.15, .11, .09)
+    register("arch_pen_wash_v2", "08 建筑淡彩升级", "Arch Pen & Wash v2", "arch_wash_v2",
+             (.975, .966, .942), (.38, 5.2), [
+                 pen(3.4, sepia, outward_shift_frac=.50, hole_width_scale=.65),
+                 pen(1.75, sepia), pen(1.10, sepia, overstroke_p=4.5),
+                 pen(.78, sepia, min_salience=.55, opacity=.72),
+                 pen(.68, (.24, .16, .10), min_salience=.46, color_mode="self_albedo")],
+             wash_saturation=1.05, wash_opacity=.62, g4_indication_sparsity=.45)
+    return presets
+
+
+H13_PORTFOLIO_PRESET_ORDER = (
+    "minimal_graphic", "noir_ink", "sumi_e_brush", "ligne_claire_flat",
+    "swiss_risograph", "technical_cad_xray", "arch_pen_wash_v2",
+)
 
 
 SIGNATURE_NPR_PRESET_ORDER: tuple[str, ...] = (

@@ -99,7 +99,7 @@ def _semantic_ribbons(data, kinds, channels, sign, style, scale, paper):
             selected = (winner == k) & (((k < 2) | ((k == 2) & corroborated)) == geometric)
             cat = "SHARP_CREASE" if geometric else "MATERIAL_ALBEDO_EDGE"
             rule = style.effective_detail_kind_rule(kind, cat)
-            if not rule.draws_line:
+            if not rule.draws_line and not (rule.enabled and rule.action == "CONVERT_TO_HIGHLIGHT"):
                 continue
             selected &= (salience >= rule.min_salience) & (arc[ends] >= scale * rule.min_chain_length_px)
             chains = np.flatnonzero(selected)

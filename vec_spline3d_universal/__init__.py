@@ -19,12 +19,14 @@ from .progressive_level_consolidator import (
 from .npr_style_spec import (
     H13_SHOWCASE_PRESET_ORDER,
     SIGNATURE_NPR_PRESET_ORDER,
+    H13_PORTFOLIO_PRESET_ORDER,
     SIGNATURE_NPR_PRESETS,
     LevelStrokeRule,
     PersonalizedNPRStyleSpec,
     calibrate_style_from_reference_image,
     get_npr_style_preset,
 )
+from .surface_paint_plan import NPRCompositionPlan, SurfacePaintPlan, VectorHalftoneSpec, VectorPolygonShape
 from .npr_stroke_physics import (
     NetworkSurfaceCues,
     StippleDot2D,

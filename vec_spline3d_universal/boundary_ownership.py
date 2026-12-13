@@ -140,8 +140,41 @@ class BoundaryOwnership:
         return "INTERIOR"
 
 
-def boundary_ownership(view, geom_buf, hr=None, net=None, *, core=None):
+def _exterior_confidence(solid, d):
+    kernel = np.ones((5, 5), np.uint8)
+    far = cv2.dilate(np.where(solid, 0., d), kernel)
+    cliff = (far-d)/np.maximum(d, .15)
+    confidence = cv2.dilate(np.clip(.18+11.*cliff, 0., 1.).astype(np.float32), None)
+    confidence[:4] = confidence[-4:] = confidence[:, :4] = confidence[:, -4:] = 0.
+    return confidence
+
+
+def _paint_support(fg, depth, dc):
+    """Exclude detached overexposed backdrop sheets from opaque scan pigment."""
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8))
+    if count <= 2:
+        return fg
+    h, w = fg.shape
+    confidence = _exterior_confidence(fg, depth)
+    keep = np.ones(count, bool)
+    keep[0] = False
+    main = 1+stats[1:, cv2.CC_STAT_AREA].argmax()
+    for i in range(1, count):
+        x, y, dx, dy, _ = stats[i]
+        if i == main or min(x, y, w-x-dx, h-y-dy) > .04*min(h, w):
+            continue
+        sample = labels[y:y+dy, x:x+dx] == i
+        color = dc[y:y+dy, x:x+dx][sample]
+        support = confidence[y:y+dy, x:x+dx][sample]
+        if np.median(color) > .85 and (support >= .55).mean() < .05:
+            keep[i] = False
+    return keep[labels]
+
+
+def boundary_ownership(view, geom_buf, hr=None, net=None, *, core=None, paint_rgb=None):
     fg, isolated = foreground_mask(view, geom_buf, hr, core)
+    if paint_rgb is not None and not isolated:
+        fg = _paint_support(fg, geom_buf.depth, paint_rgb)
     h, w = fg.shape
     # Explicit SAUF avoids the default 4-connected labeller crash in OpenCV 4.5.5.
     _, labels, stats, _ = cv2.connectedComponentsWithStatsWithAlgorithm(
@@ -168,12 +201,7 @@ def boundary_ownership(view, geom_buf, hr=None, net=None, *, core=None):
         confidence = np.ones_like(inside)
         confidence[:1] = confidence[-1:] = confidence[:, :1] = confidence[:, -1:] = 0.
     else:
-        d = geom_buf.depth
-        kernel = np.ones((5, 5), np.uint8)
-        far = cv2.dilate(np.where(solid, 0., d), kernel)
-        cliff = (far-d)/np.maximum(d, .15)
-        confidence = cv2.dilate(np.clip(.18+11.*cliff, 0., 1.).astype(np.float32), None)
-        confidence[:4] = confidence[-4:] = confidence[:, :4] = confidence[:, -4:] = 0.
+        confidence = _exterior_confidence(solid, geom_buf.depth)
     # Only boundary samples can own ink. Probe from pixel centers in both directions.
     edge = solid & (inside <= 1.5)
     crowding = cv2.GaussianBlur(edge.astype(np.float32), (0, 0), sigmaX=5.5)
@@ -222,7 +250,9 @@ def boundary_ribbons(owner, depth, style, scale):
     if not rule.draws_line:
         return
     lo, hi = style.width_limits(rule, scale)
-    width = np.clip(rule.width_px*scale, lo, hi)
+    # Solve clearance at maximum brush load. Pressure can only narrow this envelope.
+    load = 1.34 if rule.stroke_mode == "calligraphy" else 1.
+    width = np.clip(rule.width_px*scale*load, lo, hi)
     h, w = depth.shape
     solid = ~(owner.ext_bg | owner.hole_bg)
     for path in find_contours(solid, .5, fully_connected="high"):

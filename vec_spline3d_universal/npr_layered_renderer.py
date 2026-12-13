@@ -27,6 +27,7 @@ from scipy.ndimage import maximum_filter
 from scipy.spatial import cKDTree
 
 from .canonical_contract import is_certified_structural_anchor
+from .surface_paint_plan import NPRCompositionPlan, emit_surface_svg
 from .soft_ink_vectorizer import detail_color
 from .g1_boundary_optimizer import compute_view_dependent_g1_weights, prepare_g1_view_samples
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
@@ -155,12 +156,13 @@ def render_surface_underpainting(
     *,
     sh_rgb_buf: np.ndarray | None = None,
     rade_sh_model: RaDeGSSurfaceModel | None = None,
+    gravity_up=(0., 1., 0.),
 ) -> np.ndarray:
     """Synthesize `HxWx3` float32 underpainting canvas in `[0, 1]` strictly from 3D `.ply` geometry/SH."""
     h, w = int(view.height), int(view.width)
     mode = style_spec.underpaint_mode
 
-    if mode == "clean_white":
+    if mode == "clean_white" or style_spec.render_mode == "vector_strict":
         return _synthesize_paper_canvas(h, w, style_spec.paper_rgb, 0.0)
 
     if mode == "paper_grain":
@@ -195,9 +197,8 @@ def render_surface_underpainting(
         return paper
 
     fg = np.clip(geom_buf.alpha, 0.0, 1.0)
-    light_dir = _key_light_world_dir(view, style_spec.light_azimuth_deg, style_spec.light_elevation_deg).astype(
-        np.float32
-    )
+    light_dir = _key_light_world_dir(view, style_spec.light_azimuth_deg, style_spec.light_elevation_deg,
+                                     style_spec.light_space, gravity_up).astype(np.float32)
     n_world = geom_buf.normal_world
     n_smooth = cv2.GaussianBlur(n_world, (0, 0), sigmaX=1.6)
     n_len = np.linalg.norm(n_smooth, axis=-1, keepdims=True)
@@ -461,22 +462,26 @@ def _ordered_ribbons(stroke_plan):
 
 def render_personalized_npr_from_plan(
     underpaint_f32: np.ndarray,
-    stroke_plan: ViewStrokePlan,
+    stroke_plan: ViewStrokePlan | NPRCompositionPlan,
     p_med: float,
     *,
     supersample: int = 3,
     _coverage_paths=None,
+    _ink_only=False,
 ) -> np.ndarray:
     """Composite multi-level `ViewStrokePlan` over `underpaint_f32` (`HxWx3` in `[0, 1]`)
     using ordered semantic tiers and depth-gated C2/C1 occlusion halo knockouts.
     """
+    if isinstance(stroke_plan, NPRCompositionPlan):
+        stroke_plan = stroke_plan.stroke_plan
     ss = max(1, int(supersample))
     stroke_plan.supersample = ss
     stroke_plan.pixel_scale = p_med
     if stroke_plan.vector_only:
         from .vector_raster import composite_vectors
 
-        tree = _stroke_svg(stroke_plan, stroke_plan.style_name, stroke_plan.paper_rgb, "vector", paper=False)
+        tree = _stroke_svg(stroke_plan, stroke_plan.style_name, stroke_plan.paper_rgb, "vector",
+                           paper=stroke_plan.vector_strict and not _ink_only, ink_only=_ink_only)
         # Scale the viewport, leaving the SVG viewBox (and all stroke widths)
         # in native pixel units. Legacy vector plans keep Cairo's native AA.
         factor = ss if stroke_plan.exact_vector_width else 1
@@ -524,7 +529,7 @@ def render_personalized_npr_from_plan(
 def render_plan_ink(plan: ViewStrokePlan) -> np.ndarray:
     """Composite on white for a style-aware evaluation without the underpainting."""
     white = np.ones((plan.height, plan.width, 3), np.float32)
-    return render_personalized_npr_from_plan(white, plan, plan.pixel_scale, supersample=plan.supersample)
+    return render_personalized_npr_from_plan(white, plan, plan.pixel_scale, supersample=plan.supersample, _ink_only=True)
 
 
 def plan_ink_mask(ink_rgb: np.ndarray, threshold: float = 0.24) -> np.ndarray:
@@ -579,12 +584,16 @@ def _path_points(points, tolerance=0.14):
     return " ".join(f"{x:.1f} {y:.1f}" for x, y in reduced[:, 0])
 
 
-def _outline(uv, radius, normal):
+def _outline(uv, radius, normal, *, drafting=False):
     """Douglas-Peucker on both offsets preserves tapers even on straight centerlines."""
     left = uv + radius[:, None] * normal
     right = uv - radius[:, None] * normal
 
     def cap(r, pt):
+        # Use butt ends on subpixel drafting lines. The two SVG engines
+        # flatten tiny semicircular caps differently at native resolution.
+        if drafting and r <= .5:
+            return f"L{pt[0]:.1f} {pt[1]:.1f}"
         return f"A{r:.2f} {r:.2f} 0 0 0 {pt[0]:.1f} {pt[1]:.1f}"
 
     return (
@@ -615,6 +624,8 @@ def _detail_fields(plan, size):
 
 
 def _svg_layer(rib):
+    if rib.layer_tag in {"SURFACE_HIGHLIGHT", "CALLIGRAPHY_BRISTLE"}:
+        return rib.layer_tag
     if rib.layer_tag.startswith("IS_") and rib.layer_tag != "IS_SOFT_DETAIL":
         return {
             "IS_DEPTH_GEOM": "L3_IS_DEPTH_GEOM",
@@ -631,7 +642,7 @@ def _svg_layer(rib):
     }[rib.cole_category]
 
 
-def _emit_ink(group, rib, attributes, ss, *, detail=False, exact=False):
+def _emit_ink(group, rib, attributes, ss, *, detail=False, exact=False, graphic=False, drafting=False):
     if not rib.rasterize or len(rib.uv) < 2:
         return
     # Pixel centers in OpenCV are integral; SVG addresses the corner. The
@@ -639,7 +650,7 @@ def _emit_ink(group, rib, attributes, ss, *, detail=False, exact=False):
     uv = rib.uv + (0.5 if detail or exact else 0.5 / ss)
     radius = 0.5 * rib.width_px
     if exact:
-        radius = np.maximum(.25, radius)
+        radius = np.maximum(.06 if graphic else .25, radius)
     elif not detail:
         # Inclusive fillPoly edges plus the LINE_AA fringe.
         radius = np.maximum(0.45 / ss, radius) + 0.80 / ss
@@ -663,13 +674,17 @@ def _emit_ink(group, rib, attributes, ss, *, detail=False, exact=False):
             base = float(np.mean(rib.alpha[sl]))
             attributes = {**attributes, "opacity": f"{min(1., opacity/base):.4f}"}
             opacity = base
+        color = rib.rgb[sl].mean(axis=0)
+        if graphic:
+            # Stabilize half-byte ties (e.g. 0.10 * 255) across span lengths.
+            color = np.round(color, 10)
         ET.SubElement(
             group,
             "path",
             {
                 **attributes,
-                "d": _outline(uv[sl], radius[sl], normal[sl]),
-                "fill": _rgb_to_hex(rib.rgb[sl].mean(axis=0)),
+                "d": _outline(uv[sl], radius[sl], normal[sl], drafting=drafting),
+                "fill": _rgb_to_hex(color),
                 "fill-opacity": f"{min(1., opacity):.3f}",
             },
         )
@@ -677,7 +692,7 @@ def _emit_ink(group, rib, attributes, ss, *, detail=False, exact=False):
 
 def export_layered_npr_svg(
     out_svg_path: str | Path,
-    stroke_plan: ViewStrokePlan,
+    stroke_plan: ViewStrokePlan | NPRCompositionPlan,
     style_spec: PersonalizedNPRStyleSpec,
     *,
     allowed_root: str | Path | None = None,
@@ -695,6 +710,10 @@ def export_layered_npr_svg(
         raise ValueError(f"SVG export path must end with .svg, got {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
 
+    if isinstance(stroke_plan, NPRCompositionPlan):
+        stroke_plan = stroke_plan.stroke_plan
+    if style_spec.render_mode == "vector_strict":
+        svg_mode = "vector"
     svg_el = _stroke_svg(stroke_plan, style_spec.name, style_spec.paper_rgb, svg_mode)
     xml_bytes = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(svg_el, encoding="utf-8")
     tmp = NamedTemporaryFile(dir=dest.parent, delete=False)
@@ -749,7 +768,7 @@ def _vector_halos(plan, ribbons):
             cv2.fillPoly(z, [poly], depth)
 
 
-def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
+def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True, ink_only=False):
     w_str = str(int(stroke_plan.width))
     h_str = str(int(stroke_plan.height))
     svg_el = ET.Element(
@@ -780,6 +799,9 @@ def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
                 lines = [f"M{x+.5} 0V{h_str}" for x in range(0, stroke_plan.width, 20) if (x % 80 == 0) == major]
                 lines += [f"M0 {y+.5}H{w_str}" for y in range(0, stroke_plan.height, 20) if (y % 80 == 0) == major]
                 ET.SubElement(grid, "path", d="".join(lines), opacity=opacity)
+
+    if stroke_plan.surface_paint_plan is not None and not ink_only:
+        emit_surface_svg(svg_el, stroke_plan.surface_paint_plan, _rgb_to_hex)
 
     def provenance(rib):
         attributes = {
@@ -824,7 +846,8 @@ def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
         group = ET.SubElement(svg_el, "g", id="XRAY_CANONICAL")
         for rib in stroke_plan.xray_ribbons:
             if rib.rasterize:
-                _emit_ink(group, rib, provenance(rib), ss, exact=stroke_plan.exact_vector_width)
+                _emit_ink(group, rib, provenance(rib), ss, exact=stroke_plan.exact_vector_width,
+                          drafting=stroke_plan.blueprint_grid)
 
     shading = ET.SubElement(svg_el, "g", id="C6_SHADING_DETAIL_LINE")
     for dot in stroke_plan.stipple_dots:
@@ -840,6 +863,7 @@ def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
 
     if stroke_plan.expressive_mode:
         ribbons = [*stroke_plan.soft_detail_ribbons, *ribbons]
+        ribbons.sort(key=lambda r: r.layer_tag == "SURFACE_HIGHLIGHT")
     elif stroke_plan.soft_detail_ink is not None and stroke_plan.soft_detail_opacity > 0.01:
         if svg_mode == "hybrid_raster":
             group = ET.SubElement(svg_el, "g", id="L4_IS_SOFT_DETAIL_RASTER")
@@ -876,7 +900,8 @@ def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
         attributes = {**provenance(rib), "data-role": str(rib.role)}
         if coverage is None:
             _emit_ink(group, rib, attributes, ss, detail=rib.layer_tag == "IS_SOFT_DETAIL",
-                      exact=stroke_plan.exact_vector_width)
+                      exact=stroke_plan.exact_vector_width, graphic=stroke_plan.surface_paint_plan is not None,
+                      drafting=stroke_plan.blueprint_grid)
         else:
             for band in coverage.get(id(rib), ()):
                 ET.SubElement(group, "path", {**attributes, **band})
@@ -1145,6 +1170,7 @@ class PersonalizedNPRSceneSession:
             geom_buf=geom_buf,
             sh_rgb_buf=sh_rgb_buf,
             rade_sh_model=self.rade_sh_model,
+            gravity_up=self.cues.gravity_up,
         )
         is_result = None
         if self.hybrid_image_space:
@@ -1173,6 +1199,7 @@ class PersonalizedNPRSceneSession:
             view=view,
             hr=self.hr,
             geom_buf=geom_buf,
+            sh_rgb_buf=sh_rgb_buf,
             style_spec=style_spec,
             device=self.device,
             cached_dyn_prims=dyn_prims,
@@ -1183,7 +1210,7 @@ class PersonalizedNPRSceneSession:
         )
         img_f32 = render_personalized_npr_from_plan(
             underpaint_f32=underpaint,
-            stroke_plan=plan,
+            stroke_plan=NPRCompositionPlan(plan),
             p_med=self.cues.p_med,
             supersample=supersample,
         )
