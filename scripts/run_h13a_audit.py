@@ -50,10 +50,18 @@ def save(name, value):
 
 
 def raster(svg):
-    import resvg_py
     xml = svg.read_text()
+    root = ET.fromstring(xml)
+    images = len(root.findall(".//{*}image"))
+    try:
+        import resvg_py
+    except ModuleNotFoundError:
+        from vec_spline3d_universal.vector_raster import composite_vectors
+        w, h = int(round(float(root.attrib["width"]))), int(round(float(root.attrib["height"])))
+        rgb = composite_vectors(xml.encode("utf-8"), np.ones((h, w, 3), np.float32), supersample=1)
+        return Image.fromarray(np.rint(np.clip(rgb, 0., 1.) * 255.).astype(np.uint8)), images
     png = resvg_py.svg_to_bytes(svg_string=xml, skip_system_fonts=True)
-    return Image.open(io.BytesIO(png)).convert("RGB"), len(ET.fromstring(xml).findall(".//{*}image"))
+    return Image.open(io.BytesIO(png)).convert("RGB"), images
 
 
 def iou(a, b):

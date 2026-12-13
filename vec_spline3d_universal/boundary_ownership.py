@@ -52,7 +52,8 @@ def foreground_mask(view, geom, hr, core=None):
     """Reuse the hybrid pass's back-projected core, or sample one for standalone plans."""
     alpha = geom.alpha
     transparent = _border(alpha) < .50
-    if transparent.any():
+    # Small gaps in a reconstructed booth do not make the whole scene transparent.
+    if transparent.mean() > .5:
         return alpha >= .5, True
     depth = cv2.bilateralFilter(np.asarray(geom.depth, np.float32), 3, .012, 1.)
     h, w = depth.shape
@@ -73,13 +74,15 @@ def foreground_mask(view, geom, hr, core=None):
     plane = _plane(depth, core)
     kernel = np.ones((3, 3), np.uint8)
     seeds = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_OPEN, kernel)
-    support = cv2.dilate(seeds, np.ones((49, 49), np.uint8)).astype(bool)
+    support = cv2.dilate(seeds, np.ones((17, 17), np.uint8)).astype(bool)
+    raised = None
     if plane is not None:
         relief = 1. - depth*plane
         # Low-relief subjects on a raised support need a finer separation.
         high = np.percentile(relief[::16, ::16][core[::16, ::16]], 90) if core[::16, ::16].any() else 0.
         cutoff = np.clip(.3*high, .012, .05)
-        support &= relief > cutoff
+        raised = relief > cutoff
+        support &= raised
         seeds &= relief > 1.3*cutoff
     # Grow within smooth sheets. Remove a one-pixel cliff band before component
     # labelling, then restore only neighbors on the same side of the step.
@@ -112,7 +115,31 @@ def foreground_mask(view, geom, hr, core=None):
         peripheral = np.minimum.reduce((x, y, w-x-dx, h-y-dy)) < margin
         for label in np.flatnonzero(peripheral & (area < .008*h*w)) + 1:
             fg[labels == label] = 0
-    return fg.view(bool), False
+    gaps = _core_gaps(geom, core, valid, cliff, raised)
+    return fg.view(bool) | gaps, False
+
+
+def _core_gaps(geom, core, valid, cliff, raised):
+    """Repair undersampled surfaces while retaining depth steps around openings."""
+    closed = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)).astype(bool)
+    labels, border, sizes = _background_components(~closed)
+    repair = ~border & (sizes <= .012*core.size)
+    if raised is not None:
+        # A crop can cut through a smooth sheet. Repair a small notch only
+        # where depth or colour clearly separates it from the backdrop.
+        rgb = getattr(geom, "dc_rgb", None)
+        if rgb is not None:
+            samples = _border(rgb)[_border(valid & ~core)]
+            if len(samples) and np.median(samples) > .9:
+                raised |= rgb.max(axis=2) < .8
+        votes = np.bincount(labels[raised & valid & (geom.alpha > .95) & ~cliff], minlength=len(sizes))
+        repair |= border & (sizes <= .03*core.size) & (votes > .9*sizes)
+    # Treat regions containing frame corners as open background.
+    repair[labels[[0, 0, -1, -1], [0, -1, 0, -1]]] = False
+    repair[0] = False
+    gaps = (closed | repair[labels]) & ~core
+    gaps &= cv2.dilate(cliff.astype(np.uint8), None) == 0
+    return gaps & valid
 
 
 @dataclass
@@ -194,6 +221,74 @@ def _fill_holes(mask, limit):
     return mask | holes[labels]
 
 
+def _border_connected(mask):
+    labels, border, _ = _background_components(mask)
+    return border[labels]
+
+
+def _backdrop_masks(samples, lab, contrast, fg, curves):
+    """Separate a lit table from a dark booth before testing local colour."""
+    backdrop = np.zeros_like(fg)
+    uniform = np.zeros_like(fg)
+    lo, hi = np.percentile(samples[:, 0], (5, 95))
+    groups = [samples]
+    bimodal = hi-lo > .3
+    if bimodal:
+        dark = samples[:, 0] < (lo+hi)/2
+        groups = [samples[dark], samples[~dark]]
+    for group in groups:
+        color = np.median(group, axis=0)
+        diff = np.abs(lab-color)
+        delta = diff.max(axis=2)
+        chroma = diff[..., 1:].max(axis=2)
+        flat = (chroma < .035) & (delta < .21) & (contrast < .065)
+        backdrop |= flat
+        if color[0] >= .9:
+            uniform |= (delta < .042) & (contrast < .04)
+        else:
+            uniform |= flat
+            # Scratches on the same flat sheet are weak curve evidence.
+            size = 2*max(2, round(20*max(fg.shape)/800))+1
+            table = cv2.blur(flat.astype(np.float32), (size, size)) > .60
+            curves = curves & ~(table & (cv2.blur(chroma, (5, 5)) < .04) & ~fg)
+    return backdrop, uniform, curves, hi, bimodal
+
+
+def _remove_paint_debris(paint, fg, curves, backdrop, kernel, mixed, table_plane, distant):
+    """Remove small edge sheets and detached flecks left by backdrop rejection."""
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(paint.astype(np.uint8))
+    drop = np.zeros(len(stats), bool)
+    drop[_border(labels)] = True
+    nearby = cv2.dilate(backdrop.astype(np.uint8), kernel).astype(bool)
+    counts = np.bincount(labels[nearby & ~fg], minlength=len(stats))
+    drop |= counts > .65*stats[:, cv2.CC_STAT_AREA]
+    drop &= stats[:, cv2.CC_STAT_AREA] < .004*paint.size
+    drop[labels[curves]] = False
+    # A receding booth corner can be too small to affect the border quantiles.
+    # Discard detached sheets entirely beyond the depth range of the subject.
+    if distant is not None:
+        remote = np.zeros_like(drop)
+        remote[_border(labels)] = True
+        remote[labels[~distant]] = False
+        drop |= remote
+    if mixed:
+        h, w = paint.shape
+        x, y, dx, dy, area = stats.T
+        peripheral = np.minimum.reduce((x, y, w-x-dx, h-y-dy)) < .04*min(h, w)
+        drop |= peripheral & (area < .02*paint.size) & (area < .1*area[1:].max(initial=0))
+    area = stats[:, cv2.CC_STAT_AREA]
+    if len(area) > 2:
+        main = 1+area[1:].argmax()
+        tiny = area < min(.004*paint.size, .01*area[main])
+        if not (mixed or table_plane):
+            # Retain small details alongside the main surface.
+            near = cv2.dilate((labels == main).astype(np.uint8), np.ones((17, 17), np.uint8))
+            tiny[labels[near != 0]] = False
+            tiny[labels[curves]] = False
+        drop |= tiny
+    return paint & ~drop[labels]
+
+
 def _complete_paint(fg, geom, core, dc, curves, detail):
     """Grow pigment onto low-relief surfaces without granting them silhouette ownership."""
     z = geom.depth
@@ -205,59 +300,72 @@ def _complete_paint(fg, geom, core, dc, curves, detail):
     evidence = curves.copy()
     if detail is not None:
         evidence |= (detail > .12) & core
+    allowed = valid & (fg | core)
+    table_plane = False
+    mixed = (_border(geom.alpha) < .5).any()
     lab = None
     backdrop = np.zeros_like(fg)
     uniform = relief < .001
     if dc is None:
         # Without colour, rely on coherent relative height above the support.
         evidence |= core & (relief > .003)
-    if dc is not None:
+    else:
         lab = cv2.cvtColor(np.rint(255*np.clip(dc, 0., 1.)).astype(np.uint8), cv2.COLOR_RGB2Lab)
         lab = lab.astype(np.float32)/255.
-        # Estimate the paper from border samples outside confirmed object sheets.
-        samples = _border(lab)[_border(valid & ~fg)]
+        # Prefer samples outside the projected core so clipped faces do not
+        # bias the estimate. Fall back for dense or full-frame cores.
+        samples = _border(lab)[_border(valid & ~fg & ~core)]
+        if len(samples) < 12:
+            samples = _border(lab)[_border(valid & ~fg)]
         if len(samples):
-            border_color = np.median(samples, axis=0)
-            delta = np.max(abs(lab-border_color), axis=2)
             contrast = (cv2.dilate(lab, None)-cv2.erode(lab, None)).max(axis=2)
             evidence |= core & (contrast > .06)
-            uniform = (delta < .042) & (contrast < .04)
+            backdrop, uniform, curves, hi, bimodal = _backdrop_masks(samples, lab, contrast, fg, curves)
+            mixed |= bimodal
             # A uniformly coloured stone or facade can itself be the fitted plane.
-            if np.max(samples.std(axis=0)) < .10:
-                evidence |= core & (delta > .085)
-            # A lit table varies in luminance under the object. Its chroma
-            # and local contrast remain consistent across the contact shadow.
-            chroma = np.max(abs(lab[..., 1:]-border_color[1:]), axis=2)
-            backdrop = (chroma < .035) & (delta < .21) & (contrast < .065)
-            if border_color[0] < .9:
-                uniform |= backdrop
-                # Small surface scratches on a coloured table can themselves
-                # project as curves. Require corroboration outside flat table patches.
-                size = 2*max(2, round(20*max(z.shape)/800))+1
-                table = cv2.blur(backdrop.astype(np.float32), (size, size)) > .60
-                curves = curves & ~(table & (cv2.blur(chroma, (5, 5)) < .04) & ~fg)
-            # Repair enclosed gaps in the sampled core on textured faces.
-            enclosed = _fill_holes(core, .012*z.size) & ~core
-            core |= enclosed & (delta > .085) & ~backdrop
+            evidence |= core & ~backdrop
         fg = _paint_support(fg, lab, curves)
+        if len(samples):
+            if hi > .95:
+                # A second depth plane can make an entire bright table pass the
+                # relief test. Reject only the flat sheet connected to the border.
+                white = (lab[..., 0] > .95) & (contrast < .04)
+                if mixed:
+                    white |= (lab[..., 0] > .85) & (contrast < .06) & backdrop
+                sheet = _border_connected(white)
+                if mixed or (sheet & fg).sum() > .01*z.size:
+                    allowed &= ~sheet
+
+            if mixed:
+                weak = geom.alpha < .94
+                # Suppress wispy, neutral splats in the same border component.
+                neutral = np.abs(lab[..., 1:]-.5).max(axis=2) < .02
+                weak |= neutral & (geom.alpha < .99) & (contrast < .06)
+                allowed &= ~_border_connected(weak)
+            if hi < .9:
+                # Follow the support plane through contact shadows.
+                support_plane = _plane(z, core, outside=True)
+                if support_plane is not None:
+                    contact = np.abs(1.-z*support_plane) < .01
+                    outside = valid & ~core
+                    table_plane = outside.any() and contact[outside].mean() > (.6 if mixed else .8)
+                    if table_plane:
+                        allowed &= ~_border_connected(contact)
 
     radius = max(1, round(5*max(z.shape)/800))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,)*2)
     protected = cv2.dilate(evidence.astype(np.uint8), kernel).astype(bool)
     empty = ~fg & (~core | (relief <= .022) | uniform) & (~protected | (uniform & ~curves))
-    labels, border, _ = _background_components(empty)
-    paint = valid & (fg | core) & ~border[labels]
+    paint = valid & (fg | core) & ~_border_connected(empty)
     paint = cv2.morphologyEx(paint.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    paint = _fill_holes(paint.astype(bool), .002*z.size) & valid
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(paint.astype(np.uint8))
-    drop = np.zeros(len(stats), bool)
-    drop[_border(labels)] = True
-    nearby = cv2.dilate(backdrop.astype(np.uint8), kernel).astype(bool)
-    counts = np.bincount(labels[nearby & ~fg], minlength=len(stats))
-    drop |= counts > .65*stats[:, cv2.CC_STAT_AREA]
-    drop &= stats[:, cv2.CC_STAT_AREA] < .004*z.size
-    drop[labels[curves]] = False
-    paint &= ~drop[labels]
+    paint = _fill_holes(paint.astype(bool), .002*z.size) & allowed
+    distant = None
+    if core.any():
+        q1, q3 = np.percentile(z[core], [25, 75])
+        distant = z > q3 + max(.1*q3, 2*(q3-q1))
+        if mixed:
+            paint &= ~distant
+    paint = _remove_paint_debris(paint, fg, curves, backdrop, kernel, mixed, table_plane, distant)
     return _paint_support(paint, lab, curves) if lab is not None else paint
 
 
@@ -286,6 +394,7 @@ def boundary_ownership(view, geom_buf, hr=None, net=None, *, core=None, paint_rg
         if paint_rgb is None:
             paint_rgb = getattr(geom_buf, "dc_rgb", None)
         paint = _complete_paint(fg, geom_buf, fg if core is None else core, paint_rgb, curve_mask, detail)
+        fg = fg & paint
     h, w = fg.shape
     # Explicit SAUF avoids the default 4-connected labeller crash in OpenCV 4.5.5.
     labels, exterior, sizes = _background_components(~fg)

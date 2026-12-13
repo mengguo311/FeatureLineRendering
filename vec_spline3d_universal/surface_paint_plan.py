@@ -16,6 +16,13 @@ RGB = tuple[float, float, float]
 
 
 @dataclass
+class SurfaceTemporalLock:
+    """Sorted OpenCV Lab centers and orbit cutoffs keyed by mode and mode:key."""
+    palettes_lab: dict[str, np.ndarray] = field(default_factory=dict)
+    thresholds: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass
 class VectorPolygonShape:
     rings: list[np.ndarray]
     fill_rgb: RGB
@@ -124,11 +131,7 @@ def surface_lighting(geom, fg, light_dir, scale):
             np.maximum(1e-6, np.linalg.norm(n, axis=2))).clip(-1., 1.)
 
 
-def _palette(rgb, fg, k):
-    """Fit Lab centers on a bounded sample, then classify the full foreground."""
-    lab = cv2.cvtColor(np.rint(255*rgb).astype(np.uint8), cv2.COLOR_RGB2Lab)
-    ids = np.flatnonzero(fg)
-    pixels = np.take(lab.reshape(-1, 3), ids, axis=0).astype(np.float32)
+def _fit_lab_centers(pixels, k):
     samples = pixels[::max(1, int(np.ceil(len(pixels)/4096)))].copy()
     # Sparse, high-chroma materials can otherwise lose every centre to
     # the tonal range of a much larger neutral surface.
@@ -142,7 +145,16 @@ def _palette(rgb, fg, k):
     _, _, centers = cv2.kmeans(samples, min(len(samples), k), None,
                               (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 16, .3),
                               4, cv2.KMEANS_PP_CENTERS)
-    centers = centers[centers[:, 0].argsort()]
+    return centers[centers[:, 0].argsort()]
+
+
+def _palette(rgb, fg, k, fixed_centers=None):
+    """Fit Lab centers on a bounded sample, then classify the full foreground."""
+    lab = cv2.cvtColor(np.rint(255*rgb).astype(np.uint8), cv2.COLOR_RGB2Lab)
+    ids = np.flatnonzero(fg)
+    pixels = np.take(lab.reshape(-1, 3), ids, axis=0).astype(np.float32)
+    centers = (_fit_lab_centers(pixels, k) if fixed_centers is None
+               else np.ascontiguousarray(fixed_centers, dtype=np.float32))
     # Batch distance avoids allocating an H x W x K x 3 tensor.
     _, nearest = cv2.batchDistance(pixels, centers, cv2.CV_32F, normType=cv2.NORM_L2SQR, K=1)
     labels = np.zeros(fg.shape, np.uint8)
@@ -185,7 +197,44 @@ def _clean_zone(mask, fg, scale, minimum):
     return zone & (stats[:, cv2.CC_STAT_AREA] >= minimum*scale**2)[labels]
 
 
-def build_surface_paint_plan(style, geom, owner, ndotl, scale=1., *, sh_rgb_buf=None, image_space_result=None):
+COMIC_ZONES = (("mid", .52, 32), ("deep", .30, 32), ("core", .14, 24))
+
+
+def _palette_input(style, rgb, lum, fg, scale):
+    comic = style.surface_paint_mode == "comic_halftone"
+    flat = comic or style.surface_paint_mode == "cel_flat_islands"
+    lift, saturation = (.22, 1.28) if comic else ((.18, 1.18) if flat else (.26, style.wash_saturation))
+    tint = (lum[..., None] + saturation*(rgb-lum[..., None])).clip(0., 1.)
+    palette_input = _smooth(lift+(1.-lift)*tint, fg, (1. if flat else 2.4)*scale)
+    return palette_input.clip(0., 1.)
+
+
+def _cavity(geom, fg, scale, image_space_result):
+    z = geom.depth
+    cavity = ((z-_smooth(z, fg, 6*scale))/np.maximum(.012*z, 1e-5)).clip(0., 1.)
+    for source, key in (("detail_kind", "geom_valley"), ("surfel_channels", "valley")):
+        cue = (getattr(image_space_result, source, None) or {}).get(key)
+        if cue is not None:
+            cavity = np.maximum(cavity, cv2.dilate(cue.astype(np.float32), None))
+    return cavity
+
+
+def _tone_score(mode, rgb, lum, ndotl, cavity, fg, scale):
+    if mode == "noir_shadow_mass":
+        return _smooth(1.-ndotl + .58*cavity + .18*(1.-lum), fg, 1.5*scale)
+    if mode == "comic_halftone":
+        return _smooth((1.-ndotl) + .42*cavity + .14*(1.-lum), fg, 2.4*scale)
+    return _smooth(.65*(rgb[..., 0]-rgb[..., 2]) + .48*lum + .35*ndotl, fg, 4.2*scale)
+
+
+def _ranked(score):
+    # A weak directional gradient breaks ties on perfectly planar surfaces.
+    y, x = np.indices(score.shape, dtype=np.float32)
+    return score.astype(float) + .0001*(x/score.shape[1]+.3*y/score.shape[0])
+
+
+def build_surface_paint_plan(style, geom, owner, ndotl, scale=1., *, sh_rgb_buf=None,
+                             image_space_result=None, temporal_lock: SurfaceTemporalLock | None = None):
     mode = style.surface_paint_mode
     plan = SurfacePaintPlan(mode)
     fg = getattr(owner, "paint_fg", None)
@@ -208,11 +257,17 @@ def build_surface_paint_plan(style, geom, owner, ndotl, scale=1., *, sh_rgb_buf=
         for rings in polygon_regions(mask & fg, scale, minimum*area, smooth):
             plan.shapes.append(VectorPolygonShape(rings, tuple(color), opacity, layer, offset, clip))
 
-    def top(score, fraction):
-        # A weak directional gradient breaks ties on perfectly planar surfaces.
-        y, x = np.indices(fg.shape, dtype=np.float32)
-        ranked = score.astype(float) + .0001*(x/fg.shape[1]+.3*y/fg.shape[0])
-        return fg & (ranked >= np.quantile(ranked[fg], 1.-fraction))
+    def top(score, fraction, key=None):
+        ranked = _ranked(score)
+        values = ranked[fg]
+        cutoff = np.quantile(values, 1.-fraction)
+        if temporal_lock is not None and key is not None:
+            locked = temporal_lock.thresholds.get(f"{mode}:{key}")
+            if locked is not None:
+                # Bound coverage even for an unusually bright or dark side of the object.
+                lo, hi = np.quantile(values, [.5*(1.-fraction), 1.-.5*fraction])
+                cutoff = np.clip(.8*locked + .2*cutoff, lo, hi)
+        return fg & (ranked >= cutoff)
 
     def screen(zone, ink, opacity, spacing, radius, name, minimum):
         rings = [r for region in polygon_regions(zone, scale, minimum*area, .6, pixel_edges=True)
@@ -222,15 +277,10 @@ def build_surface_paint_plan(style, geom, owner, ndotl, scale=1., *, sh_rgb_buf=
                                                      45., layer_id=name))
 
     if mode in ("noir_shadow_mass", "sumi_soft_wash", "comic_halftone", "risograph_duotone"):
-        z = geom.depth
-        cavity = ((z-_smooth(z, fg, 6*scale))/np.maximum(.012*z, 1e-5)).clip(0., 1.)
-        for source, key in (("detail_kind", "geom_valley"), ("surfel_channels", "valley")):
-            cue = (getattr(image_space_result, source, None) or {}).get(key)
-            if cue is not None:
-                cavity = np.maximum(cavity, cv2.dilate(cue.astype(np.float32), None))
+        cavity = _cavity(geom, fg, scale, image_space_result)
     if mode == "noir_shadow_mass":
-        score = _smooth(1.-ndotl + .58*cavity + .18*(1.-lum), fg, 1.5*scale)
-        mask = _clean_zone(top(score, style.noir_shadow_target_frac), fg, scale, 36)
+        score = _tone_score(mode, rgb, lum, ndotl, cavity, fg, scale)
+        mask = _clean_zone(top(score, style.noir_shadow_target_frac, "shadow"), fg, scale, 36)
         plan.shadow_mask = mask
         plan.shadow_fg_fraction = float(mask[fg].mean())
         add(mask, (.04, .04, .05), 1., "NOIR_MASS", 30)
@@ -244,8 +294,8 @@ def build_surface_paint_plan(style, geom, owner, ndotl, scale=1., *, sh_rgb_buf=
         for j, (frac, opacity) in enumerate(((pool, .14), (.5*pool, .32))):
             add(top(score, frac), (.10, .10, .11), opacity, f"SUMI_{j}", 260, 3.)
     elif mode == "risograph_duotone":
-        warm = _smooth(.65*(rgb[..., 0]-rgb[..., 2]) + .48*lum + .35*ndotl, fg, 4.2*scale)
-        red = _clean_zone(top(warm, .55), fg, scale, 35)
+        warm = _tone_score(mode, rgb, lum, ndotl, cavity, fg, scale)
+        red = _clean_zone(top(warm, .55, "warm"), fg, scale, 35)
         # Extend the colour plate over the contact edge before registration.
         # Its final clip is stationary, so the shift cannot stain the paper.
         shift = tuple(v*scale for v in style.riso_offset_px)
@@ -269,10 +319,9 @@ def build_surface_paint_plan(style, geom, owner, ndotl, scale=1., *, sh_rgb_buf=
     else:
         comic = mode == "comic_halftone"
         flat = comic or mode == "cel_flat_islands"
-        lift, saturation = (.22, 1.28) if comic else ((.18, 1.18) if flat else (.26, style.wash_saturation))
-        tint = (lum[..., None] + saturation*(rgb-lum[..., None])).clip(0., 1.)
-        palette_input = _smooth(lift+(1.-lift)*tint, fg, (1. if flat else 2.4)*scale)
-        labels, colors = _palette(palette_input.clip(0., 1.), fg, style.cel_palette_colors if flat else 5)
+        palette_input = _palette_input(style, rgb, lum, fg, scale)
+        centers = temporal_lock.palettes_lab.get(mode) if temporal_lock is not None else None
+        labels, colors = _palette(palette_input, fg, style.cel_palette_colors if flat else 5, centers)
         labels = _absorb_tiny_labels(labels, fg, (6 if flat else 14)*area)
         opacity = 1. if flat else style.wash_opacity
         dominant = colors[np.bincount(labels[fg]).argmax()]
@@ -285,9 +334,9 @@ def build_surface_paint_plan(style, geom, owner, ndotl, scale=1., *, sh_rgb_buf=
                 plan.shapes.append(VectorPolygonShape(rings, tuple(color), opacity, layer,
                                                       clip_to_fg=True, stroke_width_px=.9*scale))
         if comic:
-            score = _smooth((1.-ndotl) + .42*cavity + .14*(1.-lum), fg, 2.4*scale)
-            mid, deep, core = (_clean_zone(top(score, frac), fg, scale, minimum)
-                               for frac, minimum in ((.52, 32), (.30, 32), (.14, 24)))
+            score = _tone_score(mode, rgb, lum, ndotl, cavity, fg, scale)
+            mid, deep, core = (_clean_zone(top(score, frac, key), fg, scale, minimum)
+                               for key, frac, minimum in COMIC_ZONES)
             plan.shadow_mask = core
             plan.shadow_fg_fraction = float(core[fg].mean())
             screen(mid & ~core, (.06, .06, .09), .78, 6.2, 1.45, "COMIC_HALFTONE_MID", 2)

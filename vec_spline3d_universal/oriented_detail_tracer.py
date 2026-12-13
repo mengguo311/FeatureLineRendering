@@ -114,6 +114,11 @@ def _walk(links):
             yield path
 
 
+def _ridge_pixels(uv, shape):
+    # A subpixel peak at the last pixel + 0.5 can round past an even-sized canvas.
+    return np.rint(uv).astype(int).clip(0, [shape[1]-1, shape[0]-1]).T
+
+
 def _contacts(paths, uv, ink, depth, low):
     """End at a supported corner or T contact. Never continue through a turn."""
     from scipy.spatial import cKDTree
@@ -135,7 +140,7 @@ def _contacts(paths, uv, ink, depth, low):
                 d = np.linalg.norm(delta)
                 if d < .35 or direction @ delta < .83*d*np.linalg.norm(direction):
                     continue
-                x, y = np.rint(uv[[i, j]]).astype(int).T
+                x, y = _ridge_pixels(uv[[i, j]], ink.shape)
                 if depth is not None:
                     a, b = depth[y, x]
                     if abs(a-b) > .015*min(a, b):
@@ -198,7 +203,7 @@ def _can_close(path, uv, depth, ink, low, tangent):
     if min(_unit(directions+.9*axes) @ delta) < .69*d:
         return False
     samples = end + np.linspace(0., 1., 5)[:, None]*delta
-    x, y = np.rint(samples).astype(int).T
+    x, y = _ridge_pixels(samples, ink.shape)
     z = depth[y, x]
     return (z.min() > 0 and np.ptp(z) <= .015*z.min() and
             _sample_points(ink, *samples[2:3].T)[0] >= .45*low)

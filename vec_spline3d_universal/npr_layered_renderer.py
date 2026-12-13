@@ -27,7 +27,7 @@ from scipy.ndimage import maximum_filter
 from scipy.spatial import cKDTree
 
 from .canonical_contract import is_certified_structural_anchor
-from .surface_paint_plan import NPRCompositionPlan, emit_surface_svg
+from .surface_paint_plan import SurfaceTemporalLock, NPRCompositionPlan, emit_surface_svg
 from .soft_ink_vectorizer import detail_color
 from .g1_boundary_optimizer import compute_view_dependent_g1_weights, prepare_g1_view_samples
 from .horizon_decoupling import SurfaceCoupledHorizonRenderer
@@ -1156,6 +1156,7 @@ class PersonalizedNPRSceneSession:
         geom_buf: RaDeGeometryBuffer | None = None,
         sh_rgb_buf: np.ndarray | None = None,
         supersample: int = 3,
+        surface_temporal_lock: SurfaceTemporalLock | None = None,
     ) -> tuple[np.ndarray, ViewStrokePlan]:
         """Render `(image_f32_HxWx3, stroke_plan)` for `view` under `style_spec`."""
         if geom_buf is None and self.hybrid_image_space:
@@ -1207,6 +1208,7 @@ class PersonalizedNPRSceneSession:
             device=self.device,
             cached_dyn_prims=dyn_prims,
             image_space_result=is_result,
+            surface_temporal_lock=surface_temporal_lock,
             hidden_curve_ids=self._hidden_creases if is_result is not None else None,
             temporal_state=self._temporal_state,
             view_g1_weights=self._view_weights(view, geom_buf),

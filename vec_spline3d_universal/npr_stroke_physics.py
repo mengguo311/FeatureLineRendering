@@ -24,7 +24,7 @@ from .horizon_decoupling import SurfaceCoupledHorizonRenderer
 from .image_space_line_layer import ImageSpaceStroke2D, ImageSpaceLineLayerResult
 from .image_space_selection import SpanOrigin
 from .multimodal_data import MultiModalView
-from .surface_paint_plan import SurfacePaintPlan, build_surface_paint_plan, surface_lighting
+from .surface_paint_plan import SurfaceTemporalLock, SurfacePaintPlan, build_surface_paint_plan, surface_lighting
 from .calligraphy_brush import brush_pass, ribbon_span
 from .soft_ink_vectorizer import vectorize_soft_detail_ink
 from .npr_style_spec import LevelStrokeRule, PersonalizedNPRStyleSpec
@@ -1155,6 +1155,7 @@ def evaluate_view_stroke_plan(
     image_space_result: ImageSpaceLineLayerResult | None = None,
     hidden_curve_ids: set[int] | None = None,
     sh_rgb_buf: np.ndarray | None = None,
+    surface_temporal_lock: SurfaceTemporalLock | None = None,
 ) -> ViewStrokePlan:
     """Evaluate 8-D view-coupled physical stroke attributes, occlusion halos, stipples,
     specular glints, and optional X-ray canonical dashed overlays for `view`.
@@ -1194,7 +1195,7 @@ def evaluate_view_stroke_plan(
             lighting = surface_lighting(geom_buf, owner.paint_fg, light_dir, viewport_scale)
             plan.surface_paint_plan = build_surface_paint_plan(
                 style_spec, geom_buf, owner, lighting, viewport_scale, sh_rgb_buf=sh_rgb_buf,
-                image_space_result=image_space_result)
+                image_space_result=image_space_result, temporal_lock=surface_temporal_lock)
         if not owner.isolated:
             bg_dt = owner.paint_bg_dt
         plan.ribbons_by_category["EXTERIOR_SILHOUETTE"].extend(

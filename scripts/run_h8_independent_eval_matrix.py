@@ -107,7 +107,7 @@ def nerf_cameras(sc, split):
     return cameras
 
 
-def calibration(sc):
+def calibration(sc, *, train_only=False):
     """Mirror direct_radegs_builder splits using metadata only. Never open an eval cache."""
     held = ("0012", "0036") if sc.startswith("scan") else TEST
     if sc in REGISTERED:
@@ -132,7 +132,7 @@ def calibration(sc):
         else:
             lookup = nerf_cameras(sc, "train")
     train = select_coverage_aware_build_views(lookup, set(held), 32 if sc.startswith("scan") else 36)
-    if not sc.startswith("scan"):
+    if not train_only and not sc.startswith("scan"):
         test = nerf_cameras(sc, "test")
         if sc == "ficus":
             # Registry 'test' labels are the original validation poses.
@@ -151,6 +151,8 @@ def calibration(sc):
         return CalibrationOnly(k, split, c["width"], c["height"], c["fx"], c["fy"],
                                c["cx"], c["cy"], mat, inv, inv[:3, 3].copy())
 
+    if train_only:
+        return resolve_safe_path(ply), [camera(k, "train") for k in train]
     extra = tuple("extra_" + k for k in held) if sc == "ficus" else ()
     return (resolve_safe_path(ply), [camera(k, "train") for k in train],
             [camera(k, "test") for k in held + extra])
