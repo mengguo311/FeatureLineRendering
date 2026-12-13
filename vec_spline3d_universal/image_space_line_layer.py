@@ -106,6 +106,13 @@ class ImageSpaceLineConfig:
     soft_detail_eval_thresh: float = 0.24
     enable_backbone_dedup_purify: bool = True
     selection_mode: str = "h7"
+    promote_architectural_frames: bool = True
+    h11_detail_mode: bool = False
+    soft_detail_gain: float = 1.
+
+    @classmethod
+    def h11(cls):
+        return cls(selection_mode="verified", promote_architectural_frames=False, h11_detail_mode=True)
 
     def __post_init__(self):
         if self.selection_mode not in SELECTION_MODES:
@@ -155,6 +162,8 @@ class ImageSpaceLineLayerResult:
     soft_detail_ink: np.ndarray | None = None
     soft_detail_depth: np.ndarray | None = None
     soft_detail_dark_rgb: np.ndarray | None = None
+    h11_detail_mode: bool = False
+    soft_detail_geometry: np.ndarray | None = None
 
 
 @lru_cache(maxsize=8)
@@ -1017,7 +1026,8 @@ def extract_depth_coupled_image_space_lines(
     paths: list[_StrokePath] = []
     stats = {layer.lower() + "_count": 0 for layer in _CATEGORIES}
     stats.update(stroke_count=0, snapped_endpoints_to_3d=0, soft_detail_active=0,
-                 soft_detail_eval_thresh=cfg.soft_detail_eval_thresh, soft_detail_px=0)
+                 soft_detail_eval_thresh=cfg.soft_detail_eval_thresh, soft_detail_px=0,
+                 raw_detail_px=0, foreground_detail_px=0)
     if select_spans:
         stats.update(candidate_paths=0, split_paths=0, rejected_paths=0, duplicate_samples=0,
                      unsupported_samples=0, kept_cliff=0, kept_fold=0, kept_suggestive=0,
@@ -1218,9 +1228,17 @@ def extract_depth_coupled_image_space_lines(
             raw_soft_ink = blend(raw_soft_ink, temporal_state.prev_soft_ink).astype(np.float32)
         core_soft = cv2.GaussianBlur((core & (geom.alpha > .48)).astype(np.float32), (0, 0), .7)
         soft_ink = raw_soft_ink * core_soft
+        stats["raw_detail_px"] = int((raw_soft_ink >= cfg.soft_detail_eval_thresh).sum())
+        stats["foreground_detail_px"] = int((soft_ink >= cfg.soft_detail_eval_thresh).sum())
         if coverage.any():
             t = np.clip((distance - .9) / 1.7, 0., 1.).astype(np.float32)
             soft_ink *= np.where(same_depth | skirt, t * t * (3. - 2. * t), 1.)
+        if cfg.soft_detail_gain != 1.:
+            soft_ink = np.clip(soft_ink * cfg.soft_detail_gain, 0., 1.)
+        result.h11_detail_mode = cfg.h11_detail_mode
+        if cfg.h11_detail_mode and cfg.enable_depth_geom:
+            result.soft_detail_geometry = np.maximum(
+                raw_cliff / cfg.depth_jump_strong, raw_fold / cfg.normal_fold_strong_deg).clip(0., 1.)
         result.soft_detail_ink = soft_ink
         result.soft_detail_depth = lifted.astype(np.float32, copy=False)
         stats.update(soft_detail_active=1, soft_detail_px=int((soft_ink >= cfg.soft_detail_eval_thresh).sum()))

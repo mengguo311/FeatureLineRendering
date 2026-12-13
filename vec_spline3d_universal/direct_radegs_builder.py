@@ -728,7 +728,7 @@ def _extract_subpixel_2d_chains(
             i_p = _bilinear_sample_2d(strength, u0 + nx, v0 + ny)
             denom = 2.0 * i_c - i_m - i_p
             valid_peak = (i_c >= np.maximum(i_m, i_p) - 1e-4) & (denom > 1e-4)
-            delta = np.where(valid_peak, 0.5 * (i_m - i_p) / np.maximum(denom, 1e-4), 0.0)
+            delta = np.where(valid_peak, 0.5 * (i_p - i_m) / np.maximum(denom, 1e-4), 0.0)
             delta = np.clip(delta, -0.48, 0.48)
 
             uv_sub = np.column_stack([u0 + delta * nx, v0 + delta * ny])

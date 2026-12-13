@@ -473,6 +473,11 @@ def render_personalized_npr_from_plan(
     ss = max(1, int(supersample))
     stroke_plan.supersample = ss
     stroke_plan.pixel_scale = p_med
+    if stroke_plan.h11_detail_mode:
+        from .vector_raster import composite_vectors
+
+        tree = _stroke_svg(stroke_plan, stroke_plan.style_name, stroke_plan.paper_rgb, "vector", paper=False)
+        return composite_vectors(ET.tostring(tree, encoding="utf-8"), underpaint_f32)
     h, w, _ = underpaint_f32.shape
     if ss > 1:
         under_ss = cv2.resize(underpaint_f32, (w * ss, h * ss), interpolation=cv2.INTER_LINEAR)
@@ -682,6 +687,61 @@ def export_layered_npr_svg(
         raise ValueError(f"SVG export path must end with .svg, got {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
 
+    if stroke_plan.h11_detail_mode:
+        svg_mode = "vector"
+    svg_el = _stroke_svg(stroke_plan, style_spec.name, style_spec.paper_rgb, svg_mode)
+    xml_bytes = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(svg_el, encoding="utf-8")
+    tmp = NamedTemporaryFile(dir=dest.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(xml_bytes + b"\n")
+        os.replace(tmp.name, dest)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    return dest
+
+
+def _vector_halos(plan, ribbons):
+    """Compute depth knockouts without painting the legacy soft ink field."""
+    ss = plan.supersample
+    z = np.full((plan.height*ss, plan.width*ss), 1e9, np.float32)
+    halos = {id(r) for r in plan.halo_ribbons}
+    for rib in [*plan.soft_detail_ribbons, *ribbons]:
+        rib.halo_paths = []
+        if not rib.rasterize or len(rib.uv) < 2:
+            continue
+        # Use the same offset outlines as the SVG. This depth buffer is only
+        # used to decide where to insert paper knockouts in painter order.
+        detail = rib.layer_tag == "IS_SOFT_DETAIL"
+        pts = rib.uv*ss + (.5*ss if detail else .5)
+        normal = _ribbon_normals_2d(pts)
+        radius = .5*rib.width_px*ss
+        if not detail:
+            radius = np.maximum(.45, radius)+.8
+        depth = float(np.median(rib.depth))
+        halo = rib.halo_width_px*ss
+        if halo > 0 and (id(rib) in halos or rib.cole_category in ("OCCLUDING_CONTOUR", "EXTERIOR_SILHOUETTE")):
+            delta = (radius+halo)[:, None]*normal
+            poly = np.rint(np.concatenate((pts+delta, (pts-delta)[::-1]))).astype(np.int32)
+            x, y, w, h = cv2.boundingRect(poly)
+            x0, y0 = max(0, x), max(0, y)
+            region = z[y0:max(0, y+h), x0:max(0, x+w)]
+            if region.size:
+                mask = np.zeros_like(region, np.uint8)
+                cv2.fillPoly(mask, [poly], 1, offset=(-x0, -y0))
+                mask &= (region < 1e8) & (region > depth + 4.5*plan.pixel_scale)
+                contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+                rings = ["M"+_path_points((c[:, 0]+[x0+.5, y0+.5])/ss, .22)+"Z"
+                         for c in contours if len(c) >= 3]
+                if rings:
+                    rib.halo_paths.append("".join(rings))
+        if rib.raster_alpha.max() > .22:
+            delta = radius[:, None]*normal
+            poly = np.rint(np.concatenate((pts+delta, (pts-delta)[::-1]))).astype(np.int32)
+            cv2.fillPoly(z, [poly], depth)
+
+
+def _stroke_svg(stroke_plan, style_name, paper_rgb, svg_mode, *, paper=True):
     w_str = str(int(stroke_plan.width))
     h_str = str(int(stroke_plan.height))
     svg_el = ET.Element(
@@ -694,16 +754,17 @@ def export_layered_npr_svg(
             "viewBox": f"0 0 {w_str} {h_str}",
             "data-scene": str(stroke_plan.scene_name),
             "data-view": str(stroke_plan.view_name),
-            "data-style": str(style_spec.name),
+            "data-style": str(style_name),
         },
     )
 
-    paper_hex = _rgb_to_hex(style_spec.paper_rgb)
-    ET.SubElement(
-        svg_el,
-        "rect",
-        attrib={"id": "PAPER_BACKGROUND", "x": "0", "y": "0", "width": w_str, "height": h_str, "fill": paper_hex},
-    )
+    paper_hex = _rgb_to_hex(paper_rgb)
+    if paper:
+        ET.SubElement(
+            svg_el,
+            "rect",
+            attrib={"id": "PAPER_BACKGROUND", "x": "0", "y": "0", "width": w_str, "height": h_str, "fill": paper_hex},
+        )
 
     def provenance(rib):
         attributes = {
@@ -730,7 +791,9 @@ def export_layered_npr_svg(
     coverage = {} if svg_mode == "hybrid_raster" else None
     # Standalone plans may not have passed through the compositor yet. Reuse
     # its depth tests instead of erasing co-depth intersections with paper.
-    if coverage is not None or any(r.halo_width_px and r.halo_paths is None for r in ribbons):
+    if stroke_plan.h11_detail_mode:
+        _vector_halos(stroke_plan, ribbons)
+    elif coverage is not None or any(r.halo_width_px and r.halo_paths is None for r in ribbons):
         white = np.ones((stroke_plan.height, stroke_plan.width, 3), np.float32)
         render_personalized_npr_from_plan(
             white, stroke_plan, stroke_plan.pixel_scale, supersample=ss, _coverage_paths=coverage
@@ -793,15 +856,7 @@ def export_layered_npr_svg(
             for band in coverage.get(id(rib), ()):
                 ET.SubElement(group, "path", {**attributes, **band})
 
-    xml_bytes = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(svg_el, encoding="utf-8")
-    tmp = NamedTemporaryFile(dir=dest.parent, delete=False)
-    try:
-        with tmp:
-            tmp.write(xml_bytes + b"\n")
-        os.replace(tmp.name, dest)
-    finally:
-        Path(tmp.name).unlink(missing_ok=True)
-    return dest
+    return svg_el
 
 
 class PersonalizedNPRSceneSession:
@@ -835,7 +890,8 @@ class PersonalizedNPRSceneSession:
         foreground_support_net = net if hybrid_image_space else None
         if hybrid_image_space:
             net, self.backbone_prune_stats = prune_network_to_g1_g2_backbone(
-                net, p_med=net.metadata.get("median_pixel_scale"))
+                net, p_med=net.metadata.get("median_pixel_scale"),
+                promote_architectural_frames=self.image_space_config.promote_architectural_frames)
             enable_sh_underpainting = True
             # The renderer owns a network-specific core tree and scale calibration.
             if hor_renderer is not None:
@@ -969,7 +1025,9 @@ class PersonalizedNPRSceneSession:
         """Reuse the projection and extraction across styles sharing the rendered buffers."""
         key = self._is_cache_key
         same_geometry = key is not None and key[0] is geom_buf and key[1] is view
-        if same_geometry and key[2] is sh_rgb_buf and key[3] == self.image_space_config.selection_mode:
+        config_key = (self.image_space_config.selection_mode, self.image_space_config.h11_detail_mode,
+                      self.image_space_config.soft_detail_gain)
+        if same_geometry and key[2] is sh_rgb_buf and key[3] == config_key:
             return self._is_cache_result
         if not same_geometry:
             horizons = []
@@ -996,7 +1054,7 @@ class PersonalizedNPRSceneSession:
             view, geom_buf, sh_rgb_buf, lines, self.hr, config=self.image_space_config,
             temporal_state=self._temporal_state)
         self._is_backbone_lines, self._is_horizons = lines, horizons
-        self._is_cache_key = (geom_buf, view, sh_rgb_buf, self.image_space_config.selection_mode)
+        self._is_cache_key = (geom_buf, view, sh_rgb_buf, config_key)
         self._is_cache_result = result
         return result
 

@@ -500,6 +500,7 @@ def purify_fragmented_curve_network(
     p_med: float,
     *,
     guides: CurveNetwork3D | None = None,
+    observation_only: bool = False,
     band_radius_px: float = 2.1,
     tube_radius_p: float = 2.25,
     min_unclaimed_p: float = 4.6,
@@ -513,8 +514,8 @@ def purify_fragmented_curve_network(
         return net, {"before_curves": 0, "after_curves": 0}
 
     profiles = _profile_all_curves(net, evidence, p_med)
-    apertures = _extract_planar_apertures_from_guides(guides, p_med)
-    shells = _extract_revolution_shells_from_guides(guides, p_med)
+    apertures = [] if observation_only else _extract_planar_apertures_from_guides(guides, p_med)
+    shells = [] if observation_only else _extract_revolution_shells_from_guides(guides, p_med)
 
     retired_contradiction: list[int] = []
     retired_patch_clutter: list[int] = []
@@ -827,14 +828,15 @@ def purify_fragmented_curve_network(
     # =========================================================================
     # Step D: Fuse collinear LINE_3D pairs exposed after micro-barb removal
     # =========================================================================
-    fused_pairs = _fuse_post_purification_collinear_lines(net, p_med)
+    fused_pairs = 0 if observation_only else _fuse_post_purification_collinear_lines(net, p_med)
 
     # Prune orphaned nodes with degree == 0
     net.rebuild_node_incidence()
     for nid in [k for k, nd in net.nodes.items() if len(nd.incident) == 0]:
         del net.nodes[nid]
 
-    _stitch_context(net, p_med)
+    if not observation_only:
+        _stitch_context(net, p_med)
     surviving = {i: [i] for i in net.curves}
     net.coaxial_families = remap_members(net.coaxial_families, surviving)
     net.planar_patches = remap_members(net.planar_patches, surviving)
@@ -1376,3 +1378,66 @@ def _install_observation_fitted_guides(
     return {"source_intervals_preserved": preserved, "installed_guides": installed, "observation_deformed_guides": installed,
             "scaffold_retained_guides": 0, "rejected_runs": rejected, "candidate_runs": len(runs),
             "incomplete_structures": incomplete, "proposed_guides": len(templates), "guides_with_support": len(old_to_new)}
+
+
+def purify_observed_stage6(net_in, bundle, evaluator, *, detail_evaluator=None):
+    """Purify an annotated base network before Cole grading, without creating guides."""
+    from .cole_line_taxonomy import _validate_training_only_views
+    from .observed_track_refinement import refine_observation_tracks
+
+    if bundle.eval_views or not bundle.train_views:
+        raise ValueError("Stage 6 requires a training-only bundle")
+    cameras = {v.view_name: v for v in bundle.train_views}
+    if len(cameras) != len(bundle.train_views):
+        raise ValueError("Duplicate training camera")
+    if detail_evaluator is None:
+        detail_evaluator = evaluator
+    for ev in (evaluator, detail_evaluator):
+        _validate_training_only_views(bundle, ev)
+        if not ev.views or len({v.view_name for v in ev.views}) != len(ev.views):
+            raise ValueError("Expected unique training observations")
+        for view in ev.views:
+            original = cameras[view.view_name]
+            if not np.array_equal(original.w2c, view.w2c) or any(
+                    getattr(view, k) != getattr(original, k) for k in ("width", "height", "fx", "fy", "cx", "cy")):
+                raise ValueError("Mismatched training calibration")
+    if any(is_certified_structural_anchor(c) for c in net_in.curves.values()):
+        raise ValueError("Expected the pre-canonical base network")
+    p = bundle.median_pixel_scale
+    evidence = CanonicalDetailEvidence(detail_evaluator, pixel_scale=p)
+    net = copy.deepcopy(net_in)
+    tracks = refine_observation_tracks(net, evidence, p, allow_partial=True, observation_only=True)
+    result, purification = purify_fragmented_curve_network(net, evidence, p, observation_only=True)
+    stats = dict(before_curves=len(net_in.curves), after_curves=len(result.curves),
+                 guide_installation={"installed_guides": 0}, track_refinement=tracks,
+                 purification=purification, train_views=list(cameras), eval_camera_count=0)
+    result.metadata["observed_stage6"] = stats
+    return result, stats
+
+
+def grade_observed_stage6(net, bundle, evaluator, *, detail_evaluator):
+    """Recompute ribbons, visibility and Cole grades on the purified network."""
+    from .cole_line_taxonomy import _validate_training_only_views, classify_cole_line_categories, summarize_cole_grades
+    from .g1_boundary_optimizer import optimize_g1_outer_boundaries
+    from .g2_wireframe_optimizer import optimize_g2_structural_wireframe
+    from .g3_sculptural_optimizer import optimize_g3_sculptural_curves
+    from .g4_g5_detail_optimizer import optimize_g4_g5_detail_tiers
+    from .horizon_decoupling import decouple_static_vs_horizon_curves
+    from .ribbon_geometry import SurfaceRibbonEstimator
+
+    if bundle.eval_views:
+        raise ValueError("Cole grading requires training views only")
+    for ev in (evaluator, detail_evaluator):
+        _validate_training_only_views(bundle, ev)
+    device = evaluator.device
+    SurfaceRibbonEstimator(bundle=bundle, evaluator=evaluator, device=device).annotate_network_ribbons(net)
+    decouple_static_vs_horizon_curves(net, bundle, evaluator, device)
+    stats = classify_cole_line_categories(net, bundle, evaluator, device, detail_evaluator=detail_evaluator)
+    stats["g1_boundary_optimization"] = optimize_g1_outer_boundaries(net, bundle, evaluator, device)
+    for key, optimize in (("g2_wireframe", optimize_g2_structural_wireframe),
+                          ("g3_sculptural", optimize_g3_sculptural_curves),
+                          ("g4_g5_detail", optimize_g4_g5_detail_tiers)):
+        stats[key + "_optimization"] = optimize(net, bundle, evaluator, device, detail_evaluator=detail_evaluator)
+    stats.update(summarize_cole_grades(net))
+    net.metadata["cole_line_taxonomy"] = stats
+    return net

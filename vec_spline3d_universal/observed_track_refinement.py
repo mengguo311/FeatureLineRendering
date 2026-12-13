@@ -360,7 +360,7 @@ def _edit_receipt(proposal, gain, votes):
             "mean_training_rgb_error_improvement_camera_px": gain, "minimum_common_training_views": votes}
 
 
-def refine_observation_tracks(net, evidence, scale, *, allow_partial=False):
+def refine_observation_tracks(net, evidence, scale, *, allow_partial=False, observation_only=False):
     """Modify only fully reverified intervals and repair observable short continuations."""
     samples = _samples(net, scale)
     stats = {"sampled_sources": len(samples), "fully_supported_sources": 0, "supported_shared_links": 0,
@@ -404,7 +404,7 @@ def refine_observation_tracks(net, evidence, scale, *, allow_partial=False):
         stats["multi_source_tracks"] += len(path) > 1
         assembled = np.concatenate([samples[cid].points[::-1 if end else 1] for cid, end in path])
         keep = np.r_[True, np.linalg.norm(np.diff(assembled, axis=0), axis=1) > 1.e-7*scale]
-        prior = estimate_track_reference(assembled[keep], scale)
+        prior = estimate_track_reference(assembled[keep], scale, observation_only=observation_only)
         if prior is None:
             continue
         kind, coords = prior
@@ -424,7 +424,7 @@ def refine_observation_tracks(net, evidence, scale, *, allow_partial=False):
                 proposals.append(_Replacement(cid, kind, len(path), s.region, (0., 1.), *fit))
     for cid, run in partial:
         s = samples[cid]
-        prior = estimate_track_reference(s.points[run], scale)
+        prior = estimate_track_reference(s.points[run], scale, observation_only=observation_only)
         if prior is None:
             continue
         kind, ref = prior

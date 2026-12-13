@@ -153,6 +153,8 @@ class ViewStrokePlan:
     soft_detail_ribbons: list[VisibleStrokeRibbon] = field(default_factory=list)
     supersample: int = 3
     pixel_scale: float = 0.
+    h11_detail_mode: bool = False
+    paper_rgb: tuple[float, float, float] = (1., 1., 1.)
 
 
 def _deterministic_phase(chain_id: int, pts: np.ndarray) -> float:
@@ -1012,10 +1014,13 @@ def evaluate_view_stroke_plan(
             if style_spec.underpaint_mode == "blueprint_dark":
                 plan.soft_detail_style_rgb = (.58, .86, 1.)
                 plan.soft_detail_opacity = .88
+            plan.h11_detail_mode = getattr(image_space_result, "h11_detail_mode", False)
+            plan.paper_rgb = style_spec.paper_rgb
             plan.soft_detail_ribbons = vectorize_soft_detail_ink(
                 plan.soft_detail_ink, plan.soft_detail_depth, plan.soft_detail_dark_rgb,
                 style_rgb=plan.soft_detail_style_rgb, opacity=plan.soft_detail_opacity,
-                paper_tint=plan.soft_detail_paper_tint)
+                paper_tint=plan.soft_detail_paper_tint, oriented=plan.h11_detail_mode,
+                confidence=getattr(image_space_result, "soft_detail_geometry", None))
     is_dense_net = len(chains) >= 1200
     p_med = cues.p_med
     R, t = view.w2c[:3, :3], view.w2c[:3, 3]

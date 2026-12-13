@@ -106,7 +106,7 @@ def _estimate_arc(relative, axes, scene_progress, noise, line_error):
     return frame, center, bounds, radius
 
 
-def estimate_track_reference(points: np.ndarray, scale: float) -> tuple[str, np.ndarray] | None:
+def estimate_track_reference(points: np.ndarray, scale: float, *, observation_only=False) -> tuple[str, np.ndarray] | None:
     """Estimate an optional primitive family and finite guiding samples.
 
     Points must follow one observed path in order. The output is registered
@@ -128,6 +128,24 @@ def estimate_track_reference(points: np.ndarray, scale: float) -> tuple[str, np.
     keep = np.r_[True, steps > 1.e-7]
     if distance[-1] < 3.8 or np.count_nonzero(keep) < 5 or np.max(steps) > max(4., 3.8*np.median(steps[keep[1:]])):
         return None
+
+    if observation_only:
+        # Robust local linear regression in observed arc length, with no family selection.
+        x = normalized[keep]
+        d = distance[keep]
+        h = max(1.1, 1.35 * np.median(np.diff(d)))
+        delta = (d[None, :] - d[:, None]) / h
+        kernel = np.exp(-.5 * delta**2)
+        weight = kernel
+        for _ in range(2):
+            a, b, c = [(weight * delta**k).sum(1, keepdims=True) for k in range(3)]
+            fit = (weight * (c - delta*b)) @ x / np.maximum(a*c - b*b, 1e-12)
+            residual = np.linalg.norm(fit - x, axis=1)
+            weight = kernel / (1 + (residual / max(.12, 2*np.median(residual)))**2)
+        shift = fit - x
+        shift *= np.minimum(1., .45 / np.maximum(np.linalg.norm(shift, axis=1), 1e-8))[:, None]
+        shift[[0, -1]] = 0
+        return "LOCAL", path + scale * shift[np.cumsum(keep)-1]
 
     grid, smooth, noise = _smooth_track(normalized[keep], distance[keep])
     arc_length = np.r_[0., np.cumsum(np.linalg.norm(np.diff(smooth, axis=0), axis=1))]

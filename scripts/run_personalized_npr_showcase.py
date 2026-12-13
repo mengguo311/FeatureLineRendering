@@ -36,7 +36,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from scripts.run_canonical_shape_experiment import _load_cached_training_rgb_edges, _load_scene_and_base_network
 from scripts.run_three_directions_experiment import _atomic_merge_summary_json, _restore_annotated_network
-from vec_spline3d_universal.canonical_shape_optimizer import optimize_canonical_standard_shapes
+from vec_spline3d_universal.fragment_purifier import purify_observed_stage6, grade_observed_stage6
+from vec_spline3d_universal.image_space_line_layer import ImageSpaceLineConfig
 from vec_spline3d_universal.cole_line_taxonomy import resolve_artist_filter
 from vec_spline3d_universal.multimodal_data import MultiModalSceneBundle, MultiModalView
 from vec_spline3d_universal.npr_layered_renderer import (
@@ -90,24 +91,40 @@ def _fit_observed_stage6(
     *,
     geometry: str,
 ) -> tuple[CurveNetwork3D, dict[str, Any]]:
-    # Validate the original images against the full split before discarding held views.
+    if geometry == "observed":
+        if bundle.eval_views:
+            raise ValueError("Load Stage 6 with training_only=True")
+        # The H11 workflow only reads the training archives.
+        for v in bundle.train_views:
+            filename = v.view_name + ".npz"
+            if not any((root / filename).is_file() for root in (
+                    training_edge_cache / sc, training_edge_cache,
+                    PROJECT_ROOT / "outputs" / "cache_training_rgb_edges" / sc)):
+                raise FileNotFoundError(filename)
     training_rgb = _load_cached_training_rgb_edges(training_edge_cache, sc, bundle)
     train_bundle = replace(bundle, eval_views=[])
     evaluator = GPUViewFieldEvaluator(train_bundle.train_views, device=device)
     source = _restore_annotated_network(base_pkg, train_bundle, evaluator, device)
     evidence = GPUViewFieldEvaluator(training_rgb, device=device)
-    options = (
-        {"purified_shapes": True, "pre_g1_save_dir": output_pkg.parent / "stage6_network_pre_g1"}
-        if geometry == "purified"
-        else ({"balanced_shapes": True} if geometry == "balanced" else {"soft_scaffold_track_partial": True})
-    )
-    net, stats = optimize_canonical_standard_shapes(
-        source, train_bundle, evaluator, detail_evaluator=evidence, **options,
-    )
+    if geometry == "observed":
+        net, stats = purify_observed_stage6(source, train_bundle, evaluator, detail_evaluator=evidence)
+        net.save_package(output_pkg.parent / "stage6_network_pre_g1", include_derived=False)
+        grade_observed_stage6(net, train_bundle, evaluator, detail_evaluator=evidence)
+    else:
+        from vec_spline3d_universal.canonical_shape_optimizer import optimize_canonical_standard_shapes
+
+        options = (
+            {"purified_shapes": True, "pre_g1_save_dir": output_pkg.parent / "stage6_network_pre_g1"}
+            if geometry == "purified"
+            else ({"balanced_shapes": True} if geometry == "balanced" else {"soft_scaffold_track_partial": True})
+        )
+        net, stats = optimize_canonical_standard_shapes(
+            source, train_bundle, evaluator, detail_evaluator=evidence, **options,
+        )
     net.save_package(output_pkg, include_derived=False)
     names = ("curve_network.json", "curve_controls.npz")
     receipt = {
-        "mode": geometry if geometry in ("balanced", "purified") else "track_first_partial",
+        "mode": geometry if geometry in ("balanced", "purified", "observed") else "track_first_partial",
         "source_package": str(base_pkg),
         "source_sha256": {name: sha256((base_pkg / name).read_bytes()).hexdigest() for name in names},
         "output_package": str(output_pkg),
@@ -130,7 +147,7 @@ def _fit_observed_stage6(
             "retired_interval_count": len(balanced["retired_receipts"]),
             "downweighted_curve_count": sum(weight < 1. for weight in balanced["ink_weights"].values()),
         }
-    elif geometry == "purified":
+    elif geometry in ("observed", "purified"):
         receipt["guide_installation"] = stats["guide_installation"]
         receipt["purification"] = stats["purification"]
     return net, receipt
@@ -396,23 +413,30 @@ def main() -> None:
     parser.add_argument("--scenes", nargs="+", default=list(ALL_SCENES), choices=list(ALL_SCENES))
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--skip-turntable", action="store_true")
-    parser.add_argument("--geometry", choices=("canonical", "track-first-partial", "balanced", "purified"), default="canonical",
-                        help="Use archived canonical, observed local, balanced Stage 6, or 3-pillar purified geometry.")
+    parser.add_argument("--geometry", choices=("observed", "canonical", "track-first-partial", "balanced", "purified"), default="observed",
+                        help="Use training-only H11 observations by default, or select a legacy geometry mode.")
     parser.add_argument("--training-edge-cache", type=Path,
                         help="Per-camera original RGB C2L50 archives, optionally grouped by scene.")
     parser.add_argument("--artifact-dir", type=Path, help="Directory for showcase figures.")
     parser.add_argument("--evaluate-geometry", action="store_true", help="Evaluate the frozen geometry on the held L5 views.")
     args = parser.parse_args()
+    h11 = args.geometry == "observed"
+    if h11 and args.evaluate_geometry:
+        parser.error("The observation-only showcase uses training views. Use the frozen audit for scoring.")
     observed_stage6 = args.geometry != "canonical"
-    if observed_stage6 and args.training_edge_cache is None:
+    if observed_stage6 and not h11 and args.training_edge_cache is None:
         parser.error(f"--geometry {args.geometry} requires --training-edge-cache")
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.cuda.set_device(device)
 
-    artifact_root = Path("/home/u00134/.gemini/antigravity/brain/879bd51a-3371-416f-9545-fc0432c7b4ee")
+    output_root = PROJECT_ROOT / "outputs"
+    if h11:
+        output_root = resolve_safe_path(output_root / "h11_audit" / "phase_a" / "showcase", [PROJECT_ROOT])
+    artifact_root = output_root / "figures"
     stage_suffix, title_geometry = {
+        "observed": ("_stage6_observed", "Observation-only Stage 6"),
         "canonical": ("", "Personalized NPR"),
         "track-first-partial": ("_stage6_local", "Local Stage 6 Geometry"),
         "balanced": ("_stage6_balanced", "Balanced Stage 6 Geometry"),
@@ -421,9 +445,10 @@ def main() -> None:
     if stage_suffix:
         artifact_root /= "npr" + stage_suffix
     art_dir = resolve_safe_path(args.artifact_dir or artifact_root)
+    if h11:
+        art_dir = resolve_safe_path(art_dir, [output_root])
     art_dir.mkdir(parents=True, exist_ok=True)
     variant = "personalized_npr" + stage_suffix
-    output_root = PROJECT_ROOT / "outputs"
     summary_json = resolve_safe_path(output_root / f"{variant.upper()}_SUMMARY.json")
 
     for sc in args.scenes:
@@ -432,11 +457,17 @@ def main() -> None:
         out_dir = resolve_safe_path(output_root / f"{variant}_{sc}")
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        bundle, base_pkg, crop_box = _load_scene_and_base_network(sc, device)
+        bundle, base_pkg, crop_box = _load_scene_and_base_network(sc, device, training_only=h11)
+        if h11:
+            crop_box = None
         assert bundle.surface_ply_path is not None
         geometry = None
         if observed_stage6:
-            net, geometry = _fit_observed_stage6(sc, bundle, base_pkg, args.training_edge_cache,
+            cache = args.training_edge_cache
+            if cache is None:
+                archive = PROJECT_ROOT / "outputs" / "PERSONALIZED_NPR_STAGE6_PURIFIED_SUMMARY.json"
+                cache = resolve_safe_path(json.loads(archive.read_text())["scenes"][sc]["geometry"]["training_edge_cache"])
+            net, geometry = _fit_observed_stage6(sc, bundle, base_pkg, cache,
                                                  out_dir / "stage6_network", device, geometry=args.geometry)
             track = geometry["track_refinement"]
             print(f"  [{sc}] Stage 6: {track['accepted_replacements']} replacements, {track['accepted_gaps']} gaps joined",
@@ -466,6 +497,8 @@ def main() -> None:
             train_views_for_orientation=bundle.train_views,
             device=device,
             enable_sh_underpainting=True,
+            hybrid_image_space=h11,
+            image_space_config=ImageSpaceLineConfig.h11() if h11 else None,
         )
         sess_init_s = round(time.time() - t_sess0, 3)
 
@@ -487,8 +520,8 @@ def main() -> None:
             )
             print(f"  [{sc}] Held L5 F1: {l5['f1_2_5px_pct']:.3f}%", flush=True)
 
-        # Primary held-out view
-        vw: MultiModalView = bundle.eval_views[0]
+        # Use the first training camera for observation-only previews.
+        vw: MultiModalView = bundle.train_views[0] if h11 else bundle.eval_views[0]
         geom_buf, sh_rgb = session.prepare_view_buffers(vw, bg_val=0.97)
 
         # Reference RGB strictly for Panel [1] split visual comparison
@@ -600,8 +633,7 @@ def main() -> None:
         s4_spec = base_arch.with_pure_line_paper("paper_grain")
         # Stage 5: + C6 3D-Locked Stippling on Pure Paper
         s5_spec = get_npr_style_preset("scientific_stipple_engraving")
-        # Stage 6: Full Surface-Coupled NPR (Arch Pen & Wash / Eastern Baimiao on ficus)
-        s6_spec = get_npr_style_preset("eastern_baimiao_ink" if sc == "ficus" else "arch_pen_wash")
+        s6_spec = base_arch
 
         ab_imgs = [base_u8]
         for sp_ab in (s2_spec, s3_spec, s4_spec, s5_spec, s6_spec):
@@ -629,7 +661,7 @@ def main() -> None:
 
         # 3) Optional 1-Shot Style Calibration & 6-Channel Mixer Demo on scan24 & ficus
         calib_fig_str = None
-        if sc in ("scan24", "ficus"):
+        if not h11 and sc in ("scan24", "ficus"):
             ex_sepia = _create_synthetic_reference_exemplar("bold_sepia_reed")
             ex_indigo = _create_synthetic_reference_exemplar("fine_indigo_grid")
             cal_sepia, diag_sepia = calibrate_style_from_reference_image(
@@ -685,8 +717,8 @@ def main() -> None:
 
         # 4) Smooth Multi-View Orbital Turntable GIF (Temporal Coherence Proof)
         gif_str = None
-        if sc in TURNTABLE_SCENES:
-            preset_tt = TURNTABLE_SCENES[sc]
+        if h11 or sc in TURNTABLE_SCENES:
+            preset_tt = "arch_pen_wash" if h11 else TURNTABLE_SCENES[sc]
             cand_gif = out_dir / f"npr_turntable_{sc}_{preset_tt}.gif"
             if not args.skip_turntable:
                 t_g0 = time.time()

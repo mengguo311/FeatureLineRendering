@@ -56,13 +56,34 @@ def _chains(mask):
 
 
 def vectorize_soft_detail_ink(
-    ink, depth=None, dark_rgb=None, *, style_rgb=(0.14, 0.14, 0.16), opacity=0.86, paper_tint=False
+    ink, depth=None, dark_rgb=None, *, style_rgb=(0.14, 0.14, 0.16), opacity=0.86, paper_tint=False,
+    oriented=False, normal_dir=None, confidence=None,
 ):
     """Fit subpixel centers and linear half-height crossings in one batched stencil."""
     from .npr_stroke_physics import VisibleStrokeRibbon
 
     if opacity <= 0.01:
         return []
+    if oriented:
+        from .detail_ink_calibration import calibrate_detail
+        from .oriented_detail_tracer import trace_oriented_ridges
+
+        data = trace_oriented_ridges(ink, depth, normal_dir, confidence, dark_rgb)
+        if data is None:
+            return []
+        color = detail_color(style_rgb, data["tint"], paper_tint)
+        rgb = np.broadcast_to(color, (len(data["uv"]), 3))
+        _, alpha, width = calibrate_detail(
+            data["peak"], data["coherence"], data["density"], rgb, data["width"],
+            geometry=data["geometry"], opacity=opacity)
+        return [
+            VisibleStrokeRibbon(-1-i, "MATERIAL_ALBEDO_EDGE", "IMAGE_SPACE_SOFT_DETAIL",
+                                "IS_SOFT_DETAIL", data["uv"][a:b], width[a:b], rgb[a:b],
+                                alpha[a:b], data["depth"][a:b], is_closed=bool(data["closed"][i]))
+            for i, (a, b) in enumerate(zip(data["starts"], data["ends"]+1))
+            if alpha[a:b].max() > .02
+        ]
+
     paths, xy = _chains(skeletonize(hysteresis(ink, 0.125, 0.215)))
     if not paths:
         return []
