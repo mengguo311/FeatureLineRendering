@@ -152,22 +152,31 @@ def _coverage(a, b, p, radius, angle):
     return mask
 
 
-def _refit(c, x, p, members):
+def _refit(c, x, p, members, *, spline_only: bool = False):
     normal_pts, normals = [], []
     for member in members:
         cn = member.ribbon.control_normals
         if len(cn) == len(member.control_points):
             normal_pts.extend(member.control_points)
             normals.extend(cn)
-    ctrl, q, m = fit_tls_line_3d(x, True, True)
-    kind, degree = "LINE_3D", 1
-    if q > .85*p or m > 1.65*p:
-        ctrl, q, m, meta = fit_orthogonal_circular_arc_3d(x, True, True)
-        kind, degree = "ARC_3D", 2
-        if not meta.get("valid") or q > .95*p or m > 1.85*p:
-            count = min(len(x), max(4, int(np.ceil(_lengths(x)[-1] / (4*p))) + 1))
-            ctrl, _, degree, _ = fit_clamped_bspline_to_polyline(x, count)
-            kind = "CUBIC_BSPLINE_3D"
+    if spline_only:
+        if len(x) < 4:
+            x = np.column_stack([np.interp(np.linspace(0, 1, 7), np.linspace(0, 1, len(x)), a) for a in x.T])
+        count = max(4, int(np.ceil(_lengths(x)[-1] / (4*p))) + 2)
+        ctrl, _, degree, _ = fit_clamped_bspline_to_polyline(x, count)
+        if degree != 3:
+            raise ValueError("Degenerate structural observations")
+        kind = "CUBIC_BSPLINE_3D"
+    else:
+        ctrl, q, m = fit_tls_line_3d(x, True, True)
+        kind, degree = "LINE_3D", 1
+        if q > .85*p or m > 1.65*p:
+            ctrl, q, m, meta = fit_orthogonal_circular_arc_3d(x, True, True)
+            kind, degree = "ARC_3D", 2
+            if not meta.get("valid") or q > .95*p or m > 1.85*p:
+                count = min(len(x), max(4, int(np.ceil(_lengths(x)[-1] / (4*p))) + 1))
+                ctrl, _, degree, _ = fit_clamped_bspline_to_polyline(x, count)
+                kind = "CUBIC_BSPLINE_3D"
     c.control_points = ctrl
     c.degree = degree
     c.primitive_type = kind
@@ -674,6 +683,7 @@ def optimize_g2_structural_wireframe(
     device: torch.device,
     *,
     detail_evaluator: GPUViewFieldEvaluator | None = None,
+    spline_only: bool = False,
 ) -> dict[str, Any]:
     """Consolidate structural creases in place and anchor free crease ends to contours."""
     _validate_training_only_views(bundle, evaluator)
@@ -695,27 +705,34 @@ def optimize_g2_structural_wireframe(
                            "retired_dangling_barbs", "demoted_g2_splinters_to_g5"), 0)
     changed, locked = set(), set()
     net.rebuild_node_incidence()
-    weights = {i: tr.s[-1] for i, tr in tracks.items()}
-    g1_index = _Index(boundary, stride=1)
-    _consolidate(net, tracks, boundary, g1_index, p, stats, changed, weights)
-    net.rebuild_node_incidence()
-    if len(tracks) >= 2:
-        fixed = {**boundary, **grades[G3]}
-        fixed.update((i, _Track(c, p)) for i, c in net.curves.items() if i not in tracks and i not in fixed)
-        _chain(net, tracks, ev, p, stats, changed, weights, fixed)
-    _consolidate_post_chain(net, tracks, boundary, g1_index, p, stats, weights)
-    net.rebuild_node_incidence()
-    hubs = _implicit_hubs(net, p)
-    locked.update((i, e) for tier in (tracks, grades[G3]) for i, tr in tier.items()
-                  for e in (0, 1) if tuple(tr.x[-e]) in hubs)
-    _corners(net, tracks, p, stats, changed, locked)
-    contacts = {}
-    _snap_ends(net, tracks, tracks, _Index(tracks), p, False, stats, changed, locked, contacts)
-    if boundary:
-        for sources in (tracks, grades[G3]):
-            _snap_ends(net, sources, boundary, g1_index, p, True, stats, changed, locked, contacts)
-    net.rebuild_node_incidence()
-    _prune_micro_strokes(net, tracks, boundary, p, ev, locked, contacts, stats)
+    if spline_only:
+        # Preserve certified curves and topology. Never infer new connections.
+        for i, tr in tracks.items():
+            if tr.c.primitive_type != "CUBIC_BSPLINE_3D" or tr.c.degree != 3:
+                _refit(tr.c, tr.x, p, [tr.c], spline_only=True)
+                changed.add(i)
+    else:
+        weights = {i: tr.s[-1] for i, tr in tracks.items()}
+        g1_index = _Index(boundary, stride=1)
+        _consolidate(net, tracks, boundary, g1_index, p, stats, changed, weights)
+        net.rebuild_node_incidence()
+        if len(tracks) >= 2:
+            fixed = {**boundary, **grades[G3]}
+            fixed.update((i, _Track(c, p)) for i, c in net.curves.items() if i not in tracks and i not in fixed)
+            _chain(net, tracks, ev, p, stats, changed, weights, fixed)
+        _consolidate_post_chain(net, tracks, boundary, g1_index, p, stats, weights)
+        net.rebuild_node_incidence()
+        hubs = _implicit_hubs(net, p)
+        locked.update((i, e) for tier in (tracks, grades[G3]) for i, tr in tier.items()
+                      for e in (0, 1) if tuple(tr.x[-e]) in hubs)
+        _corners(net, tracks, p, stats, changed, locked)
+        contacts = {}
+        _snap_ends(net, tracks, tracks, _Index(tracks), p, False, stats, changed, locked, contacts)
+        if boundary:
+            for sources in (tracks, grades[G3]):
+                _snap_ends(net, sources, boundary, g1_index, p, True, stats, changed, locked, contacts)
+        net.rebuild_node_incidence()
+        _prune_micro_strokes(net, tracks, boundary, p, ev, locked, contacts, stats)
     _refresh_carriers(net, changed)
     net.rebuild_node_incidence()
     major = 0

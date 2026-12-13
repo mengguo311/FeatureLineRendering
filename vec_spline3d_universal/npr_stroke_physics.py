@@ -436,7 +436,7 @@ def assemble_stroke_chains(
 
     # Legacy packages can infer smooth joins from nearby endpoints. Stage 6 track
     # refinement already records the validated joins in the network graph.
-    if not explicit_topology:
+    if not explicit_topology and not net.metadata.get("h12_field_mode"):
         unpaired_ends: list[tuple[int, int, np.ndarray]] = []
         for cid in sorted(net.curves.keys()):
             c = net.curves[cid]
@@ -1174,7 +1174,7 @@ def evaluate_view_stroke_plan(
         dark_rgb = dark_arr
         blum = blum_arr
 
-        if rule.overstroke_p > 0.0:
+        if rule.overstroke_p > 0.0 and ch.role != "H12_OBSERVED":
             pts, tan, binrm, nrm, arc_s, ao, dark_rgb, blum = _extend_chain_overstrokes(
                 pts, tan, binrm, nrm, arc_s, ao, dark_rgb, blum, ch, rule.overstroke_p * p_med, p_med
             )
@@ -1355,9 +1355,12 @@ def evaluate_view_stroke_plan(
             level_geom_scale = 0.85 + 0.30 * min(1.35, (ch.dihedral_deg / 90.0) ** 0.6)
 
         width = rule.width_px * level_geom_scale
-        if is_dense_net and ch.cole_category == "SHARP_CREASE":
-            width *= .72
         opacity = rule.opacity
+        if ch.role == "H12_OBSERVED" and ch.cole_category == "SHARP_CREASE":
+            width *= .80
+            opacity *= .86
+        elif is_dense_net and ch.cole_category == "SHARP_CREASE":
+            width *= .72
         if ch.role == "DYNAMIC_HORIZON":
             full_salience = .95 if ch.cole_category == "EXTERIOR_SILHOUETTE" else .89
             opacity *= min(1., ch.cole_salience / full_salience)
@@ -1499,6 +1502,13 @@ def evaluate_view_stroke_plan(
         if len(idx_vis) < 2:
             continue
 
+        # A newly visible observed span must survive a second frame before
+        # fading in. Zero records a pending sighting, never a drawable ribbon.
+        # Existing chains and the initial frame keep their normal visibility.
+        if static_temporal and has_prev and ch.role == "H12_OBSERVED" and ch.chain_id not in prev_alpha_map:
+            if np.any(active_mask[:-1] & active_mask[1:]):
+                next_alpha_map[ch.chain_id] = 0.
+            continue
         splits = np.where(np.diff(idx_vis) > 1)[0] + 1
         runs = np.split(idx_vis, splits)
         full_closed = ch.is_closed_loop and len(runs) == 1 and len(runs[0]) == len(pts)

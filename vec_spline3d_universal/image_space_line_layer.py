@@ -52,13 +52,16 @@ def _grade(curve):
 
 def prune_network_to_g1_g2_backbone(
     net: CurveNetwork3D, *, promote_architectural_frames: bool = True, p_med: float | None = None,
+    h12_field_mode: bool = False,
 ) -> tuple[CurveNetwork3D, dict[str, Any]]:
     """Rescue supported facade edges before pruning an independent network."""
     pruned = deepcopy(net)
     rescue = (promote_and_regularize_architectural_g2_frames(pruned, p_med)
-              if promote_architectural_frames and len(pruned.curves) >= 64 else None)
+              if not h12_field_mode and promote_architectural_frames and len(pruned.curves) >= 64 else None)
     kept = {k: c for k, c in pruned.curves.items()
-            if _grade(c) in G1_G2_BACKBONE_GRADES or is_certified_structural_anchor(c)}
+            if _grade(c) in G1_G2_BACKBONE_GRADES or is_certified_structural_anchor(c)
+            or (h12_field_mode and _grade(c) in COLE_GRADES[2:4]
+                and c.primitive_type == "CUBIC_BSPLINE_3D" and c.metadata.get("h12_persistent_detail") is True)}
     counts = Counter(_grade(c) for c in kept.values())
     removed = Counter(_grade(c) for k, c in pruned.curves.items() if k not in kept)
     pruned.curves = kept
@@ -110,6 +113,15 @@ class ImageSpaceLineConfig:
     h11_detail_mode: bool = False
     soft_detail_gain: float = 1.
     multimodal_detail: bool = True
+    h12_field_mode: bool = False
+    disable_chord_straightening: bool = False
+
+    @classmethod
+    def h12(cls):
+        return cls(selection_mode="verified", promote_architectural_frames=False, h11_detail_mode=True,
+                   multimodal_detail=True, h12_field_mode=True, disable_chord_straightening=True,
+                   enable_macro_backbone_mode=False, enable_bidirectional_snap=False,
+                   mutual_excl_radius_px=1., mutual_excl_rel_dz=.018)
 
     @classmethod
     def h11(cls):
@@ -227,44 +239,63 @@ def _backbone_samples(polylines, shape, for_welding=False):
             yield uv[inside], depth[inside]
         a, b = (uv[:-1], uv[1:]) if len(uv) > 1 else (uv, uv)
         za, zb = (depth[:-1], depth[1:]) if len(uv) > 1 else (depth, depth)
-        delta = b - a
-        lo, hi = np.zeros(len(a)), np.ones(len(a))
-        valid = np.isfinite(a + b).all(axis=1) & np.isfinite(za + zb) & (np.minimum(za, zb) > 0)
-        for axis, limit in enumerate((w, h)):
-            start, step = a[:, axis], delta[:, axis]
-            moving = step != 0
-            denom = np.where(moving, step, 1.)
-            lower, upper = (0., limit - 1.) if for_welding else (-0.499999, limit - 0.500001)
-            t0, t1 = (lower - start) / denom, (upper - start) / denom
-            lo = np.where(moving, np.maximum(lo, np.minimum(t0, t1)), lo)
-            hi = np.where(moving, np.minimum(hi, np.maximum(t0, t1)), hi)
-            valid &= moving | ((start >= lower) & (start <= upper))
-        seg = np.flatnonzero(valid & (lo <= hi))
-        span = hi[seg] - lo[seg]
-        if for_welding:
-            length = span * np.linalg.norm(delta[seg], axis=1)
-            long = length > 2.
-            seg, span = seg[long], span[long]
-            steps = np.ceil(length[long] / 1.5).astype(int)
-        else:
-            steps = np.ceil(span * np.abs(delta[seg]).max(axis=1)).astype(int)
-        count = steps + 1
-        index = np.repeat(seg, count)
-        offset = np.arange(len(index)) - np.repeat(np.cumsum(count) - count, count)
-        t = lo[index] + offset * np.repeat(span / np.maximum(steps, 1), count)
-        screen_uv = a[index] + t[:, None] * delta[index]
-        if for_welding:
-            # Reciprocal depth interpolates linearly along a perspective-projected segment.
-            yield screen_uv, 1. / ((1. - t) / za[index] + t / zb[index])
-        else:
-            yield screen_uv, za[index] + t * (zb[index] - za[index])
+        yield from _sample_segments(a, b, za, zb, shape, for_welding)
+
+
+def _sample_segments(a, b, za, zb, shape, for_welding=False):
+    h, w = shape
+    delta = b - a
+    lo, hi = np.zeros(len(a)), np.ones(len(a))
+    valid = np.isfinite(a + b).all(axis=1) & np.isfinite(za + zb) & (np.minimum(za, zb) > 0)
+    for axis, limit in enumerate((w, h)):
+        start, step = a[:, axis], delta[:, axis]
+        moving = step != 0
+        denom = np.where(moving, step, 1.)
+        lower, upper = (0., limit - 1.) if for_welding else (-0.499999, limit - 0.500001)
+        t0, t1 = (lower - start) / denom, (upper - start) / denom
+        lo = np.where(moving, np.maximum(lo, np.minimum(t0, t1)), lo)
+        hi = np.where(moving, np.minimum(hi, np.maximum(t0, t1)), hi)
+        valid &= moving | ((start >= lower) & (start <= upper))
+    seg = np.flatnonzero(valid & (lo <= hi))
+    span = hi[seg] - lo[seg]
+    if for_welding:
+        length = span * np.linalg.norm(delta[seg], axis=1)
+        long = length > 2.
+        seg, span = seg[long], span[long]
+        steps = np.ceil(length[long] / 1.5).astype(int)
+    else:
+        steps = np.ceil(span * np.abs(delta[seg]).max(axis=1)).astype(int)
+    count = steps + 1
+    index = np.repeat(seg, count)
+    offset = np.arange(len(index)) - np.repeat(np.cumsum(count) - count, count)
+    t = lo[index] + offset * np.repeat(span / np.maximum(steps, 1), count)
+    screen_uv = a[index] + t[:, None] * delta[index]
+    if for_welding:
+        # Reciprocal depth interpolates linearly along a perspective-projected segment.
+        yield screen_uv, 1. / ((1. - t) / za[index] + t / zb[index])
+    else:
+        yield screen_uv, za[index] + t * (zb[index] - za[index])
 
 
 def _raster_depth(polylines, shape):
     buf = np.full(shape, np.inf, np.float32)
-    for uv, depth in _backbone_samples(polylines, shape):
-        x, y = np.rint(uv).astype(int).T
-        np.minimum.at(buf, (y, x), depth)
+    # Clip all spans in one batch. Never connect the end of a polyline
+    # to the next start. A lone visible vertex owns one degenerate segment.
+    lines = [(uv, z) for uv, z in polylines if len(uv)]
+    if lines:
+        sizes = np.array([len(uv) for uv, _ in lines])
+        points = np.concatenate([uv for uv, _ in lines]).astype(float, copy=False)
+        depths = np.concatenate([z for _, z in lines]).astype(float, copy=False)
+        ends = sizes.cumsum()-1
+        start = np.ones(len(points), bool)
+        start[ends[sizes > 1]] = False
+        left = np.flatnonzero(start)
+        right = np.arange(len(points))+1
+        right[ends] = ends
+        right = right[left]
+        for uv, depth in _sample_segments(points[left], points[right], depths[left], depths[right], shape):
+            x, y = np.rint(uv).astype(int).T
+            np.minimum.at(buf, (y, x), depth)
     return np.isfinite(buf), buf
 
 
@@ -622,6 +653,9 @@ def _keep_dense_curve(curve, shape, attached):
 
 def drawable_backbone(net, hr, cfg):
     """Select static drawing geometry once, using only the training network and scale."""
+    if cfg.h12_field_mode:
+        # H12 already performed tube NMS before assigning explicit topology.
+        return net
     selected = _macro_backbone(net, hr, cfg)
     if not cfg.enable_backbone_dedup_purify or hr is None or not selected.curves:
         return selected
@@ -642,7 +676,7 @@ def drawable_backbone(net, hr, cfg):
         if k not in kept:
             continue
         s = shapes[k]
-        if (curve.primitive_type == "CUBIC_BSPLINE_3D" and not s.protected
+        if (not cfg.disable_chord_straightening and curve.primitive_type == "CUBIC_BSPLINE_3D" and not s.protected
                 and s.length >= 18. and s.tort <= 1.07 and (s.flips or s.turn >= 40.)
                 and s.deviation <= min(3., .032 * s.length / s.tort)):
             curve = replace(curve, control_points=np.linspace(s.points[0], s.points[-1],
@@ -1018,6 +1052,7 @@ def extract_depth_coupled_image_space_lines(
     *,
     config: ImageSpaceLineConfig | None = None,
     temporal_state: TemporalImageSpaceState | None = None,
+    detail_prior=None,
 ) -> ImageSpaceLineLayerResult:
     """Extract surface-coupled strokes using only camera calibration and rendered buffers."""
     cfg = config or ImageSpaceLineConfig()
@@ -1031,6 +1066,15 @@ def extract_depth_coupled_image_space_lines(
     fg_z = minimum_filter(np.where(valid, depth, np.inf), 7)
     lifted = np.where((geom.depth_jump >= cfg.depth_jump_weak) & np.isfinite(fg_z), fg_z, depth)
     core = _core(view, lifted, valid, hr, cfg)
+    if cfg.h12_field_mode and detail_prior is not None:
+        # Thinning can disconnect a thin appendage from the foreground hull.
+        # A local cluster of visible surfels can restore eligibility. The
+        # detectors still need to measure a ridge in this view to draw it.
+        support = detail_prior[0]
+        cluster = cv2.boxFilter(support, -1, (7, 7)) > .15
+        supported = cv2.dilate((cluster & (support > .55)).astype(np.uint8),
+                               np.ones((7, 7), np.uint8))
+        core |= valid & (supported != 0)
     coverage, backbone_z = _raster_depth(backbone_polylines, shape)
     paths: list[_StrokePath] = []
     stats = {layer.lower() + "_count": 0 for layer in _CATEGORIES}
@@ -1251,20 +1295,31 @@ def extract_depth_coupled_image_space_lines(
             raw_soft_ink, result.soft_detail_dark_rgb, step_n = detail_job.result()
             from .surface_detail_cues import fuse_detail
             field = fuse_detail(rgb, getattr(geom, "dc_rgb", None), raw_soft_ink, step_n, surface,
-                                result.soft_detail_geometry)
+                                result.soft_detail_geometry, prior=detail_prior)
             raw_soft_ink = field.fused_ink
             result.tangent_xy = field.tangent_xy
             result.detail_confidence = field.detail_confidence
             result.detail_kind = field.detail_kind
             result.specular_gain = field.specular_gain
         if warp is not None and temporal_state.prev_soft_ink is not None:
-            raw_soft_ink = blend(raw_soft_ink, temporal_state.prev_soft_ink).astype(np.float32)
+            if cfg.h12_field_mode:
+                # Preserve history at a measured ridge, and discard it at
+                # disocclusions or where the current view supplies no signal.
+                history = _sample(temporal_state.prev_soft_ink, *warp)
+                mix = np.where(valid_warp, .65*np.clip(raw_soft_ink/.065, 0., 1.), 0.)
+                raw_soft_ink += mix*(history-raw_soft_ink)
+            else:
+                raw_soft_ink = blend(raw_soft_ink, temporal_state.prev_soft_ink).astype(np.float32)
         core_soft = cv2.GaussianBlur((core & (geom.alpha > .48)).astype(np.float32), (0, 0), .7)
         soft_ink = raw_soft_ink * core_soft
         stats["raw_detail_px"] = int((raw_soft_ink >= cfg.soft_detail_eval_thresh).sum())
         stats["foreground_detail_px"] = int((soft_ink >= cfg.soft_detail_eval_thresh).sum())
         if coverage.any():
             t = np.clip((distance - .9) / 1.7, 0., 1.).astype(np.float32)
+            if cfg.h12_field_mode:
+                # Hard strokes already exclude duplicates. Keep the soft ridge
+                # connected as a short static span enters or leaves visibility.
+                t = np.where(skirt, t, .76 + .24*np.minimum(distance/1.6, 1.)).astype(np.float32)
             soft_ink *= np.where(same_depth | skirt, t * t * (3. - 2. * t), 1.)
         if cfg.soft_detail_gain != 1.:
             soft_ink = np.clip(soft_ink * cfg.soft_detail_gain, 0., 1.)

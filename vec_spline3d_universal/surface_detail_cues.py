@@ -128,7 +128,7 @@ def _groove_retain(rgb, groove, groove_n, step, step_n):
     return 1. - aligned * _ramp(winner, .10, .32) * _ramp(winner/(step+.001), .25, .50)
 
 
-def fuse_detail(full_rgb, dc_rgb, step, step_normal, geometry, step_confidence=None):
+def fuse_detail(full_rgb, dc_rgb, step, step_normal, geometry, step_confidence=None, *, prior=None):
     """Add independent creases and narrow grooves to the calibrated RGB field."""
     g = geometry
     physical_corrob = np.maximum(g.fold_corrob, g.cliff)
@@ -170,4 +170,15 @@ def fuse_detail(full_rgb, dc_rgb, step, step_normal, geometry, step_confidence=N
     valley = (g.sign < 0) & (fold >= g.cliff)
     kinds = dict(geom_ridge=crease*(~valley), geom_valley=crease*valley,
                  photo_groove=groove, photo_step=step)
+    if prior is not None:
+        strength, axis = prior
+        # Only amplify measured ridges. Antipodal tangents describe the same line.
+        cosine = _dot(tangent, axis)
+        agreement = _ramp(abs(cosine), np.float32(np.cos(np.deg2rad(30))), .97)
+        support = strength * agreement * _ramp(ink, .025, .105)
+        weak = 1.-_ramp(ink, .20, .48)
+        transient = weak*(1.-_ramp(physical_corrob, .02, .2))*(1.-support)
+        ink = ink*(1.-.035*transient + .72*weak*support)
+        tangent = _unit(tangent + (.55*weak*support*np.sign(cosine))[..., None]*axis)
+        confidence = np.maximum(confidence, support)
     return DetailField(ink, tangent, confidence, kinds, gain)

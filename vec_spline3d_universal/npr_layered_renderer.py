@@ -875,12 +875,23 @@ class PersonalizedNPRSceneSession:
         enable_sh_underpainting: bool = True,
         hybrid_image_space: bool = False,
         image_space_config: ImageSpaceLineConfig | None = None,
+        detail_field=None,
     ) -> None:
         self._temporal_state: TemporalImageSpaceState | None = None
         self._alpha_input_frame = None
         self._weight_frame = None
         self.hybrid_image_space = hybrid_image_space
         self.image_space_config = image_space_config or ImageSpaceLineConfig()
+        self.detail_projector = None
+        if detail_field is not None:
+            from .detail_surfel_projection import DetailSurfelProjector
+            from .multiview_detail_field import training_hash
+            digest = training_hash(train_views_for_orientation)
+            if detail_field.training_camera_hash != digest or net.metadata.get("training_camera_hash") != digest:
+                raise ValueError("Training camera manifest mismatch")
+            if not hybrid_image_space or not self.image_space_config.h12_field_mode:
+                raise ValueError("A detail field requires H12 hybrid mode")
+            self.detail_projector = DetailSurfelProjector(detail_field, device)
         self.backbone_prune_stats = None
         self._is_cache_key = None
         self._is_cache_result: ImageSpaceLineLayerResult | None = None
@@ -891,6 +902,7 @@ class PersonalizedNPRSceneSession:
         if hybrid_image_space:
             net, self.backbone_prune_stats = prune_network_to_g1_g2_backbone(
                 net, p_med=net.metadata.get("median_pixel_scale"),
+                h12_field_mode=self.image_space_config.h12_field_mode,
                 promote_architectural_frames=self.image_space_config.promote_architectural_frames)
             enable_sh_underpainting = True
             # The renderer owns a network-specific core tree and scale calibration.
@@ -1052,6 +1064,7 @@ class PersonalizedNPRSceneSession:
             lines, horizons = self._is_backbone_lines, self._is_horizons
         result = extract_depth_coupled_image_space_lines(
             view, geom_buf, sh_rgb_buf, lines, self.hr, config=self.image_space_config,
+            detail_prior=self.detail_projector.project(view, geom_buf) if self.detail_projector else None,
             temporal_state=self._temporal_state)
         self._is_backbone_lines, self._is_horizons = lines, horizons
         self._is_cache_key = (geom_buf, view, sh_rgb_buf, config_key)

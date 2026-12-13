@@ -36,6 +36,7 @@ from vec_spline3d_universal.image_space_line_layer import (
     ImageSpaceLineConfig, _get_c2l50_boundary, rasterize_image_space_strokes_mask,
 )
 from vec_spline3d_universal.image_space_selection import SELECTION_MODES
+from vec_spline3d_universal.multiview_detail_field import MultiviewDetailField
 from vec_spline3d_universal.npr_layered_renderer import (
     PersonalizedNPRSceneSession, export_layered_npr_svg, plan_ink_mask, render_plan_ink,
 )
@@ -257,27 +258,36 @@ def _turntable(sc, art_dir, sess, camera, train_views):
 
 
 def _run_scene(sc, device, art_dir, turntable, turntable_only=False, reference_dir=None, graded_root=OUTPUTS,
-               selection_mode="h7", h11_detail=False):
+               selection_mode="h7", h11_detail=False, h12_detail=False):
     bundle, _, crop = _load_scene_and_base_network(sc, device)
     if not bundle.eval_views:
         raise ValueError(f"{sc} has no held-out views")
-    net = CurveNetwork3D.load_package(graded_root / f"cole_2008_graded_{sc}" / "graded_network")
-    cfg = ImageSpaceLineConfig.h11() if h11_detail else ImageSpaceLineConfig(selection_mode=selection_mode)
+    scene_root = graded_root / f"cole_2008_graded_{sc}"
+    net = CurveNetwork3D.load_package(scene_root / "graded_network")
+    field = MultiviewDetailField.load(scene_root / "detail_field") if h12_detail else None
+    if h12_detail:
+        cfg = ImageSpaceLineConfig.h12()
+    elif h11_detail:
+        cfg = ImageSpaceLineConfig.h11()
+    else:
+        cfg = ImageSpaceLineConfig(selection_mode=selection_mode)
     sess = PersonalizedNPRSceneSession(net, bundle.surface_ply_path, bundle.train_views, device,
-                                       hybrid_image_space=True, image_space_config=cfg)
+                                       hybrid_image_space=True, image_space_config=cfg, detail_field=field)
     if turntable_only:
         path, stability = _turntable(sc, art_dir, sess, _render_camera(bundle.eval_views[0]), bundle.train_views)
         _atomic_merge_summary_json(art_dir / "turntable_stability.json", sc,
                                    {"turntable": path, "turntable_stability": stability,
-                                    "selection_mode": cfg.selection_mode, "h11_detail": bool(h11_detail)})
+                                    "selection_mode": cfg.selection_mode, "h11_detail": bool(h11_detail),
+                                    "h12_detail": bool(h12_detail)})
         return
     run_root = OUTPUTS if art_dir == ARTIFACT_DIR else art_dir
     out_dir = resolve_safe_path(run_root / f"hybrid_3d_is_{sc}")
     out_dir.mkdir(parents=True, exist_ok=True)
     scores = defaultdict(list)
     extraction = defaultdict(list)
-    record = {"selection_mode": cfg.selection_mode, "h11_detail": bool(h11_detail),
-              "held_views_in_extraction": 0, "held_view_count": len(bundle.eval_views),
+    record = {"selection_mode": cfg.selection_mode, "h11_detail": bool(h11_detail or h12_detail),
+              "h12_detail": bool(h12_detail), "held_views_in_extraction": 0,
+              "held_view_count": len(bundle.eval_views),
               "primary_view": bundle.eval_views[0].view_name, "backbone_pruning": sess.backbone_prune_stats}
     for idx, vw in enumerate(bundle.eval_views):
         cam = _render_camera(vw)
@@ -339,6 +349,8 @@ def main():
                         help="H7 baseline, no_suggestive control, or H8-A competitive / verified / expressive")
     parser.add_argument("--h11-detail", action="store_true",
                         help="Use Stage H11-B multimodal detail detection, oriented tracing & calibrated ink")
+    parser.add_argument("--h12-detail", action="store_true",
+                        help="Use Stage H12 zero-CAD multiview 3D detail field & pure non-parametric spline backbone")
     parser.add_argument("--turntable-scenes", nargs="*", choices=SCENES, default=[])
     parser.add_argument("--reference-png-dir", type=Path, help="Score a single scene against original test PNGs")
     parser.add_argument("--turntable-only", action="store_true", help="Skip held-out scores and reference plates")
@@ -351,13 +363,13 @@ def main():
     if device.type == "cuda":
         torch.cuda.set_device(device)
     art_dir = resolve_safe_path(args.artifact_dir)
-    if art_dir == ARTIFACT_DIR and args.selection_mode != "h7" and not args.h11_detail:
+    if art_dir == ARTIFACT_DIR and args.selection_mode != "h7" and not (args.h11_detail or args.h12_detail):
         art_dir = resolve_safe_path(OUTPUTS / ("hybrid_" + args.selection_mode))
     art_dir.mkdir(parents=True, exist_ok=True)
     for sc in args.scenes:
         print(f"Running {sc} on {device}", flush=True)
         _run_scene(sc, device, art_dir, sc in args.turntable_scenes, args.turntable_only,
-                   args.reference_png_dir, args.graded_root, args.selection_mode, args.h11_detail)
+                   args.reference_png_dir, args.graded_root, args.selection_mode, args.h11_detail, args.h12_detail)
         print(f"Saved {sc} results", flush=True)
 
 
