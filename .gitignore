@@ -3,6 +3,9 @@
 figures/.venv/
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
 
 # Large third-party 3DGS scene data (reproducible — see real_3dgs/README.md for download URLs)
 *.splat
@@ -16,3 +19,7 @@ __pycache__/
 bcr/meshes/
 *.obj
 bcr/out/*.npy
+
+# vec_spline3d_universal local outputs & logs
+outputs/
+.codex_logs/
